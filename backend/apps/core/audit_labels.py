@@ -21,6 +21,7 @@ ACTION_LABELS: dict[str, str] = {
     "line.back_targets": "バック対象の変更",
     "checkout.confirm": "会計の確定", "checkout.void": "会計の取消", "checkout.refund": "返金",
     "checkout.delete": "会計の取消（記録ごと削除）",  # いまは書かない。以前に書かれた記録の表示用
+    "checkout.delete.tablet": "会計の取消（タブレット・記録ごと削除）",  # タブレットからの取消を残す会社だけ（sales.void_policy）
     "receipt.issue": "領収書を渡した記録", "receipt.issue.cancel": "領収書の記録の取消",
     "receivable.collect": "売掛の回収",
     # レジ・営業日
@@ -96,7 +97,7 @@ KEY_LABELS: dict[str, str] = {
     "customer_name": "お客様", "customer_id": "顧客", "course_id": "コース", "course": "コース", "option_id": "延長の候補", "direction": "入金／出金",
     "affects_profit": "粗利に含める", "quantity": "数量", "short_name": "略称", "refunds": "返金", "store": "店舗", "role": "役割", "user": "ユーザー",
     "username": "ユーザー名", "email": "メール", "discount": "値引き", "service_charge": "サービス料", "tax_total": "消費税", "items": "項目", "count": "件数",
-    "created": "追加", "updated": "変更",
+    "created": "追加", "updated": "変更", "public_id": "ID",
     "nomination": "本指名", "jounai": "場内指名", "yobi": "呼び", "douhan": "同伴",
     "nomination_subtotal": "本指名のある会計", "jounai_subtotal": "場内指名のある会計", "yobi_subtotal": "呼びのある会計", "douhan_subtotal": "同伴のある会計",
     "issued_via": "発行方法", "addressee": "宛名", "proviso": "但し書き", "reissue": "再発行",
@@ -159,6 +160,10 @@ def _value(key: str, v) -> str:
             return f"{len(v)} 件" if key.endswith("_ids") else "、".join(str(x) for x in v)
         return f"{len(v)} 件"
     s = str(v)
+    if key == "public_id":
+        from .ids import format_public_id
+
+        return format_public_id(s)  # 画面と同じ「PNZG-MFRY」の形
     if key in VALUE_LABELS and s in VALUE_LABELS[key]:
         return VALUE_LABELS[key][s]
     if len(s) == 10 and s[4] == "-" and s[7] == "-" and s.replace("-", "").isdigit():

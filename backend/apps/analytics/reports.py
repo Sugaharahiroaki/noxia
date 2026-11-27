@@ -975,17 +975,25 @@ def cash_history(store, year: int, month: int) -> dict:
             "totals": {k: str(v) for k, v in totals.items()}, "profit_kind_note": PROFIT_KIND_NOTE}
 
 
-# 削除履歴に出す操作。PC の「売上・会計履歴」から暗証番号で消した会計（checkout.delete）は、店舗の方針で操作履歴に書かないので、ここにも出ない
+# 削除履歴に出す操作。「売上・会計履歴」から暗証番号で消した会計は、店舗の方針で操作履歴に書かないので、ここにも出ない。
+# ただし、タブレットからの取消を残す会社（sales.void_policy の一覧）のタブレットで消したものは checkout.delete.tablet で書くので出る。
+# 以前に書かれた checkout.delete（方針を決める前の PC からの取消）は出さない
 DELETION_ACTIONS = {
     "visit.cancel": "伝票の取消",
     "checkout.void": "会計の取消",
+    "checkout.delete.tablet": "会計の取消（タブレット）",
     "checkout.refund": "返金",
     "line.cancel": "明細の取消",
     "line.cancel.batch": "明細の取消（まとめて）",
 }
+DELETION_MODE_LABELS = {"refund": "お客様に全額返す", "redo": "打ち間違い（会計し直す）"}
 DELETION_NOTE = (
     "卓から取り消した伝票・明細と、返金の記録です（操作履歴から作っています）。印刷の履歴はありません。"
-    "PC の「売上・会計履歴」から暗証番号で取り消した会計は、店舗の方針で操作履歴にもこの履歴にも残しません。"
+    "「売上・会計履歴」から暗証番号で取り消した会計は、店舗の方針で操作履歴にもこの履歴にも残しません。"
+)
+DELETION_NOTE_TABLET_LOGGED = (
+    "卓から取り消した伝票・明細、タブレットの「売上・会計履歴」から取り消した会計と、返金の記録です（操作履歴から作っています）。印刷の履歴はありません。"
+    "PC から暗証番号で取り消した会計は、店舗の方針で操作履歴にもこの履歴にも残しません。"
 )
 
 
@@ -1040,10 +1048,15 @@ def deletion_history(store, f: date, t: date) -> dict:
         detail = ch.get("name") or ""
         if l.action == "line.cancel.batch":
             detail = f"{len(ch.get('line_ids') or [])} 件"
+        elif l.action == "checkout.delete.tablet":
+            detail = DELETION_MODE_LABELS.get(str(ch.get("mode") or ""), "")
         out.append({
             "id": l.id, "at": l.created_at.isoformat(), "action": l.action, "action_label": DELETION_ACTIONS[l.action],
             "user_name": str(l.user) if l.user_id else "", "visit_id": v.id if v else None, "public_id": v.public_id if v else "",
             "table_name": v.table.name if v else "", "business_date": v.business_date.isoformat() if v else str(ch.get("business_date") or ""),
             "detail": str(detail), "amount": str(amount) if amount is not None else None, "reason": str(ch.get("reason") or ""),
         })
-    return {"from": f.isoformat(), "to": t.isoformat(), "cancelled": cancelled, "logs": out, "note": DELETION_NOTE}
+    from apps.sales.void_policy import tablet_void_logged
+
+    note = DELETION_NOTE_TABLET_LOGGED if tablet_void_logged(store.company) else DELETION_NOTE
+    return {"from": f.isoformat(), "to": t.isoformat(), "cancelled": cancelled, "logs": out, "note": note}

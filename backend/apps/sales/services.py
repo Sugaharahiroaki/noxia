@@ -1016,11 +1016,12 @@ def confirm_checkout(store: Store, user, visit_id, data: dict, *, terminal_payme
 
 # --- 取消・返金 -----------------------------------------------------------------
 @transaction.atomic
-def cancel_checkout_full(store: Store, user, checkout_id) -> dict:
+def cancel_checkout_full(store: Store, user, checkout_id, *, keep_history: bool = False) -> dict:
     """
     会計の取消（お客様に全額返す）。理由は聞かない。会計・支払い・ツケの記録を消し、伝票の明細も取り消して伝票を閉じる。
     売上・レジの理論現金からこの会計は消える。女の子のバック（指名・同伴を含む）は確定のまま残し、給与に入る（お店の負担）。
     締めた営業日の会計・一部返金を記録した会計・ツケを回収済みの会計は取り消せない。
+    keep_history: 取消になった伝票を取消済みの一覧・削除履歴に出す（タブレットからの取消を履歴に残す会社のタブレット。void_policy）。
     """
     from apps.cash.models import BusinessDay
 
@@ -1043,7 +1044,7 @@ def cancel_checkout_full(store: Store, user, checkout_id) -> dict:
                                     reversal_of__isnull=True, reversals__isnull=True)
     kept_backs = sum((e.amount for e in live), ZERO)
     summary = {
-        "checkout_id": checkout.id, "number": checkout.number, "business_date": checkout.business_date.isoformat(),
+        "checkout_id": checkout.id, "public_id": checkout.public_id, "number": checkout.number, "business_date": checkout.business_date.isoformat(),
         "total": str(checkout.total), "visit_id": checkout.visit_id, "mode": "refund", "kept_backs": str(kept_backs),
         "payments": [{"method": p.method, "amount": str(p.amount)} for p in payments],
         "card": any(p.method == PaymentMethod.CARD for p in payments),
@@ -1056,12 +1057,14 @@ def cancel_checkout_full(store: Store, user, checkout_id) -> dict:
     visit = Visit.objects.select_for_update().get(pk=checkout.visit_id)
     checkout.delete()
     # ほかに有効な会計・未会計の明細が無ければ、伝票ごと取消にする。
-    # PC からの会計の取消は履歴に残さない方針なので、この伝票は取消済みの一覧・削除履歴にも出さない
+    # 会計の取消は履歴に残さない方針なので、この伝票は取消済みの一覧・削除履歴にも出さない（残す会社のタブレットからの取消は出す）
     if not visit.checkouts.filter(status=CheckoutStatus.CONFIRMED).exists() and not visit.lines.filter(status=LineStatus.ACTIVE).exists():
         visit.status = VisitStatus.CANCELLED
         visit.closed_at = now
-        visit.hide_from_history = True
-        visit.save(update_fields=["status", "closed_at", "hide_from_history", "updated_at"])
+        visit.hide_from_history = not keep_history
+        if keep_history:
+            visit.cancel_reason = f"会計 {format_public_id(summary['public_id'])} の取消（お客様に全額返す）"[:200]
+        visit.save(update_fields=["status", "closed_at", "hide_from_history", "cancel_reason", "updated_at"])
         visit.course_entries.filter(is_active=True).update(is_active=False, ended_at=now)
     return summary
 
@@ -1091,8 +1094,8 @@ def delete_checkout(store: Store, user, checkout_id) -> dict:
         raise ApiError("receivable_collected", "ツケを回収済みの会計は取り消せません。", status=409)
     payments = list(checkout.payments.all())
     summary = {
-        "checkout_id": checkout.id, "number": checkout.number, "business_date": checkout.business_date.isoformat(),
-        "total": str(checkout.total), "visit_id": checkout.visit_id,
+        "checkout_id": checkout.id, "public_id": checkout.public_id, "number": checkout.number, "business_date": checkout.business_date.isoformat(),
+        "total": str(checkout.total), "visit_id": checkout.visit_id, "mode": "redo",
         "payments": [{"method": p.method, "amount": str(p.amount)} for p in payments],
         "card": any(p.method == PaymentMethod.CARD for p in payments),
     }

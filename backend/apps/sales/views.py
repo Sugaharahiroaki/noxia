@@ -20,7 +20,7 @@ from apps.core.money import D, ZERO
 from apps.core import void_pin
 from apps.core.permissions import CAP_FLOOR, CAP_SALES_VIEW, CAP_SALES_VOID, StoreCaps
 
-from . import receipts, services
+from . import receipts, services, void_policy
 from .alarms import alarm_state
 from apps.catalog.views import _CatalogViewSet
 
@@ -614,13 +614,17 @@ class CheckoutDeleteView(APIView):
     @idempotent
     def post(self, request, checkout_id):
         void_pin.verify(request.store, str(request.data.get("pin") or ""))
+        # 履歴に残すのは、タブレット用アカウントで、会社の設定（運営者が切り替える）が「残す」のときだけ。PC からの取消はどの会社も残さない
+        keep = void_policy.keeps_history(getattr(request, "store_access", None))
         # mode=refund: お客様に全額返す（伝票も取消・女の子のバックは給与に残す）／redo: 打ち間違い（伝票を会計前に戻す）
         if request.data.get("mode") == "refund":
-            summary = services.cancel_checkout_full(request.store, request.user, checkout_id)
+            summary = services.cancel_checkout_full(request.store, request.user, checkout_id, keep_history=keep)
         else:
             summary = services.delete_checkout(request.store, request.user, checkout_id)
-        # 店舗の方針で、PC からの会計の取消は操作履歴にも削除履歴にも残さない（卓からの取消は残す）。
-        # 消した会計の要約は応答として返すだけで、どこにも保存しない
+        if keep:
+            # 会計は消えているので、対象は ID で書く（削除履歴は要約の伝票 ID から伝票をたどる）
+            audit(request, void_policy.TABLET_DELETE_ACTION, target_type="Checkout", target_id=str(summary["checkout_id"]), changes=summary)
+        # 残さないときは、消した会計の要約を応答として返すだけで、どこにも保存しない
         return Response({"deleted": summary})
 
 

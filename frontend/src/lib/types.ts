@@ -123,6 +123,8 @@ export type StoreSettings = {
   payout_deductions: PayoutDeductionItem[];
   /** 会計取消の 4 桁の暗証番号が設定済みか（番号そのものは返らない） */
   void_pin_set?: boolean;
+  /** タブレットからの会計の取消を履歴に残す会社か（見るだけ。NOXIA 側が会社ごとに決める） */
+  tablet_void_logged?: boolean;
 };
 
 export type PayoutDeductionItem = { code: string; label: string; percent: Money; default_on: boolean };

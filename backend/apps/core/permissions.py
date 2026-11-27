@@ -161,6 +161,7 @@ class StoreAccess:
     caps: frozenset[str]
     role: str          # operator / owner / admin / manager / staff / cast
     read_only: bool    # 停止中などで閲覧のみ
+    is_tablet: bool = False  # 店舗タブレット用アカウント（会社オーナー・運営者は False）
 
     def has(self, *caps: str) -> bool:
         return all(c in self.caps for c in caps)
@@ -233,7 +234,7 @@ def resolve_store_access(user, store_id, *, request=None) -> StoreAccess:
         st = getattr(store, "settings", None)
         if st is not None and getattr(st, "manager_can_approve_expenses", False):
             caps = caps | {CAP_EXPENSES_APPROVE}
-    return StoreAccess(store, company, caps, sm.role if sm else grole, read_only=False)
+    return StoreAccess(store, company, caps, sm.role if sm else grole, read_only=False, is_tablet=bool(sm is not None and sm.is_tablet))
 
 
 def accessible_stores(user):

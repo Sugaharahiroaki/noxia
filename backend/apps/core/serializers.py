@@ -34,6 +34,8 @@ class StoreSerializer(serializers.ModelSerializer):
 class StoreSettingsSerializer(serializers.ModelSerializer):
     default_unlimited_course_name = serializers.CharField(source="default_unlimited_course.name", read_only=True, default=None)
     void_pin_set = serializers.SerializerMethodField()
+    # タブレットからの会計の取消を履歴に残すか（見るだけ。NOXIA 側が apps/sales/void_policy.py の一覧で決める）
+    tablet_void_logged = serializers.SerializerMethodField()
 
     class Meta:
         model = StoreSettings
@@ -45,6 +47,11 @@ class StoreSettingsSerializer(serializers.ModelSerializer):
 
     def get_void_pin_set(self, obj) -> bool:
         return bool(obj.void_pin_hash)
+
+    def get_tablet_void_logged(self, obj) -> bool:
+        from apps.sales.void_policy import tablet_void_logged
+
+        return tablet_void_logged(obj.store.company)
 
     def _rate(self, value, label):
         if value is not None and not (Decimal("0") <= value <= Decimal("100")):

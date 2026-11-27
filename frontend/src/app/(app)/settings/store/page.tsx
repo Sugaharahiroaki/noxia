@@ -182,7 +182,7 @@ export default function StoreSettingsPage() {
             </Field>
           </section>
           <PayoutSection f={f} set={set} canEdit={canEdit} canDecideTax={can("tax.decide")} />
-          <VoidPinSection isSet={!!f.void_pin_set} onChanged={(v) => { set({ void_pin_set: v }); q.setData({ ...(q.data as StoreSettings), void_pin_set: v }); }} />
+          <VoidPinSection isSet={!!f.void_pin_set} tabletLogged={!!f.tablet_void_logged} onChanged={(v) => { set({ void_pin_set: v }); q.setData({ ...(q.data as StoreSettings), void_pin_set: v }); }} />
           <section className="card space-y-3">
             <Field label="設定メモ（仮設定の明示など）">
               <textarea className="input" value={f.settings_note} onChange={(e) => set({ settings_note: e.target.value })} disabled={!canEdit} />
@@ -213,7 +213,7 @@ export default function StoreSettingsPage() {
 }
 
 /** 会計取消の 4 桁の暗証番号。店舗タブレットは店長の共有アカウントなので、設定・変更はオーナーだけ */
-function VoidPinSection({ isSet, onChanged }: { isSet: boolean; onChanged: (v: boolean) => void }) {
+function VoidPinSection({ isSet, tabletLogged, onChanged }: { isSet: boolean; tabletLogged: boolean; onChanged: (v: boolean) => void }) {
   const { store } = useSession();
   const isOwner = !!store && ["owner", "admin", "operator"].includes(store.role);
   const [pin, setPin] = useState("");
@@ -242,7 +242,10 @@ function VoidPinSection({ isSet, onChanged }: { isSet: boolean; onChanged: (v: b
     <section className="card space-y-3">
       <h2 className="font-bold">会計の取消（暗証番号）</h2>
       <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-        「売上・会計履歴」で会計を取り消すときに入れる 4 桁の番号です。取消は理由を聞かず、会計の記録ごと消して伝票を会計前に戻します。この取消は操作履歴にも削除履歴にも残しません（卓からの取消は残ります）。
+        「売上・会計履歴」で会計を取り消すときに入れる 4 桁の番号です。取消は理由を聞かず、会計の記録ごと消して伝票を会計前に戻します。
+        {tabletLogged
+          ? "PC からの取消は操作履歴にも削除履歴にも残しません。タブレットからの取消は操作履歴と削除履歴に残ります（卓からの取消も残ります）。"
+          : "この取消は操作履歴にも削除履歴にも残しません（卓からの取消は残ります）。"}
         5 回続けて間違えると 10 分間取消できなくなります。番号が未設定の間は取消できません。
       </p>
       <div className="card-2">状態: {isSet ? "設定済み" : "未設定（取消できません）"}</div>
