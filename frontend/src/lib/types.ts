@@ -84,6 +84,8 @@ export type StoreSettings = {
   service_charge_rate_cash: Money | null;
   service_charge_rate_card: Money | null;
   service_charge_rate_receivable: Money | null;
+  /** カード払いの手数料（%）。TAX・サービス料込みの請求額のうちカードで払う分に上乗せ（会計ごとに外せる）。0 = なし */
+  card_fee_rate: Money;
   service_charge_target: string;
   service_charge_order: string;
   service_charge_after_discount: boolean;
@@ -247,8 +249,23 @@ export type Quote = {
   /** 料率を決めた支払方法（"" = 標準の料率） */
   method?: "" | RateMethod;
   service_charge_rate?: Money;
-  /** 支払方法で金額が変わる店だけ。支払方法ごとの料率・サービス料（税込）・合計 */
-  by_method?: Partial<Record<RateMethod, { rate: Money; service_charge: Money; tax_total: Money; rounding_adjustment: Money; total: Money }>>;
+  /** カード払いの手数料（method が card で、店の料率が 0 より大きいときだけ。total に含む） */
+  card_fee_rate?: Money;
+  card_fee_waived?: boolean;
+  /** 手数料をかけた金額（カードで払う分の、手数料の前） */
+  card_fee_base?: Money;
+  card_fee?: Money;
+  /** カードで決済する金額（card_fee_base + card_fee） */
+  card_amount?: Money;
+  /** 手数料の前の請求額 */
+  amount_before_card_fee?: Money;
+  /** 支払方法で金額が変わる店だけ。支払方法ごとの料率・サービス料（税込）・合計（カードは全額カードのとき） */
+  by_method?: Partial<
+    Record<
+      RateMethod,
+      { rate: Money; service_charge: Money; tax_total: Money; rounding_adjustment: Money; total: Money; card_fee_rate?: Money; card_fee?: Money; amount_before_card_fee?: Money }
+    >
+  >;
 };
 
 /** サービス料率を決める支払方法（現金＋カードは card） */
@@ -312,6 +329,8 @@ export type Checkout = CheckoutBrief & {
   total_before_rounding: Money;
   rounding_adjustment: Money;
   total_excl_tax: Money;
+  /** カード払いの手数料（total に含む） */
+  card_fee: Money;
   breakdown: Record<string, Money>;
   settings_snapshot: Record<string, unknown>;
   void_reason: string;
@@ -704,6 +723,9 @@ export type TerminalPayment = {
   amount: string;
   cash_amount: string;
   cash_tendered: string | null;
+  /** カード払いの手数料（amount に含む）と、この会計では外したか */
+  card_fee: string;
+  card_fee_waived: boolean;
   change_amount: string;
   line_ids: number[];
   status: TerminalPaymentStatus;

@@ -215,12 +215,13 @@ def subtotal_back_base(checkout, rule: BackRule) -> Decimal:
     伝票の小計に対するバックの基準額（ルールの subtotal_basis）。金額は会計の確定時に保存した値（Checkout）から取る。
       subtotal      = 会計の小計（TAX・サービス料の前）。「値引きを反映」なら値引き後
       set_extension = セット＋延長（＋無制限への変更）の明細の合計。「値引きを反映」なら会計の値引きを小計の割合で按分して引く
-      total         = 請求額（TAX・サービス料・端数処理の後。値引きは常に反映済み）
+      total         = 請求額（TAX・サービス料・端数処理の後。値引きは常に反映済み。カード払いの手数料は除く）
     """
     subtotal = D(checkout.subtotal)
     discount = D(checkout.discount_total)
     if rule.subtotal_basis == SubtotalBackBasis.TOTAL:
-        return D(checkout.total)
+        # カード払いの手数料は除く（バックは支払方法で変えない）
+        return D(checkout.total) - D(getattr(checkout, "card_fee", None) or 0)
     if rule.subtotal_basis == SubtotalBackBasis.SET_EXTENSION:
         bd = checkout.breakdown or {}
         base = sum((D(bd.get(k) or 0) for k in SET_EXTENSION_LINE_TYPES), ZERO)

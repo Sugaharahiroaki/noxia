@@ -482,7 +482,10 @@ class VisitQuoteView(APIView):
         visit = Visit.objects.filter(id=visit_id, store=request.store).first()
         if visit is None:
             raise ApiError("not_found", "伝票が見つかりません。", status=404)
-        totals, lines = services.quote(visit, request.data.get("line_ids"), request.data.get("method") or None)
+        card_base = request.data.get("card_base")
+        totals, lines = services.quote(visit, request.data.get("line_ids"), request.data.get("method") or None,
+                                       card_base=None if card_base in (None, "") else card_base,
+                                       card_fee_waived=request.data.get("card_fee_waived") is True)
         data = totals.as_dict()
         data["line_ids"] = [l.id for l in lines]
         return Response(data)
@@ -559,6 +562,7 @@ class CheckoutHandwriteView(APIView):
             "service_charge": str(checkout.service_charge),
             "discount_total": str(checkout.discount_total),
             "rounding_adjustment": str(checkout.rounding_adjustment),
+            "card_fee": str(checkout.card_fee),
             "cash_paid": str(cash),
             "card_paid": str(card),
             "receivable_amount": str(receivable),

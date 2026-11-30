@@ -141,7 +141,9 @@ def slip_summary(visit, settings: dict) -> dict:
                 names[bt.employee_id] = bt.employee.display_name
     # セット数 = セット（枠）の数 + 延長の数。セット料金は 1 人 1 行なので、同じセットの行は 1 つと数える
     set_count = len({l.course_entry_id or f"line{l.id}" for l in paid_lines if l.line_type == "course_set"}) + sum(1 for l in paid_lines if l.line_type == "extension")
-    cast = cast_sales_for_slip(subtotal, total, designations, set_count, settings["cast_sales_split_mode"], settings["nomination_count_mode"])
+    # キャスト売上の本計にカード払いの手数料は入れない（バックと同じく支払方法で変えない）
+    card_fee = sum((c.card_fee for c in confirmed), ZERO)
+    cast = cast_sales_for_slip(subtotal, total - card_fee, designations, set_count, settings["cast_sales_split_mode"], settings["nomination_count_mode"])
     closed_at = visit.closed_at
     minutes = int((closed_at - visit.opened_at).total_seconds() // 60) if closed_at else None
     return {
@@ -150,6 +152,7 @@ def slip_summary(visit, settings: dict) -> dict:
         "subtotal": subtotal,
         "discount": sum((c.discount_total for c in confirmed), ZERO),
         "service_charge": sum((c.service_charge for c in confirmed), ZERO),
+        "card_fee": card_fee,
         "tax": sum((c.tax_total for c in confirmed), ZERO),
         "total": total,
         "cash": pay["cash"], "card": pay["card"], "receivable": pay["receivable"],
@@ -176,14 +179,14 @@ def slip_row(s: dict) -> dict:
         "tags": [{"name": vt.tag.name, "color": vt.tag.color} for vt in v.visit_tags.all()],
         "nomination": s["names_by_kind"]["nomination"], "jounai": s["names_by_kind"]["jounai"], "yobi": s["names_by_kind"]["yobi"],
         "douhan": s["names_by_kind"]["douhan"],
-        "subtotal": str(s["subtotal"]), "service_charge": str(s["service_charge"]), "discount": str(s["discount"]),
+        "subtotal": str(s["subtotal"]), "service_charge": str(s["service_charge"]), "card_fee": str(s["card_fee"]), "discount": str(s["discount"]),
         "cash": str(s["cash"]), "card": str(s["card"]), "receivable": str(s["receivable"]), "total": str(s["total"]),
         "refunds": str(s["refunds"]), "checkout_count": len(s["confirmed"]), "voided_checkouts": s["voided_checkouts"],
         "cancel_reason": v.cancel_reason,
     }
 
 
-SLIP_TOTAL_KEYS = ("subtotal", "service_charge", "discount", "cash", "card", "receivable", "total", "refunds")
+SLIP_TOTAL_KEYS = ("subtotal", "service_charge", "card_fee", "discount", "cash", "card", "receivable", "total", "refunds")
 
 
 def slip_list(store, f: date, t: date, *, payment: str = "", discount_only: bool = False, cancelled: bool = False) -> dict:
@@ -238,7 +241,8 @@ def slip_detail(store, visit_id) -> dict | None:
     checkouts = [{
         "id": c.id, "public_id": c.public_id, "number": c.number, "kind": c.kind, "status": c.status, "status_label": c.get_status_display(),
         "confirmed_at": c.confirmed_at.isoformat(), "subtotal": str(c.subtotal), "discount_total": str(c.discount_total),
-        "service_charge": str(c.service_charge), "tax_total": str(c.tax_total), "rounding_adjustment": str(c.rounding_adjustment), "total": str(c.total),
+        "service_charge": str(c.service_charge), "tax_total": str(c.tax_total), "rounding_adjustment": str(c.rounding_adjustment),
+        "card_fee": str(c.card_fee), "total": str(c.total),
         "payments": [{"method": p.method, "method_label": p.get_method_display(), "amount": str(p.amount), "tendered": str(p.tendered) if p.tendered is not None else None,
                       "change_amount": str(p.change_amount), "status": p.status} for p in c.payments.all()],
         "refunds": [{"amount": str(r.amount), "method": r.method, "reason": r.reason} for r in c.refunds.all()],

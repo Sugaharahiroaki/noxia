@@ -68,15 +68,21 @@ def request_payment(store, user, visit_id, data: dict) -> TerminalPayment:
     if not lines:
         raise ApiError("validation_error", "会計する明細がありません。")
     # カード（現金＋カードも）の会計なのでカードのサービス料率。確定（finalize → confirm_checkout）も同じ料率になる
-    total = compute_totals(line_inputs_from_orderlines(lines), sales_services.store_settings(store), "card").total
+    # カード払いの手数料はカードで払う分（手数料の前の請求額 − 現金）にかける。外したかは確定まで持ち越す
+    st = sales_services.store_settings(store)
+    inputs = line_inputs_from_orderlines(lines)
+    waived = data.get("card_fee_waived") is True
 
     cash_amount = D(data.get("cash_amount") or 0)
     cash_tendered = D(data["cash_tendered"]) if data.get("cash_tendered") not in (None, "") else None
     if cash_amount < 0:
         raise ApiError("validation_error", "現金の金額が正しくありません。")
-    card_amount = total - cash_amount
-    if card_amount <= 0:
+    before_fee = compute_totals(inputs, st, "card", card_fee_waived=True).total
+    if before_fee - cash_amount <= 0:
         raise ApiError("validation_error", "カードで払う金額がありません。")
+    totals = compute_totals(inputs, st, "card", card_base=before_fee - cash_amount, card_fee_waived=waived)
+    total = totals.total
+    card_amount = totals.card_amount
     if data.get("card_amount") not in (None, "") and D(data["card_amount"]) != card_amount:
         raise ApiError("amount_changed", f"金額が変わりました（いまのカード分は ¥{card_amount:,.0f}）。画面を更新してください。", status=409,
                        details={"card_amount": str(card_amount), "total": str(total)})
@@ -85,7 +91,7 @@ def request_payment(store, user, visit_id, data: dict) -> TerminalPayment:
 
     tp = TerminalPayment.objects.create(
         store=store, visit=visit, terminal=terminal, provider=cfg.provider, amount=card_amount, cash_amount=cash_amount,
-        cash_tendered=cash_tendered, line_ids=[l.id for l in lines], requested_by=user,
+        cash_tendered=cash_tendered, card_fee=totals.card_fee, card_fee_waived=waived, line_ids=[l.id for l in lines], requested_by=user,
     )
     result = provider.create_checkout(terminal, card_amount, reference=f"{store.code}-{visit.public_id}-{tp.id}", idempotency_key=f"noxia-tp-{tp.id}-{uuid.uuid4().hex[:8]}")
     tp.provider_checkout_id = result.checkout_id
@@ -191,7 +197,8 @@ def finalize(tp_id: int) -> TerminalPayment:
             payments.append({"method": "cash", "amount": str(tp.cash_amount), "tendered": str(tp.cash_tendered or tp.cash_amount)})
         try:
             with transaction.atomic():
-                checkout = sales_services.confirm_checkout(tp.store, tp.requested_by, tp.visit_id, {"line_ids": tp.line_ids, "payments": payments},
+                checkout = sales_services.confirm_checkout(tp.store, tp.requested_by, tp.visit_id,
+                                                           {"line_ids": tp.line_ids, "payments": payments, "card_fee_waived": tp.card_fee_waived},
                                                            terminal_payment_id=tp.id)
         except ApiError as e:
             tp.status = TerminalPaymentStatus.NEEDS_ATTENTION

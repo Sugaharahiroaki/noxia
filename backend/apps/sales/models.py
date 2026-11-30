@@ -267,6 +267,8 @@ class Checkout(TimestampedModel):
     rounding_adjustment = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0"))
     total = models.DecimalField("請求額（税込）", max_digits=12, decimal_places=2)
     total_excl_tax = models.DecimalField("税抜金額", max_digits=12, decimal_places=2)
+    # カード払いの手数料（total に含む。total_before_rounding + rounding_adjustment + card_fee = total）。料率・外したかは settings_snapshot
+    card_fee = models.DecimalField("カード払いの手数料", max_digits=12, decimal_places=2, default=Decimal("0"))
     breakdown = models.JSONField(default=dict, blank=True)  # セット/延長/商品/指名/同伴/値引き の内訳
     settings_snapshot = models.JSONField(default=dict, blank=True)
     void_reason = models.CharField(max_length=200, blank=True)

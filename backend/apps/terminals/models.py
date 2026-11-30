@@ -98,6 +98,9 @@ class TerminalPayment(TimestampedModel):
     amount = models.DecimalField("端末で請求するカード金額", max_digits=12, decimal_places=2)
     cash_amount = models.DecimalField("同時に受け取る現金（現金＋カード）", max_digits=12, decimal_places=2, default=Decimal("0"))
     cash_tendered = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    # カード払いの手数料（amount に含む）と、この会計では外したか。確定（finalize → confirm_checkout）も同じにする
+    card_fee = models.DecimalField("カード払いの手数料", max_digits=12, decimal_places=2, default=Decimal("0"))
+    card_fee_waived = models.BooleanField("カード払いの手数料を外した", default=False)
     line_ids = models.JSONField(default=list)
     status = models.CharField(max_length=20, choices=TerminalPaymentStatus.choices, default=TerminalPaymentStatus.PENDING)
     provider_checkout_id = models.CharField(max_length=100, blank=True)

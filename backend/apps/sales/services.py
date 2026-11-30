@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
 from django.utils import timezone
@@ -821,26 +821,36 @@ def cancel_visit(store: Store, user, visit_id, reason: str) -> Visit:
 
 
 # --- 見積（会計前の金額表示） --------------------------------------------------
-def quote(visit: Visit, line_ids=None, method: str | None = None):
+def quote(visit: Visit, line_ids=None, method: str | None = None, *, card_base=None, card_fee_waived: bool = False):
     """
     method: 料率を決める支払方法（cash / card / receivable）。None は標準の料率（支払方法が決まる前の表示）。
+    card_base: 現金＋カードのカードで払う分（手数料の前）。None = 全額カード。card_fee_waived: カード払いの手数料を外す。
     支払方法で金額が変わる店では by_method に支払方法ごとの料率・サービス料・合計を入れる（会計画面のボタン・卓詳細に出す）。
+    by_method のカードは全額カードのとき（外したかは card_fee_waived のとおり）。
     """
     if method not in (None, *RATE_METHODS):
         raise ApiError("validation_error", "支払方法が不正です。")
+    if card_base is not None:
+        try:
+            card_base = D(str(card_base))
+        except (InvalidOperation, ValueError):
+            raise ApiError("validation_error", "カードで払う金額が正しくありません。")
+        if not card_base.is_finite() or card_base < 0:
+            raise ApiError("validation_error", "カードで払う金額が正しくありません。")
     st = store_settings(visit.store)
     qs = visit.lines.filter(status=LineStatus.ACTIVE, checkout__isnull=True)
     if line_ids:
         qs = qs.filter(id__in=line_ids)
     lines = list(qs)
     inputs = line_inputs_from_orderlines(lines)
-    totals = compute_totals(inputs, st, method)
+    totals = compute_totals(inputs, st, method, card_base=card_base, card_fee_waived=card_fee_waived)
     if has_method_rates(st):
         for m in RATE_METHODS:
-            t = totals if m == method else compute_totals(inputs, st, m)
+            t = totals if m == method and card_base is None else compute_totals(inputs, st, m, card_fee_waived=card_fee_waived)
             totals.by_method[m] = {
                 "rate": str(t.service_charge_rate), "service_charge": str(t.service_charge + t.service_charge_tax),
                 "tax_total": str(t.tax_total), "rounding_adjustment": str(t.rounding_adjustment), "total": str(t.total),
+                "card_fee_rate": str(t.card_fee_rate), "card_fee": str(t.card_fee), "amount_before_card_fee": str(t.amount_before_card_fee),
             }
     return totals, lines
 
@@ -945,7 +955,18 @@ def confirm_checkout(store: Store, user, visit_id, data: dict, *, terminal_payme
         paid_sum += amt
     # サービス料率は支払方法で決まる（カードを含めばカードの料率。pricing.rate_method_for_payments）
     rate_method = rate_method_for_payments(p.get("method") for p in payments_in)
-    totals = compute_totals(line_inputs_from_orderlines(lines), st, rate_method)
+    inputs = line_inputs_from_orderlines(lines)
+    waived = data.get("card_fee_waived") is True
+    if rate_method == "card":
+        # カード払いの手数料はカードで払う分だけ: 手数料の前の請求額 − カード以外で払う分
+        before_fee = compute_totals(inputs, st, rate_method, card_fee_waived=True).total
+        other = sum((D(p.get("amount") or 0) for p in payments_in if p.get("method") != PaymentMethod.CARD), ZERO)
+        if before_fee - other <= 0 and before_fee > 0:
+            raise ApiError("payment_mismatch", "カードで払う分がありません。支払方法を見直してください。",
+                           details={"paid": str(paid_sum), "total": str(before_fee), "method": rate_method})
+        totals = compute_totals(inputs, st, rate_method, card_base=before_fee - other, card_fee_waived=waived)
+    else:
+        totals = compute_totals(inputs, st, rate_method)
     if totals.total < 0:
         raise ApiError("validation_error", "値引きが明細合計を超えています。値引きを見直してください。")
     if paid_sum != totals.total:
@@ -964,7 +985,7 @@ def confirm_checkout(store: Store, user, visit_id, data: dict, *, terminal_payme
         business_date=day.date, confirmed_at=now, confirmed_by=user,
         subtotal=totals.subtotal, discount_total=totals.discount_total, service_charge=totals.service_charge + totals.service_charge_tax,
         tax_total=totals.tax_total, tax_breakdown=totals.tax_breakdown, total_before_rounding=totals.total_before_rounding,
-        rounding_adjustment=totals.rounding_adjustment, total=totals.total, total_excl_tax=totals.total_excl_tax,
+        rounding_adjustment=totals.rounding_adjustment, total=totals.total, total_excl_tax=totals.total_excl_tax, card_fee=totals.card_fee,
         breakdown={k: str(v) for k, v in totals.breakdown.items()}, settings_snapshot=totals.settings_snapshot,
         note=(data.get("note") or "")[:200],
     )

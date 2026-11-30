@@ -70,6 +70,9 @@ class StoreSettingsSerializer(serializers.ModelSerializer):
     def validate_service_charge_rate_receivable(self, value):
         return self._rate(value, "ツケのときのサービス料率")
 
+    def validate_card_fee_rate(self, value):
+        return self._rate(value, "カード払いの手数料")
+
     def validate_cast_sales_split_mode(self, value):
         if value not in ("equal", "full_each"):
             raise serializers.ValidationError("キャスト売上の分け方は equal か full_each を指定してください。")

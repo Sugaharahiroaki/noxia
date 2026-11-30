@@ -95,6 +95,9 @@ def estimate_slip(cfg: PrinterConfig, visit, tiers: list[dict], present_count: i
             s.pair("カードでのお支払い", yen(bm["card"]))
     s.rule()
     s.text("※税・サービス料を含む金額です。")
+    fee_rate = D(getattr(getattr(visit.store, "settings", None), "card_fee_rate", None) or 0)
+    if fee_rate > 0:
+        s.text(f"※カードでのお支払いは、カード手数料 {_rate(fee_rate)}% を含みます。")
     s.text("※ご注文を追加すると金額が変わります。")
     s.text(f"{_dt(timezone.now())} 現在", align="right")
     return s
@@ -134,6 +137,9 @@ def receipt_slip(cfg: PrinterConfig, checkout) -> Slip:
         s.pair("消費税", yen(checkout.tax_total))
     if D(checkout.rounding_adjustment) != 0:
         s.pair("端数調整", yen(checkout.rounding_adjustment))
+    if D(getattr(checkout, "card_fee", 0)) > 0:
+        fee_rate = snap.get("card_fee_rate")
+        s.pair(f"カード手数料（{_rate(fee_rate)}%）" if fee_rate else "カード手数料", yen(checkout.card_fee))
     s.pair("合計", yen(checkout.total), size=2, bold=True)
     _tax_lines(s, checkout.tax_breakdown, incl)
     s.rule()

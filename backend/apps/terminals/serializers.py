@@ -122,7 +122,7 @@ class TerminalPaymentSerializer(serializers.ModelSerializer):
     class Meta:
         model = TerminalPayment
         fields = ["id", "visit", "slip_number", "visit_public_id", "table_name", "terminal", "terminal_name", "provider", "is_mock", "amount", "cash_amount",
-                  "cash_tendered", "change_amount", "line_ids", "status", "status_label", "error_message", "provider_payment_id",
+                  "cash_tendered", "card_fee", "card_fee_waived", "change_amount", "line_ids", "status", "status_label", "error_message", "provider_payment_id",
                   "provider_verified", "handoff_url",
                   "checkout", "checkout_number", "checkout_public_id", "requested_by_name", "created_at", "finished_at", "resolved_at", "resolution_note"]
         read_only_fields = fields

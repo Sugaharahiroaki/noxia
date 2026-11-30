@@ -137,6 +137,8 @@ class StoreSettings(TimestampedModel):
     service_charge_rate_cash = models.DecimalField("現金のときのサービス料率(%)", max_digits=5, decimal_places=2, null=True, blank=True)
     service_charge_rate_card = models.DecimalField("カードのときのサービス料率(%)", max_digits=5, decimal_places=2, null=True, blank=True)
     service_charge_rate_receivable = models.DecimalField("ツケのときのサービス料率(%)", max_digits=5, decimal_places=2, null=True, blank=True)
+    # カード払いの手数料（%）。TAX・サービス料込みの請求額のうちカードで払う分に上乗せする（会計画面で会計ごとに外せる）。0 = なし
+    card_fee_rate = models.DecimalField("カード払いの手数料(%)", max_digits=5, decimal_places=2, default=Decimal("0.00"))
 
     # 端数処理
     tax_rounding = models.CharField(max_length=10, choices=RoundingMode.choices, default=RoundingMode.FLOOR)

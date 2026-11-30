@@ -222,6 +222,12 @@ const SECTIONS: Section[] = [
       },
       { key: "service_charge_rate_receivable", label: "ツケのときのサービス料率（%）", type: "moneyOrNull", placeholder: "空欄 = 標準の料率" },
       {
+        key: "card_fee_rate",
+        label: "カード払いの手数料（%）",
+        type: "money",
+        hint: "TAX・サービス料込みの請求額に上乗せします。現金＋カードはカードで払う分だけ。会計画面の「手数料を外す」で会計ごとに外せます。0 = 手数料なし。",
+      },
+      {
         key: "service_charge_target",
         label: "サービス料の対象",
         type: "select",

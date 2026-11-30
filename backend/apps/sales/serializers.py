@@ -243,7 +243,7 @@ class CheckoutSerializer(serializers.ModelSerializer):
         model = Checkout
         fields = ["id", "public_id", "visit", "visit_public_id", "visit_slip_number", "visit_table_name", "number", "kind", "status", "status_label", "business_date", "confirmed_at",
                   "confirmed_by_name", "subtotal", "discount_total", "service_charge", "tax_total", "tax_breakdown", "total_before_rounding",
-                  "rounding_adjustment", "total", "total_excl_tax", "breakdown", "settings_snapshot", "void_reason", "voided_at", "voided_by_name",
+                  "rounding_adjustment", "total", "total_excl_tax", "card_fee", "breakdown", "settings_snapshot", "void_reason", "voided_at", "voided_by_name",
                   "note", "payments", "refunds", "lines", "receipt_amount", "receipt_issues"]
 
     def get_confirmed_by_name(self, obj):

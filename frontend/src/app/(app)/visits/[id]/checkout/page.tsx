@@ -59,31 +59,55 @@ export default function CheckoutPage() {
   const [attention, setAttention] = useState<TerminalPayment[]>([]);
   const [terminalId, setTerminalId] = useState<number | null>(null);
   const [manualCard, setManualCard] = useState(false);
+  // カード払いの手数料をこの会計では外す（店舗設定で手数料がある店だけ）
+  const [feeWaived, setFeeWaived] = useState(false);
 
   const visit = visitQ.data;
   const openLines = useMemo(() => (visit?.lines ?? []).filter((l) => l.status === "active" && l.checkout === null), [visit]);
   const lineIds = split ? [...selected] : null;
   const rateMethod = RATE_METHOD[method];
+  const cardN = toInt(card);
+  // カード払いの手数料（%）。サーバーの見積の値（支払方法ごとの金額に入っている）。0 = 手数料のない店
+  const feeRate = Number(quote?.by_method?.card?.card_fee_rate ?? quote?.card_fee_rate ?? 0);
+  const hasCardFee = feeRate > 0;
+  const isCard = method === "card" || method === "mixed";
+  const wantWaived = isCard && hasCardFee ? feeWaived : false;
+  // 現金＋カードの手数料はカードで払う分（手数料の前）だけにかかるので、その金額で見積を取る
+  const wantBase = method === "mixed" && hasCardFee ? cardN : null;
 
-  // 支払方法でサービス料率が変わる店があるので、見積は選んだ支払方法で取る
+  // 支払方法でサービス料率・手数料が変わる店があるので、見積は選んだ支払方法で取る
+  // 続けて押したとき、前に頼んだ見積の返事が後から届いても使わない（最後に頼んだものだけ使う）
+  const quoteSeq = useRef(0);
   const loadQuote = useCallback(async () => {
     if (!visit) return;
+    const seq = ++quoteSeq.current;
     if (split && selected.size === 0) {
       setQuote(null);
       return;
     }
     try {
-      setQuote(await api<Quote>(`/api/visits/${id}/quote`, { method: "POST", body: { line_ids: lineIds, method: rateMethod } }));
+      const q = await api<Quote>(`/api/visits/${id}/quote`, {
+        method: "POST",
+        body: { line_ids: lineIds, method: rateMethod, card_fee_waived: wantWaived, ...(wantBase !== null ? { card_base: wantBase } : {}) },
+      });
+      if (seq !== quoteSeq.current) return;
+      setQuote(q);
       setQuoteError(null);
     } catch (e) {
+      if (seq !== quoteSeq.current) return;
       setQuoteError(e);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, visit, split, selected, rateMethod]);
+  }, [id, visit, split, selected, rateMethod, wantWaived, wantBase]);
 
   useEffect(() => {
+    // 現金＋カードのカードの金額を打っているあいだは、打ち終わるまで待ってから取る
+    if (wantBase !== null) {
+      const t = setTimeout(loadQuote, 250);
+      return () => clearTimeout(t);
+    }
     loadQuote();
-  }, [loadQuote]);
+  }, [loadQuote, wantBase]);
 
   // 送信中の端末決済があれば続きから表示する（画面を開き直した・別の端末から開いたとき）
   const loadTerminalState = useCallback(async () => {
@@ -92,9 +116,11 @@ export default function CheckoutPage() {
       if (r.active) {
         // 送ったときの支払い方法と金額に画面を戻す（キャンセル・拒否のあと、そのまま送り直せるように）
         const a = r.active;
+        setFeeWaived(!!a.card_fee_waived);
         if (Number(a.cash_amount) > 0) {
           setMethod("mixed");
-          setCard(String(toInt(a.amount)));
+          // 入力欄はカードで払う分（手数料の前）
+          setCard(String(toInt(a.amount) - toInt(a.card_fee)));
           setTendered(String(toInt(a.cash_tendered)));
           setField("card");
         } else {
@@ -116,24 +142,44 @@ export default function CheckoutPage() {
   }, [term.data]);
 
   // 見積が今の支払方法のものか（支払方法を切り替えた直後は前の方法の見積が残っている。そのあいだは会計させない）
-  const fresh = !!quote && (quote.method === undefined || quote.method === rateMethod);
+  // 手数料のある店は、外したか・現金＋カードのカードで払う分も今の入力のものか
+  const fresh =
+    !!quote &&
+    (quote.method === undefined || quote.method === rateMethod) &&
+    (!hasCardFee || !isCard || ((quote.card_fee_waived ?? false) === wantWaived && (wantBase === null || toInt(quote.card_fee_base) === wantBase)));
   const byMethod = quote?.by_method ?? {};
   const hasRates = Object.keys(byMethod).length > 0;
   // 表示は、取り直しを待たずに by_method（サーバーが計算した支払方法ごとの金額）で切り替える。前の方法の金額や ¥0 を出さない
-  // 支払方法で金額が変わらない店は、取り直し前の見積もそのまま正しい
+  // 支払方法で金額が変わらない店は、取り直し前の見積もそのまま正しい。現金＋カードの手数料はカードの金額で変わるので、取り直すまで前の見積のまま
   const entry = byMethod[rateMethod];
   const view: Quote | null = !quote
     ? null
-    : fresh || !hasRates
+    : fresh || !hasRates || (wantBase !== null && quote.method === "card")
       ? quote
       : entry
-        ? { ...quote, total: entry.total, service_charge: entry.service_charge, service_charge_tax: "0", service_charge_rate: entry.rate, tax_total: entry.tax_total, rounding_adjustment: entry.rounding_adjustment }
+        ? {
+            ...quote,
+            total: entry.total,
+            service_charge: entry.service_charge,
+            service_charge_tax: "0",
+            service_charge_rate: entry.rate,
+            tax_total: entry.tax_total,
+            rounding_adjustment: entry.rounding_adjustment,
+            card_fee: entry.card_fee ?? "0",
+            card_fee_rate: entry.card_fee_rate ?? "0",
+            amount_before_card_fee: entry.amount_before_card_fee ?? entry.total,
+            card_fee_waived: wantWaived,
+          }
         : null;
   const usable = !!quote && (fresh || !hasRates); // この見積の金額で会計してよいか
   const total = toInt(view?.total);
+  // 手数料の前の請求額（手数料のない店・カード以外は total と同じ）
+  const beforeFee = toInt(view?.amount_before_card_fee ?? view?.total);
+  const feeAmount = isCard ? toInt(view?.card_fee) : 0;
   const tenderedN = toInt(tendered);
-  const cardN = toInt(card);
-  const cashPart = method === "cash" ? total : method === "mixed" ? Math.max(0, total - cardN) : 0;
+  const cashPart = method === "cash" ? total : method === "mixed" ? Math.max(0, beforeFee - cardN) : 0;
+  // 現金＋カードでカードで決済する金額（手数料のある店は手数料込み。サーバーの見積の値）
+  const mixedCardCharge = hasCardFee && view?.card_amount !== undefined ? toInt(view.card_amount) : cardN;
   const change = Math.max(0, tenderedN - cashPart);
   const short = Math.max(0, cashPart - tenderedN);
 
@@ -141,7 +187,7 @@ export default function CheckoutPage() {
   useEffect(() => {
     idem.current = newIdempotencyKey();
     setError(null);
-  }, [method, tendered, card, total, split, selected]);
+  }, [method, tendered, card, total, split, selected, wantWaived]);
 
   const terminalOn = !!term.data?.enabled && terminalId !== null && !manualCard && (method === "card" || method === "mixed");
   // Square リーダー（iPad の Bluetooth・Square のアプリ経由）。送る先が端末ではなく Square のアプリになる
@@ -152,15 +198,16 @@ export default function CheckoutPage() {
     total > 0 &&
     ((method === "cash" && tendered !== "" && tenderedN >= total) ||
       method === "card" ||
-      (method === "mixed" && cardN > 0 && cardN < total && tendered !== "" && tenderedN >= cashPart) ||
+      (method === "mixed" && cardN > 0 && cardN < beforeFee && mixedCardCharge > 0 && tendered !== "" && tenderedN >= cashPart) ||
       method === "tsuke");
+  const mixedCardMissing = method === "mixed" && (cardN <= 0 || cardN >= beforeFee);
 
   function payments() {
     if (method === "cash") return [{ method: "cash", amount: total, tendered: tenderedN }];
     if (method === "card") return [{ method: "card", amount: total, card_reference: cardRef }];
     if (method === "mixed")
       return [
-        { method: "card", amount: cardN, card_reference: cardRef },
+        { method: "card", amount: mixedCardCharge, card_reference: cardRef },
         { method: "cash", amount: cashPart, tendered: tenderedN },
       ];
     return [{ method: "receivable", amount: total, debtor_name: debtor || visit?.customer_display || "" }];
@@ -170,7 +217,11 @@ export default function CheckoutPage() {
     setBusy(true);
     setError(null);
     try {
-      const c = await api<Checkout>(`/api/visits/${id}/checkouts`, { method: "POST", idempotencyKey: idem.current, body: { line_ids: lineIds, payments: payments() } });
+      const c = await api<Checkout>(`/api/visits/${id}/checkouts`, {
+        method: "POST",
+        idempotencyKey: idem.current,
+        body: { line_ids: lineIds, payments: payments(), card_fee_waived: wantWaived },
+      });
       setResult(c);
       setConfirmOpen(false);
       reloadFloor();
@@ -198,9 +249,10 @@ export default function CheckoutPage() {
         body: {
           terminal_id: terminalId,
           line_ids: lineIds,
-          card_amount: method === "card" ? total : cardN,
+          card_amount: method === "card" ? total : mixedCardCharge,
           cash_amount: method === "mixed" ? cashPart : 0,
           cash_tendered: method === "mixed" ? tenderedN : null,
+          card_fee_waived: wantWaived,
         },
       });
       rememberTerminal(terminalId);
@@ -308,7 +360,12 @@ export default function CheckoutPage() {
                 現金 {yen(cash.amount)}（お預かり {yen(cash.tendered)}）
               </div>
             )}
-            {cardP && <div>カード {yen(cardP.amount)}</div>}
+            {cardP && (
+              <div>
+                カード {yen(cardP.amount)}
+                {Number(result.card_fee) > 0 && <span className="text-lg">（うちカード手数料 {yen(result.card_fee)}）</span>}
+              </div>
+            )}
             {rec && <div style={{ color: "var(--color-warn)" }}>ツケ（未収） {yen(rec.amount)}</div>}
           </div>
         </div>
@@ -328,6 +385,7 @@ export default function CheckoutPage() {
                 setSplit(false);
                 setTendered("");
                 setCard("");
+                setFeeWaived(false);
                 visitQ.reload(false);
               }}
             >
@@ -399,6 +457,7 @@ export default function CheckoutPage() {
               <div className="text-lg font-semibold" style={{ color: "var(--color-accent)" }}>
                 {RATE_LABEL[rateMethod]}のお支払い（サービス料 {Number(byMethod[rateMethod]?.rate ?? 0)}%）
                 {method === "mixed" && " ・ 現金＋カードはカードの料率"}
+                {isCard && hasCardFee && (wantWaived ? " ・ カード手数料なし" : ` ・ カード手数料 ${feeRate}%${method === "mixed" ? "（カードの分だけ）" : ""}`)}
               </div>
             )}
             {view && (
@@ -431,6 +490,12 @@ export default function CheckoutPage() {
                   <div className="flex justify-between">
                     <span>端数調整</span>
                     <span>{yen(view.rounding_adjustment, { sign: true })}</span>
+                  </div>
+                )}
+                {feeAmount > 0 && (
+                  <div className="flex justify-between font-semibold" style={{ color: "var(--color-text)" }} data-testid="card-fee-line">
+                    <span>カード手数料（{feeRate}%）</span>
+                    <span>{yen(feeAmount)}</span>
                   </div>
                 )}
               </div>
@@ -483,7 +548,8 @@ export default function CheckoutPage() {
           <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }}>
             {tabs.map((t) => {
               // 支払方法でサービス料率が変わる店は、ボタンにその方法の合計を出す（押す前に金額の違いが分かる）
-              const amount = byMethod[RATE_METHOD[t.key]]?.total;
+              // 現金＋カードの手数料はカードで払う分で決まるので、手数料のある店は金額を出さない
+              const amount = t.key === "mixed" && hasCardFee ? undefined : byMethod[RATE_METHOD[t.key]]?.total;
               return (
                 <button
                   key={t.key}
@@ -507,6 +573,27 @@ export default function CheckoutPage() {
           </div>
 
           <section className="card space-y-3">
+            {isCard && hasCardFee && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-2"
+                style={{ background: "var(--color-panel2)", border: `2px solid ${wantWaived ? "var(--color-warn)" : "var(--color-border)"}` }}
+                data-testid="card-fee-box"
+              >
+                <div className="text-xl">
+                  {wantWaived ? (
+                    <strong style={{ color: "var(--color-warn)" }}>カード手数料 {feeRate}% を外しています</strong>
+                  ) : (
+                    <>
+                      カード手数料 <strong>{feeRate}%</strong>
+                      {feeAmount > 0 && <span className="num"> ＋{yen(feeAmount)}</span>}
+                    </>
+                  )}
+                </div>
+                <button className={`btn btn-lg ${wantWaived ? "btn-primary" : ""}`} onClick={() => setFeeWaived((v) => !v)} disabled={busy} data-testid="card-fee-toggle">
+                  {wantWaived ? `手数料 ${feeRate}% を付ける` : `手数料 ${feeRate}% を外す`}
+                </button>
+              </div>
+            )}
             {method === "card" && terminalOn && (
               <div className="space-y-3">
                 <p className="text-2xl font-bold">
@@ -549,7 +636,18 @@ export default function CheckoutPage() {
                 <div className="space-y-3">
                   {method === "mixed" && (
                     <>
-                      <BigField label="カードで払う金額" value={card} active={field === "card"} onFocus={() => setField("card")} />
+                      <BigField
+                        label={hasCardFee ? "カードで払う分（手数料の前）" : "カードで払う金額"}
+                        value={card}
+                        active={field === "card"}
+                        onFocus={() => setField("card")}
+                      />
+                      {hasCardFee && cardN > 0 && (
+                        <div className="flex justify-between text-xl num" data-testid="mixed-card-charge">
+                          <span>カードで決済する金額{feeAmount > 0 ? `（手数料 ${yen(feeAmount)} 込み）` : ""}</span>
+                          <strong style={{ color: "var(--color-warn)" }}>{fresh ? yen(mixedCardCharge) : "計算中…"}</strong>
+                        </div>
+                      )}
                       <div className="flex justify-between text-xl num">
                         <span>現金で払う分</span>
                         <strong>{yen(cashPart)}</strong>
@@ -593,11 +691,11 @@ export default function CheckoutPage() {
               </div>
             )}
 
-            {method === "mixed" && cardN > 0 && (
+            {method === "mixed" && cardN > 0 && mixedCardCharge > 0 && (
               <p className="text-base" style={{ color: "var(--color-muted)" }}>
                 {terminalOn
-                  ? `カード分 ${yen(cardN)} を${squarePos ? " Square のアプリに渡します" : "決済端末に送ります"}。現金はお預かりして、カードの決済が終わったらお釣りを渡してください。`
-                  : `カード分 ${yen(cardN)} は決済端末で決済してから確定してください。`}
+                  ? `カード分 ${yen(mixedCardCharge)} を${squarePos ? " Square のアプリに渡します" : "決済端末に送ります"}。現金はお預かりして、カードの決済が終わったらお釣りを渡してください。`
+                  : `カード分 ${yen(mixedCardCharge)} は決済端末で決済してから確定してください。`}
               </p>
             )}
 
@@ -631,17 +729,17 @@ export default function CheckoutPage() {
                   ? squarePos
                     ? "Square のアプリを開いています…"
                     : "端末に送っています…"
-                  : method === "mixed" && (cardN <= 0 || cardN >= total)
+                  : mixedCardMissing
                     ? "カードの金額を入れてください"
                     : method === "mixed" && (short > 0 || tendered === "")
                       ? "お預かりを入れてください"
-                      : `${sendLabel}（カード ${yen(method === "card" ? total : cardN)}）`}
+                      : `${sendLabel}（カード ${yen(method === "card" ? total : mixedCardCharge)}）`}
               </button>
             ) : (
             <button className="btn btn-xl btn-ok w-full" disabled={!ready || busy} onClick={() => setConfirmOpen(true)}>
               {method === "cash" && (tendered === "" ? "お預かりを入れてください" : short > 0 ? "金額が足りません" : `会計する（お釣り ${yen(change)}）`)}
               {method === "card" && "端末で決済できた → 会計する"}
-              {method === "mixed" && (cardN <= 0 || cardN >= total ? "カードの金額を入れてください" : short > 0 || tendered === "" ? "お預かりを入れてください" : `会計する（お釣り ${yen(change)}）`)}
+              {method === "mixed" && (mixedCardMissing ? "カードの金額を入れてください" : short > 0 || tendered === "" ? "お預かりを入れてください" : `会計する（お釣り ${yen(change)}）`)}
               {method === "tsuke" && "ツケで会計する"}
             </button>
             )}
@@ -695,6 +793,12 @@ export default function CheckoutPage() {
                 <span>{yen(Number(view.service_charge) + Number(view.service_charge_tax))}</span>
               </div>
             )}
+            {isCard && hasCardFee && (
+              <div className="flex justify-between text-lg" style={{ color: wantWaived ? "var(--color-warn)" : "var(--color-muted)" }}>
+                <span>{wantWaived ? `カード手数料 ${feeRate}% は外しています` : `うちカード手数料（${feeRate}%）`}</span>
+                {!wantWaived && <span>{yen(feeAmount)}</span>}
+              </div>
+            )}
             {method === "card" && (
               <div className="flex justify-between">
                 <span>カード</span>
@@ -704,7 +808,7 @@ export default function CheckoutPage() {
             {method === "mixed" && (
               <div className="flex justify-between">
                 <span>カード</span>
-                <span>{yen(cardN)}</span>
+                <span>{yen(mixedCardCharge)}</span>
               </div>
             )}
             {(method === "cash" || method === "mixed") && (

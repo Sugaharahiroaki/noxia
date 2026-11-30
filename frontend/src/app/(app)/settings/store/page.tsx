@@ -146,6 +146,24 @@ export default function StoreSettingsPage() {
             </div>
           </section>
           <section className="card space-y-3">
+            <h2 className="font-bold">カード払いの手数料</h2>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <Field
+                label="カード払いの手数料（%）"
+                hint="TAX・サービス料込みの請求額に上乗せします（例: 12,000円 → 10% で 13,200円）。現金＋カードはカードで払う分だけ。会計画面の「手数料を外す」で会計ごとに外せます。0 = 手数料なし。"
+              >
+                <input
+                  className="input"
+                  inputMode="decimal"
+                  value={f.card_fee_rate ?? "0"}
+                  onChange={(e) => set({ card_fee_rate: e.target.value.trim() === "" ? "0" : e.target.value })}
+                  disabled={!canEdit}
+                  data-testid="card-fee-rate"
+                />
+              </Field>
+            </div>
+          </section>
+          <section className="card space-y-3">
             <h2 className="font-bold">端数処理</h2>
             <p className="text-sm" style={{ color: "var(--color-muted)" }}>
               それぞれ「何円単位で」「切り捨て・切り上げ・四捨五入」するかを決めます。1円単位は 1円未満の端数の処理です（合計の 1円単位は丸めない）。

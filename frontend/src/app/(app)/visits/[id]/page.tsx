@@ -578,7 +578,8 @@ export default function VisitDetailPage() {
             {(["cash", "card"] as const).map((m) => (
               <div key={m}>
                 <div className="text-sm" style={{ color: "var(--color-muted)" }}>
-                  {m === "cash" ? "現金" : "カード"}なら（税込・サービス料 {Number(visit.quote?.by_method?.[m]?.rate ?? 0)}%）
+                  {m === "cash" ? "現金" : "カード"}なら（税込・サービス料 {Number(visit.quote?.by_method?.[m]?.rate ?? 0)}%
+                  {Number(visit.quote?.by_method?.[m]?.card_fee_rate ?? 0) > 0 && `・手数料 ${Number(visit.quote?.by_method?.[m]?.card_fee_rate)}%`}）
                 </div>
                 <div className="text-4xl font-bold num leading-none" data-testid={`visit-total-${m}`}>
                   {yen(visit.quote?.by_method?.[m]?.total)}
@@ -654,6 +655,12 @@ function PricingInfo({ st }: { st: StoreSettings }) {
         </dd>
         <dt style={{ color: "var(--color-muted)" }}>合計の丸め</dt>
         <dd className="num">{st.total_rounding_unit > 1 ? roundingLabel(st.total_rounding_unit, st.total_rounding_mode) : "なし（1円単位）"}</dd>
+        {Number(st.card_fee_rate ?? 0) > 0 && (
+          <>
+            <dt style={{ color: "var(--color-muted)" }}>カード手数料</dt>
+            <dd className="num">{Number(st.card_fee_rate)}%（カードで払う分に上乗せ・会計画面で外せる）</dd>
+          </>
+        )}
       </dl>
     </section>
   );

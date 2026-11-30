@@ -73,7 +73,8 @@ export default function BillPage() {
           {q?.by_method?.cash && q.by_method.card && (
             // 支払方法でサービス料率が変わる店: 上は標準の料率の金額。現金・カードそれぞれの金額も出す
             <div className="text-base num mt-1" data-testid="bill-total-by-method">
-              現金 {yen(q.by_method.cash.total)}（{Number(q.by_method.cash.rate)}%）・ カード {yen(q.by_method.card.total)}（{Number(q.by_method.card.rate)}%）
+              現金 {yen(q.by_method.cash.total)}（{Number(q.by_method.cash.rate)}%）・ カード {yen(q.by_method.card.total)}（{Number(q.by_method.card.rate)}%
+              {Number(q.by_method.card.card_fee_rate ?? 0) > 0 && `・手数料 ${Number(q.by_method.card.card_fee_rate)}%`}）
             </div>
           )}
         </div>
