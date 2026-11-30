@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date, datetime
 from decimal import Decimal
+from unittest import mock
 
 from rest_framework.test import APIClient, APITestCase
 
+from apps.cash.models import BusinessDay
+from apps.core.business_date import TOKYO
 from apps.core.models import Company, CompanyMembership, IdempotencyRecord, OperatorAccessLog, StoreMembership, User
 from apps.core.testing import PASSWORD, add_employee, add_user, client_for, make_store, standard_fixture
 from apps.customers.models import Customer
@@ -282,6 +286,40 @@ class AggregationAndExportTests(TenancyBase):
         self.a2.store.save()
         r = client_for(self.owner_a).get(f"/api/companies/{cid}/summary")
         self.assertEqual({s["store_id"] for s in r.json()["stores"]}, {self.a1.store.id, self.a2.store.id})
+
+    def _open_day(self, fx, d):
+        """その店舗の開いている営業日を d にする（固定の日付で月またぎを再現する）"""
+        BusinessDay.objects.filter(store=fx.store).update(date=d, status="open")
+
+    def test_company_summary_default_period_follows_business_date(self):
+        """暦は翌月 1 日の深夜でも、営業日がまだ前月末なら、既定の期間（今月）は前月末の営業日の月になる"""
+        nov30, night = date(2025, 11, 30), datetime(2025, 12, 1, 1, 30, tzinfo=TOKYO)   # 営業日の切替は 6:00
+        self._open_day(self.a1, nov30)
+        self._open_day(self.a2, nov30)
+        cid = self.a1.company.id
+        with mock.patch("django.utils.timezone.now", return_value=night):
+            self.checkout(self.a1, self.visit(self.a1))
+            r = client_for(self.owner_a).get(f"/api/companies/{cid}/summary")
+            self.assertEqual((r.json()["from"], r.json()["to"]), ("2025-11-01", "2025-11-30"))
+            self.assertEqual(Decimal(r.json()["total"]["total"]), Decimal("2500"))
+            # レジを締めたあと（開いている営業日なし）も、切替時刻の前なら営業日は前月末
+            BusinessDay.objects.filter(store__company=self.a1.company).update(status="closed")
+            r = client_for(self.owner_a).get(f"/api/companies/{cid}/summary")
+            self.assertEqual((r.json()["from"], r.json()["to"]), ("2025-11-01", "2025-11-30"))
+            self.assertEqual(Decimal(r.json()["total"]["total"]), Decimal("2500"))
+            # 期間を指定したときはそのまま
+            r = client_for(self.owner_a).get(f"/api/companies/{cid}/summary", {"from": "2025-12-01", "to": "2025-12-31"})
+            self.assertEqual(Decimal(r.json()["total"]["total"]), Decimal("0"))
+
+    def test_company_summary_default_period_covers_each_store_business_date(self):
+        """店舗ごとにいまの営業日がずれているとき（片方は前月末のまま、片方は翌月 1 日）は、両方の営業日が入る"""
+        self._open_day(self.a1, date(2025, 11, 30))
+        self._open_day(self.a2, date(2025, 12, 1))
+        self.checkout(self.a1, self.visit(self.a1))
+        self.checkout(self.a2, self.visit(self.a2, user=self.staff_a2))
+        r = client_for(self.owner_a).get(f"/api/companies/{self.a1.company.id}/summary")
+        self.assertEqual((r.json()["from"], r.json()["to"]), ("2025-11-01", "2025-12-01"))
+        self.assertEqual(Decimal(r.json()["total"]["total"]), Decimal("5000"))
 
     def test_csv_export_permissions_and_scope(self):
         va = self.visit(self.a1)

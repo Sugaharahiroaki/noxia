@@ -219,9 +219,6 @@ class CompanySummaryView(APIView):
         role = company_role_for(request.user, company)
         if role == "operator":
             OperatorAccessLog.objects.create(user=request.user, company=company, method=request.method, path=request.path[:300])
-        today = date.today()
-        f = parse_date(request.query_params.get("from") or "") or today.replace(day=1)
-        t = parse_date(request.query_params.get("to") or "") or today
         allowed = []
         for store in Store.objects.filter(company=company):
             try:
@@ -232,6 +229,12 @@ class CompanySummaryView(APIView):
                 allowed.append(store)
         if not allowed:
             raise ApiError("forbidden", "この会社で集計を参照できる店舗がありません。", status=403)
+        # 既定の期間は営業日で決める（暦の日付だと、月初の 0 時〜営業日の切替時刻のあいだに前月末の営業日が外れる）。
+        # 店舗ごとにいまの営業日がずれているとき（切替時刻・締めの違い）は、どの店舗のいまの営業日も入るように
+        # 「いちばん早い営業日の月の 1 日」〜「いちばん遅い営業日」にする
+        days = [current_business_date(s) for s in allowed]
+        f = parse_date(request.query_params.get("from") or "") or min(days).replace(day=1)
+        t = parse_date(request.query_params.get("to") or "") or max(days)
         rows = [{"store_id": s.id, "store_name": s.name, "is_active": s.is_active, **sales_summary([s.id], f, t)} for s in allowed]
         return Response({"company": {"id": company.id, "name": company.name}, "from": f, "to": t, "stores": rows,
                          "total": sales_summary([s.id for s in allowed], f, t), "store_count": len(allowed)})
