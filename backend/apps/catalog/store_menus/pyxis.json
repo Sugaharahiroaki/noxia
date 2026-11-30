@@ -1,0 +1,79 @@
+{
+  "source": "店内メニュー（SET MENU・COCKTAIL & DRINK・SHOTS・CHAMPAGNE・BOTTLE MENU）の写真から 2026-11-19 に登録",
+  "company": {"code": "pixis", "name": "照尾　一将"},
+  "store": {"code": "0002", "name": "LOUNGE PIXIS"},
+  "settings": {
+    "settings_note": "メニュー（店内の SET MENU・COCKTAIL & DRINK・SHOTS・CHAMPAGNE・BOTTLE MENU の写真）から登録。\n・セット: 飲み放題 60分 3,500円／ボトル制 2時間制 4,000円（1人あたり。どちらも tax20%）\n・tax20%: サービス料 20% として設定（価格は税込扱い。合計＝表示価格×1.2。消費税は合計の 10/110）。メニューに現金割引の記載はないので、支払方法で料率は変えない\n・指名料 1,000円／同伴料 2,000円（指名料の文字は写真の反射で一部読めないが、位置と金額から指名料とした）\n・ボトルメニュー（焼酎・ウイスキー・ブランデー・その他）はボトルキープ対象\n【仮設定・要確認】延長料金（メニューに記載なし。飲み放題は 60分ごと 3,500円にしている。ボトル制は 2026-12-01 にオーナーの指定で 120分 4,000円）／場内指名料・呼び（記載なし。未設定のため登録できない）／キャストドリンク（メニューに無いので未登録）／飲み放題に含むドリンクは 0 円の商品を作っていない（伝票に入れない運用）／バック・卓（未登録）",
+    "price_basis": "per_person",
+    "prices_include_tax": true,
+    "default_tax_rate": "10.00",
+    "service_charge_enabled": true,
+    "service_charge_rate": "20.00",
+    "service_charge_target": "all",
+    "service_charge_after_discount": true,
+    "nomination_fee": 1000,
+    "douhan_fee": 2000
+  },
+  "courses": [
+    {
+      "name": "飲み放題 60分", "kind": "セット", "price": 3500, "duration_minutes": 60,
+      "extension_price": 3500, "extension_minutes": 60,
+      "note": "ビール・ハイボール・焼酎など各種。【仮設定】延長料金はメニューに記載なし（60分ごとにセットと同額）"
+    },
+    {
+      "name": "ボトル制 2時間", "kind": "セット", "price": 4000, "duration_minutes": 120,
+      "extension_price": 4000, "extension_minutes": 120,
+      "note": "2時間制。延長は 120分 4,000円（メニューに記載なし。2026-12-01 にオーナーの指定で決定）"
+    }
+  ],
+  "categories": [
+    {"name": "ドリンク", "kind": "drink", "products": [
+      {"name": "生ビール", "price": 1000},
+      {"name": "カクテル各種", "price": 1000},
+      {"name": "焼酎", "price": 1000},
+      {"name": "ウイスキー", "price": 1000},
+      {"name": "ソフトドリンク", "price": 600, "note": "ウーロン茶・緑茶・コーラ・ジンジャーエール 他"}
+    ]},
+    {"name": "ショット", "kind": "shot", "products": [
+      {"name": "ショット", "price": 2000},
+      {"name": "テキーラ観覧車", "price": 30000},
+      {"name": "テキーラタワー", "price": 50000}
+    ]},
+    {"name": "シャンパン", "kind": "bottle", "products": [
+      {"name": "ベルエポック", "price": 70000},
+      {"name": "クリスタル", "price": 100000},
+      {"name": "アルマンドゴールド", "price": 140000},
+      {"name": "アルマンドグリーン", "price": 250000},
+      {"name": "アルマンドレッド", "price": 250000},
+      {"name": "エンジェル（黒）", "price": 140000},
+      {"name": "エンジェル（白）", "price": 270000}
+    ]},
+    {"name": "オリジナルシャンパン", "kind": "bottle", "products": [
+      {"name": "オリシャン WHITE", "price": 25000, "note": "PYXIS LOUNGE ORIGINAL CHAMPAGNE WHITE"},
+      {"name": "オリシャン GOLD", "price": 35000, "note": "PYXIS LOUNGE ORIGINAL CHAMPAGNE GOLD"},
+      {"name": "オリシャン RED", "price": 50000, "note": "PYXIS LOUNGE ORIGINAL CHAMPAGNE RED"}
+    ]},
+    {"name": "焼酎ボトル", "kind": "bottle", "products": [
+      {"name": "黒霧島", "price": 7000, "is_bottle_keepable": true},
+      {"name": "富乃宝山", "price": 10000, "is_bottle_keepable": true},
+      {"name": "茜霧島", "price": 10000, "is_bottle_keepable": true},
+      {"name": "吉四六（瓶）", "price": 10000, "is_bottle_keepable": true},
+      {"name": "吉四六（陶器）", "price": 12000, "is_bottle_keepable": true},
+      {"name": "いいちこフラスコ", "price": 18000, "is_bottle_keepable": true}
+    ]},
+    {"name": "ウイスキーボトル", "kind": "bottle", "products": [
+      {"name": "角", "price": 6000, "is_bottle_keepable": true},
+      {"name": "白州", "price": 25000, "is_bottle_keepable": true, "note": "HAKUSHU SINGLE MALT"},
+      {"name": "山崎", "price": 25000, "is_bottle_keepable": true, "note": "YAMAZAKI SINGLE MALT"},
+      {"name": "響", "price": 30000, "is_bottle_keepable": true, "note": "HIBIKI JAPANESE HARMONY"}
+    ]},
+    {"name": "ブランデーボトル", "kind": "bottle", "products": [
+      {"name": "コルトンブルー", "price": 30000, "is_bottle_keepable": true, "note": "メニューの表記のまま"}
+    ]},
+    {"name": "その他ボトル", "kind": "bottle", "products": [
+      {"name": "柚子小町", "price": 7000, "is_bottle_keepable": true},
+      {"name": "茉莉花", "price": 7000, "is_bottle_keepable": true},
+      {"name": "鍛高譚（梅）", "price": 6000, "is_bottle_keepable": true}
+    ]}
+  ]
+}
