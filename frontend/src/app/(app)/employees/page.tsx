@@ -10,7 +10,12 @@ import { useTx } from "@/lib/terms";
 import type { Employee } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
-type Wages = { current: string; history: { id: number; hourly_wage: string; effective_from: string; note: string; created_by_name: string; created_at: string }[] };
+type Wages = {
+  current: string;
+  /** いまの送り 1 件の額（空 = 送りの報酬なし） */
+  current_send: string;
+  history: { id: number; hourly_wage: string; per_send_amount: string; effective_from: string; note: string; created_by_name: string; created_at: string }[];
+};
 /** 従業員 1 人の「会計の%」のバック（/api/staff/employees/:id/designation-backs）。store は店舗の設定 */
 type EmpBackRow = {
   target: string;
@@ -407,6 +412,7 @@ function WageModal({ employee, onClose, canEdit, setSave }: { employee: Employee
   const [data, setData] = useState<Wages | null>(null);
   const [err, setErr] = useState<unknown>(null);
   const [wage, setWage] = useState("");
+  const [send, setSend] = useState("");
   const [from, setFrom] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -427,12 +433,18 @@ function WageModal({ employee, onClose, canEdit, setSave }: { employee: Employee
         <div className="space-y-3">
           <div className="card-2">
             現在の時給: <span className="text-2xl font-bold num">{data.current ? yen(data.current) : "未設定"}</span>
+            {data.current_send && (
+              <span className="ml-4">
+                送り 1件: <span className="text-2xl font-bold num">{yen(data.current_send)}</span>
+              </span>
+            )}
           </div>
           <table className="table num">
             <thead>
               <tr>
                 <th>適用開始日</th>
                 <th>時給</th>
+                <th>送り 1件</th>
                 <th>メモ</th>
                 <th>登録者</th>
               </tr>
@@ -442,6 +454,7 @@ function WageModal({ employee, onClose, canEdit, setSave }: { employee: Employee
                 <tr key={h.id}>
                   <td>{fmtDate(h.effective_from)}</td>
                   <td>{yen(h.hourly_wage)}</td>
+                  <td>{Number(h.per_send_amount) > 0 ? yen(h.per_send_amount) : "—"}</td>
                   <td>{h.note}</td>
                   <td>{h.created_by_name}</td>
                 </tr>
@@ -454,6 +467,9 @@ function WageModal({ employee, onClose, canEdit, setSave }: { employee: Employee
               <div className="grid grid-cols-2 gap-2">
                 <Field label="時給（円）">
                   <input className="input" inputMode="numeric" value={wage} onChange={(e) => setWage(e.target.value.replace(/[^\d]/g, ""))} />
+                </Field>
+                <Field label="送り 1件（円・ドライバーだけ）" hint="入れた人は、退勤のときに送り件数を聞きます。報酬 = 時給×勤務時間 ＋ 送り件数×この額。">
+                  <input className="input" inputMode="numeric" placeholder="0" value={send} onChange={(e) => setSend(e.target.value.replace(/[^\d]/g, ""))} />
                 </Field>
                 <Field label="適用開始日">
                   <input type="date" className="input" value={from} onChange={(e) => setFrom(e.target.value)} />
@@ -469,10 +485,11 @@ function WageModal({ employee, onClose, canEdit, setSave }: { employee: Employee
                   setBusy(true);
                   setSave({ kind: "saving" });
                   try {
-                    await api(`/api/staff/employees/${employee.id}/wages`, { method: "POST", body: { hourly_wage: wage, effective_from: from, note } });
+                    await api(`/api/staff/employees/${employee.id}/wages`, { method: "POST", body: { hourly_wage: wage, per_send_amount: send || "0", effective_from: from, note } });
                     const d = await api<Wages>(`/api/staff/employees/${employee.id}/wages`);
                     setData(d);
                     setWage("");
+                    setSend("");
                     setSave({ kind: "saved" });
                   } catch (e) {
                     setErr(e);

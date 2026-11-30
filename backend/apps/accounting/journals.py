@@ -1,7 +1,8 @@
 """
 NOXIA の記録から仕訳を作る（freee への連携・仕訳CSVの元データ）。
 
-- 1つの元データ（締めた営業日・銀行入金・納付・経費・資金移動・カード入金・振込の支払い）から1件の仕訳。
+- 1つの元データ（締めた営業日・銀行入金・納付・経費・資金移動・カード入金・振込の支払い・月払いの人の月末の未払金）から1件の仕訳。
+- 月払いの人の報酬は月末に 報酬 ／ 未払金 を立て、翌月の締め払いで 未払金 ／ 現金・預金 にする（payroll_accruals）。
   sync_key = 事業者:種類:ID で一意にし、何度作り直しても二重にならない。
 - 元データが変わった・取り消された場合は、同じ仕訳の内容が変わる（revision が上がる）／is_void になる。
 - 店舗の日次仕訳は「締め済み」の営業日だけ作る（締め前は数字が動くため）。
@@ -10,10 +11,11 @@ NOXIA の記録から仕訳を作る（freee への連携・仕訳CSVの元デ�
 """
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from django.db import transaction
@@ -294,7 +296,17 @@ def daily_store_lines(day, taxpayer: TaxPayer | None = None) -> tuple[list[dict]
     totals = defaultdict(lambda: ZERO)
     per_employee: dict[tuple, Decimal] = defaultdict(lambda: ZERO)
     undetermined = 0
+    from apps.staff.payroll import settles_accrual
+
     for ep in eps:
+        gross = ep.amount + ep.withholding_amount + ep.deduction_amount
+        totals["cash"] += ep.amount
+        totals["withholding"] += ep.withholding_amount
+        totals["deduction"] += ep.deduction_amount
+        if settles_accrual(ep):
+            # 月払いの人の前月分の締め払い: 月末に立てた未払金を消す（費用は月末の未払金の仕訳で計上済み）
+            per_employee[("accrued_card", ep.employee_id, ep.employee.display_name)] += gross
+            continue
         rec = getattr(ep, "withholding", None)
         if rec is not None and rec.tax_category == "salary":
             key = "salary"
@@ -304,12 +316,8 @@ def daily_store_lines(day, taxpayer: TaxPayer | None = None) -> tuple[list[dict]
             key = "cast_fee"
         if rec is None or rec.status == "needs_review":
             undetermined += 1
-        gross = ep.amount + ep.withholding_amount + ep.deduction_amount
         per_employee[(key, ep.employee_id, ep.employee.display_name)] += gross
-        totals["cash"] += ep.amount
-        totals["withholding"] += ep.withholding_amount
-        totals["deduction"] += ep.deduction_amount
-    labels = {"cast_fee": "キャスト報酬（日払い）", "salary": "給与（日払い）", "outsourcing": "業務委託費（日払い）"}
+    labels = {"cast_fee": "キャスト報酬（日払い）", "salary": "給与（日払い）", "outsourcing": "業務委託費（日払い）", "accrued_card": "未払金の支払い（締め払い）"}
     for (key, emp_id, name), gross in sorted(per_employee.items(), key=lambda x: (x[0][0], x[0][1])):
         lines.append(_line("debit", key, gross, memo=f"{labels[key]} {name}", employee_id=emp_id))
     if totals["cash"]:
@@ -329,6 +337,77 @@ def daily_store_lines(day, taxpayer: TaxPayer | None = None) -> tuple[list[dict]
         lines.append(_line("debit", "cash", diff, memo="現金過剰"))
         lines.append(_line("credit", "cash_overage", diff, memo=f"現金過剰 {day.difference_reason}"))
     return lines, warnings
+
+
+def _month_ends(start: date, end: date) -> list[date]:
+    out = []
+    d = start.replace(day=1)
+    while d <= end:
+        me = d.replace(day=calendar.monthrange(d.year, d.month)[1])
+        if start <= me <= end:
+            out.append(me)
+        d = me + timedelta(days=1)
+    return out
+
+
+PAYROLL_ACCRUAL_KEYS = {"salary": "salary", "outsourcing_fee": "outsourcing"}
+
+
+def payroll_accruals(taxpayer: TaxPayer, store_ids: list[int], start: date, end: date) -> int:
+    """
+    月払いの人（月末にキャスト契約の支払方法が月払い）の、月末の未払金の仕訳（店舗・人・月ごとに 1 件）。
+      借方 報酬の科目（税務区分: 給与 → 給料、業務委託 → 外注費、それ以外・要確認 → 支払報酬料）／ 貸方 未払金
+      金額 = その月の支給対象額 − その月の分として月末までに精算した額（staff.payroll.accrued_for_month）
+    翌月以降に払った締め払いは、その支払いの仕訳で 未払金 ／ 現金・預金 になる（staff.payroll.settles_accrual）。
+    月が終わってから（その店舗の営業日が翌月になってから）作る。金額が 0 以下になった・月払いでなくなった月の仕訳は取消にする。
+    """
+    from apps.core.business_date import current_business_date
+    from apps.core.models import Store
+    from apps.staff import payroll
+    from apps.staff.models import BackEntry, Employee, Shift
+
+    from .compensation import tax_profile
+    from .models import CastContract
+
+    month_ends = _month_ends(start, end)
+    if not month_ends:
+        return 0
+    monthly_ids = set(
+        CastContract.objects.filter(company=taxpayer.company, is_active=True, payment_method__in=payroll.MONTHLY_METHODS).values_list("employee_id", flat=True)
+    )
+    count = 0
+    for store in Store.objects.filter(id__in=store_ids).select_related("settings"):
+        today = current_business_date(store)
+        for me in month_ends:
+            if me >= today:
+                continue
+            ms = me.replace(day=1)
+            tag = f"{me:%Y-%m}"
+            existing = {
+                int(sid.split(":")[1])
+                for sid in Journal.objects.filter(taxpayer=taxpayer, source_type="payroll_accrual", source_id__startswith=f"{store.id}:",
+                                                  source_id__endswith=f":{tag}").values_list("source_id", flat=True)
+            }
+            worked = set(Shift.objects.filter(store=store, business_date__gte=ms, business_date__lte=me).values_list("employee_id", flat=True))
+            worked |= set(BackEntry.objects.filter(store=store, business_date__gte=ms, business_date__lte=me).values_list("employee_id", flat=True))
+            for emp in Employee.objects.filter(company=taxpayer.company, id__in=(worked & monthly_ids) | existing).order_by("id"):
+                amount = payroll.accrued_for_month(store, emp, ms, me) if payroll.is_monthly(emp, me) else ZERO
+                if amount <= 0 and emp.id not in existing:
+                    continue
+                profile = tax_profile(emp, store, me)
+                key = PAYROLL_ACCRUAL_KEYS.get(profile["category"], "cast_fee")
+                warnings = [] if profile["confirmed"] else [f"{emp.display_name}さんの税務区分が確認前のため、支払報酬料として計上しています（キャスト契約・税務区分で確認してください）。"]
+                lines = []
+                if amount > 0:
+                    lines = [
+                        _line("debit", key, amount, memo=f"{emp.display_name} {me.month}月分（月払い）", employee_id=emp.id),
+                        _line("credit", "accrued_card", amount, memo=f"未払金 {emp.display_name} {me.month}月分", employee_id=emp.id),
+                    ]
+                upsert(taxpayer, store=store, source_type="payroll_accrual", source_id=f"{store.id}:{emp.id}:{tag}", issue_date=me,
+                       description=f"{store.name} {emp.display_name} {me.year}年{me.month}月分の報酬（月払い・月末の未払金）", lines=lines,
+                       warnings=warnings, void=amount <= 0)
+                count += 1
+    return count
 
 
 def _main_tax(checkout) -> str:
@@ -375,9 +454,13 @@ def build(taxpayer: TaxPayer, start: date, end: date) -> dict:
                description=f"{dep.store.name} 売上金の銀行入金", lines=[_line("debit", "bank", dep.amount), _line("credit", "cash", dep.amount)])
         count += 1
     # 振込などレジ以外のキャスト・従業員への支払い
+    from apps.staff.payroll import settles_accrual
+
     for ep in EmployeePayment.objects.filter(store_id__in=store_ids, cash_movement__isnull=True, business_date__gte=start, business_date__lte=end).select_related("withholding", "employee", "store"):
         rec = getattr(ep, "withholding", None)
-        if rec is not None and rec.tax_category == "salary":
+        if settles_accrual(ep):
+            key = "accrued_card"  # 月払いの人の前月分: 月末に立てた未払金を消す
+        elif rec is not None and rec.tax_category == "salary":
             key = "salary"
         elif rec is not None and rec.tax_category == "outsourcing_fee":
             key = "outsourcing"
@@ -392,6 +475,7 @@ def build(taxpayer: TaxPayer, start: date, end: date) -> dict:
         upsert(taxpayer, store=ep.store, source_type="employee_payment", source_id=ep.id, issue_date=ep.business_date,
                description=f"{ep.employee.display_name} への支払い（{ep.get_kind_display()}）", lines=lines, void=ep.is_voided)
         count += 1
+    count += payroll_accruals(taxpayer, store_ids, start, end)
     for r in TaxRemittance.objects.filter(taxpayer=taxpayer, paid_on__gte=start, paid_on__lte=end).select_related("month"):
         credit = {"bank": "bank", "cash_register": "cash", "owner_personal": "owner_in"}.get(r.paid_from, "bank")
         upsert(taxpayer, store=None, source_type="tax_remittance", source_id=r.id, issue_date=r.paid_on,

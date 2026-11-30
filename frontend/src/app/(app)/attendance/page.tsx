@@ -1,14 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { DailyPayoutBoard } from "@/components/DailyPayouts";
+import { useEffect, useRef, useState } from "react";
+import { DailyPayoutBoard, SendCountModal } from "@/components/DailyPayouts";
 import { DateRangeBar, useDateRange } from "@/components/DateRange";
 import { ConfirmDialog, Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Stat, type SaveState } from "@/components/ui";
-import { api, downloadFile, newIdempotencyKey } from "@/lib/api";
+import { api, ApiError, downloadFile, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
 import { addDays, fmtDate, fmtDateTime, fmtMinutes, fmtTime, monthStart, todayJst, toInt, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
-import type { DailyPayout, Employee } from "@/lib/types";
+import type { DailyPayout, Employee, PayoutDeductionOption, PayoutDeductionRow } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
 type Shift = {
@@ -18,6 +18,10 @@ type Shift = {
   business_date: string;
   clock_in: string;
   clock_out: string | null;
+  /** ドライバーの送り件数 */
+  send_count: number;
+  /** 送り 1 件の額（その営業日に有効な設定）。null = 送りの報酬がない人 */
+  send_rate: string | null;
   note: string;
   breaks: { id: number; started_at: string; ended_at: string | null }[];
   corrections: { id: number; reason: string; corrected_by_name: string; corrected_at: string }[];
@@ -40,10 +44,29 @@ type Statement = {
   balance_amount: string;
   payment_method: string;
   payment_method_label: string;
+  /** 月払い（月末締めで渡す人） */
+  monthly: boolean;
   daily_fixed_amount: string | null;
   missing_wage_setting: boolean;
-  shifts: { shift_id: number; business_date: string; minutes: number; hourly_wage: string | null; amount: string; open: boolean }[];
+  worked_days: number;
+  send_count: number;
+  send_amount: string;
+  shifts: { shift_id: number; business_date: string; minutes: number; hourly_wage: string | null; amount: string; open: boolean; send_count: number; send_amount: string }[];
   notice: string;
+};
+/** 締め払いのプレビュー（/api/staff/settlements） */
+type SettlementPreview = {
+  statement: Statement;
+  remaining_gross: string;
+  deductions: PayoutDeductionRow[];
+  deduction_options: PayoutDeductionOption[];
+  other_deduction_amount: string;
+  withholding_enabled: boolean;
+  category: string;
+  withholding_status: string;
+  withholding_amount: string;
+  reasons: string[];
+  net_amount: string;
 };
 type MyData = {
   employee: Employee | null;
@@ -72,7 +95,7 @@ export default function AttendancePage() {
         subtitle={
           tab === "today"
             ? "出勤・退勤を押すと、退勤した人のお渡し額（時給×勤務時間＋その日の確定バック）が出ます。手渡ししたら「渡した」を押してください。"
-            : "勤務時間×時給と確定バックに基づく支払集計です。所得税・社会保険・割増賃金などの法定控除は含みません（正式な給与計算ではありません）。"
+            : "勤務時間×時給・送り（ドライバー）・確定バックに基づく支払集計です。所得税・社会保険・割増賃金などの法定控除は含みません（正式な給与計算ではありません）。"
         }
         actions={
           <>
@@ -114,8 +137,10 @@ export default function AttendancePage() {
   );
 }
 
-function ClockButtons({ shift, employeeId, onDone, setSave }: { shift: Shift | null; employeeId: number | "me"; onDone: () => Promise<void>; setSave: (s: SaveState) => void }) {
+function ClockButtons({ shift, employeeId, employeeName, onDone, setSave }: { shift: Shift | null; employeeId: number | "me"; employeeName?: string; onDone: () => Promise<void>; setSave: (s: SaveState) => void }) {
   const [busy, setBusy] = useState(false);
+  // ドライバー（送り 1 件の額がある人）は退勤のときに送り件数を聞く
+  const [asking, setAsking] = useState(false);
   const onBreak = shift?.breaks.some((b) => !b.ended_at);
   async function run(path: string, body: unknown, label: string) {
     setBusy(true);
@@ -141,9 +166,23 @@ function ClockButtons({ shift, employeeId, onDone, setSave }: { shift: Shift | n
       <button className="btn btn-lg" disabled={busy} onClick={() => run(`/api/staff/shifts/${shift.id}/break`, { action: onBreak ? "end" : "start" }, "休憩を記録中…")}>
         {onBreak ? "休憩終了" : "休憩開始"}
       </button>
-      <button className="btn btn-danger btn-lg" disabled={busy} onClick={() => run(`/api/staff/shifts/${shift.id}/clock-out`, {}, "退勤を記録中…")}>
+      <button
+        className="btn btn-danger btn-lg"
+        disabled={busy}
+        onClick={() => (shift.send_rate ? setAsking(true) : run(`/api/staff/shifts/${shift.id}/clock-out`, {}, "退勤を記録中…"))}
+      >
         退勤
       </button>
+      {asking && (
+        <SendCountModal
+          row={{ employee_name: employeeName ?? shift.employee_name, send_rate: shift.send_rate }}
+          onClose={() => setAsking(false)}
+          onConfirm={async (n) => {
+            setAsking(false);
+            await run(`/api/staff/shifts/${shift.id}/clock-out`, { send_count: n }, "退勤を記録中…");
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -183,15 +222,27 @@ function MyTab({ setSave }: { setSave: (s: SaveState) => void }) {
       {d.today_payout && d.today_payout.status !== "absent" && (
         <div className="card flex flex-wrap items-center gap-4" style={{ borderColor: d.today_payout.status === "paid" ? "var(--color-ok)" : "var(--color-warn)" }}>
           <div>
-            <div className="text-lg">本日のお渡し{d.today_payout.working && "（退勤したら確定）"}</div>
+            <div className="text-lg">
+              {d.today_payout.pay_plan === "monthly" ? "本日の報酬（月払い・月末締めで受け取り）" : "本日のお渡し"}
+              {d.today_payout.working && "（退勤したら確定）"}
+            </div>
             <div className="text-sm num" style={{ color: "var(--color-muted)" }}>
-              勤務 {fmtMinutes(d.today_payout.worked_minutes)} {yen(d.today_payout.wage_amount)} ＋ バック {yen(d.today_payout.back_confirmed)}
+              勤務 {fmtMinutes(d.today_payout.worked_minutes)} {yen(d.today_payout.wage_amount)}
+              {d.today_payout.send_count > 0 && ` ＋ 送り ${d.today_payout.send_count}件 ${yen(d.today_payout.send_amount)}`} ＋ バック {yen(d.today_payout.back_confirmed)}
             </div>
           </div>
           <div className="ml-auto text-right">
             <div className="text-4xl font-bold num">{yen(d.today_payout.gross_amount)}</div>
             <div className="text-lg font-bold" style={{ color: d.today_payout.status === "paid" ? "var(--color-ok)" : "var(--color-warn)" }}>
-              {d.today_payout.status === "paid" ? "✓ 受け取り済み" : toInt(d.today_payout.paid_amount) > 0 ? `受け取り済み ${yen(d.today_payout.paid_amount)}` : d.today_payout.working ? "勤務中" : "未受け取り"}
+              {d.today_payout.status === "paid"
+                ? "✓ 受け取り済み"
+                : toInt(d.today_payout.paid_amount) > 0
+                  ? `受け取り済み ${yen(d.today_payout.paid_amount)}`
+                  : d.today_payout.working
+                    ? "勤務中"
+                    : d.today_payout.status === "monthly"
+                      ? "月末締めで受け取り"
+                      : "未受け取り"}
             </div>
           </div>
         </div>
@@ -200,7 +251,7 @@ function MyTab({ setSave }: { setSave: (s: SaveState) => void }) {
         <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
           <Stat label="勤務時間" value={fmtMinutes(d.statement.worked_minutes)} />
           <Stat label="時給分" value={yen(d.statement.wage_amount)} sub={d.statement.missing_wage_setting ? "時給未設定の勤務あり" : undefined} accent={d.statement.missing_wage_setting ? "warn" : undefined} />
-          <Stat label="確定バック" value={yen(d.statement.back_amount)} />
+          <Stat label="確定バック" value={yen(d.statement.back_amount)} sub={d.statement.send_count > 0 ? `送り ${d.statement.send_count}件 ${yen(d.statement.send_amount)}` : undefined} />
           <Stat label="支給対象額" value={yen(d.statement.gross_amount)} />
           <Stat label="支払済 / 残額" value={`${yen(d.statement.paid_amount)} / ${yen(d.statement.balance_amount)}`} />
         </div>
@@ -232,6 +283,7 @@ function ShiftTable({ shifts, onCorrect }: { shifts: Shift[]; onCorrect?: (s: Sh
             <th>退勤</th>
             <th>休憩</th>
             <th>勤務</th>
+            <th>送り</th>
             <th></th>
           </tr>
         </thead>
@@ -247,6 +299,7 @@ function ShiftTable({ shifts, onCorrect }: { shifts: Shift[]; onCorrect?: (s: Sh
                 {fmtMinutes(s.worked_minutes)}
                 {s.corrections.length > 0 && <span className="badge ml-1" title={s.corrections.map((c) => c.reason).join(" / ")}>修正{s.corrections.length}</span>}
               </td>
+              <td>{s.send_rate || s.send_count > 0 ? `${s.send_count}件` : "—"}</td>
               <td>
                 {onCorrect && (
                   <button className="btn btn-sm" onClick={() => onCorrect(s)}>
@@ -319,7 +372,7 @@ function AllShiftsTab({ setSave }: { setSave: (s: SaveState) => void }) {
               <div key={e.id} className="card-2 flex items-center gap-2">
                 <span className="font-semibold">{e.display_name}</span>
                 {open && <span className="badge badge-ok">{fmtTime(open.clock_in)}〜</span>}
-                <ClockButtons shift={open} employeeId={e.id} onDone={() => q.reload()} setSave={setSave} />
+                <ClockButtons shift={open} employeeId={e.id} employeeName={e.display_name} onDone={() => q.reload()} setSave={setSave} />
               </div>
             );
           })}
@@ -379,6 +432,7 @@ function fromLocalInput(v: string): string | null {
 function CorrectModal({ shift, onClose, onSaved, setSave }: { shift: Shift; onClose: () => void; onSaved: () => Promise<void>; setSave: (s: SaveState) => void }) {
   const [clockIn, setClockIn] = useState(toLocalInput(shift.clock_in));
   const [clockOut, setClockOut] = useState(toLocalInput(shift.clock_out));
+  const [sends, setSends] = useState(String(shift.send_count));
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
@@ -392,7 +446,11 @@ function CorrectModal({ shift, onClose, onSaved, setSave }: { shift: Shift; onCl
         setBusy(true);
         setSave({ kind: "saving" });
         try {
-          await api(`/api/staff/shifts/${shift.id}/correct`, { method: "POST", body: { clock_in: fromLocalInput(clockIn), clock_out: fromLocalInput(clockOut), reason } });
+          // 時刻は変えたときだけ送る（入力欄は分単位なので、そのまま送ると秒が消える・送り件数だけの修正で時刻が変わる）
+          const body: Record<string, unknown> = { send_count: toInt(sends), reason };
+          if (clockIn !== toLocalInput(shift.clock_in)) body.clock_in = fromLocalInput(clockIn);
+          if (clockOut !== toLocalInput(shift.clock_out)) body.clock_out = fromLocalInput(clockOut);
+          await api(`/api/staff/shifts/${shift.id}/correct`, { method: "POST", body });
           setSave({ kind: "saved" });
           await onSaved();
         } catch (e) {
@@ -411,6 +469,9 @@ function CorrectModal({ shift, onClose, onSaved, setSave }: { shift: Shift; onCl
         <Field label="退勤（空欄で勤務中）">
           <input type="datetime-local" className="input" value={clockOut} onChange={(e) => setClockOut(e.target.value)} />
         </Field>
+        <Field label="送り件数" hint={shift.send_rate ? `送り 1件 ${yen(shift.send_rate)}（従業員の時給の設定）` : "送り 1件の額が設定されていない人は、件数を入れても報酬は 0 円です。"}>
+          <input className="input" inputMode="numeric" value={sends} onChange={(e) => setSends(e.target.value.replace(/[^\d]/g, "").slice(0, 2))} />
+        </Field>
         <Field label="修正理由（必須・履歴に残ります）">
           <input className="input" value={reason} onChange={(e) => setReason(e.target.value)} />
         </Field>
@@ -423,6 +484,7 @@ function ManualModal({ employees, onClose, onSaved, setSave }: { employees: Empl
   const [emp, setEmp] = useState<number | null>(null);
   const [clockIn, setClockIn] = useState("");
   const [clockOut, setClockOut] = useState("");
+  const [sends, setSends] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
@@ -436,7 +498,7 @@ function ManualModal({ employees, onClose, onSaved, setSave }: { employees: Empl
         setBusy(true);
         setSave({ kind: "saving" });
         try {
-          await api("/api/staff/shifts", { method: "POST", idempotencyKey: newIdempotencyKey(), body: { employee_id: emp, clock_in: fromLocalInput(clockIn), clock_out: fromLocalInput(clockOut), note } });
+          await api("/api/staff/shifts", { method: "POST", idempotencyKey: newIdempotencyKey(), body: { employee_id: emp, clock_in: fromLocalInput(clockIn), clock_out: fromLocalInput(clockOut), send_count: toInt(sends), note } });
           setSave({ kind: "saved" });
           await onSaved();
         } catch (e) {
@@ -464,6 +526,9 @@ function ManualModal({ employees, onClose, onSaved, setSave }: { employees: Empl
         </Field>
         <Field label="退勤（任意）">
           <input type="datetime-local" className="input" value={clockOut} onChange={(e) => setClockOut(e.target.value)} />
+        </Field>
+        <Field label="送り件数（ドライバーだけ・任意）">
+          <input className="input" inputMode="numeric" value={sends} onChange={(e) => setSends(e.target.value.replace(/[^\d]/g, "").slice(0, 2))} />
         </Field>
         <Field label="メモ">
           <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
@@ -519,19 +584,23 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
   const [busy, setBusy] = useState(false);
   const [payFor, setPayFor] = useState<Statement | null>(null);
 
+  // 期間を続けて切り替えたとき、前の期間の集計があとから届いて上書きしないよう、最後に頼んだ集計の結果だけを出す
+  const loadSeq = useRef(0);
   async function load() {
     if (!range) return;
+    const mine = ++loadSeq.current;
     setBusy(true);
     try {
       const s = await api<Statement[]>(`/api/staff/statements?from=${from}&to=${to}`);
-      setStatements(s);
       const p = await api<PayPeriod[]>("/api/staff/pay-periods");
+      if (mine !== loadSeq.current) return;
+      setStatements(s);
       setPeriods(p);
       setErr(null);
     } catch (e) {
-      setErr(e);
+      if (mine === loadSeq.current) setErr(e);
     } finally {
-      setBusy(false);
+      if (mine === loadSeq.current) setBusy(false);
     }
   }
   // 期間が決まったら（初期は本日の営業日）集計する
@@ -550,14 +619,16 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
           </li>
           <li>
             <strong>日払い＋締め払いの人</strong>: 毎日の日払い（契約で決めた 1日の額）を引いた残りが「残額」です。締めの日は、期間を締めの範囲（「今月」など）にして
-            残額を渡し、「締め払いを記録」で記録してください。残額が 0 円になります。
+            「締め払い」で残額を渡してください。残額が 0 円になります。
           </li>
           <li>
-            <strong>月払いの人</strong>: 期間の支給対象額がそのまま残額です。渡したら同じく「締め払いを記録」で記録します。
+            <strong>月払いの人（月末締め）</strong>: 期間を「先月」にして、支払日に「締め払い」で渡します。店舗設定の控除（厚生費など）を差し引いた額を、レジの現金・振込などで渡せます。
+            翌月に払っても先月の分として数えるので、今月の残額には入りません。
           </li>
         </ul>
         <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-          日払い（レジの現金から渡した額）はレジ締めの現金出金に自動で入っています。締め払いはレジの現金とは別に記録します（レジ締めの計算は変わりません）。
+          日払いと「レジの現金」で渡した締め払いは、レジ締めの現金出金に自動で入ります。振込・レジ以外の現金はレジの計算を変えません。
+          月払いの人の報酬は、経理の仕訳で月末に未払金として立て、締め払いで消します。
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
@@ -582,6 +653,7 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
                 <th>支払方法</th>
                 <th>勤務時間</th>
                 <th>時給分</th>
+                <th>送り</th>
                 <th>確定バック</th>
                 <th>支給対象額</th>
                 <th>渡した額（日払い・締め払いなど）</th>
@@ -599,6 +671,7 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
                     {s.missing_wage_setting && <span className="badge badge-warn ml-1">時給未設定あり</span>}
                   </td>
                   <td>{yen(s.wage_amount)}</td>
+                  <td>{s.send_count > 0 ? `${s.send_count}件 ${yen(s.send_amount)}` : "—"}</td>
                   <td>{yen(s.back_amount)}</td>
                   <td className="font-bold">{yen(s.gross_amount)}</td>
                   <td>
@@ -616,7 +689,7 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
                   <td>
                     {can("payroll.pay") && (
                       <button className={`btn btn-sm ${toInt(s.balance_amount) > 0 ? "btn-primary" : ""}`} onClick={() => setPayFor(s)}>
-                        締め払いを記録
+                        締め払い
                       </button>
                     )}
                   </td>
@@ -731,18 +804,215 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
 }
 
 function PaymentModal({ statement, businessDate, onClose, onSaved, setSave }: { statement: Statement; businessDate: string | null; onClose: () => void; onSaved: () => Promise<void>; setSave: (s: SaveState) => void }) {
-  // 締め払いは締め日のあとに渡すことが多いので、集計している期間の最終日（今日より後なら今日）の分として記録する。
-  // こうすると、その期間の支払集計・キャスト集計の残額が 0 になり、次の期間には入らない
-  const recordOn = businessDate && statement.end_date > businessDate ? businessDate : statement.end_date;
+  const [mode, setMode] = useState<"settle" | "manual">(toInt(statement.balance_amount) > 0 ? "settle" : "manual");
+  return mode === "settle" ? (
+    <SettlementModal statement={statement} onClose={onClose} onSaved={onSaved} setSave={setSave} onManual={() => setMode("manual")} />
+  ) : (
+    <ManualPaymentModal statement={statement} businessDate={businessDate} onClose={onClose} onSaved={onSaved} setSave={setSave} />
+  );
+}
+
+/**
+ * 締め払い: 期間の残額から控除（店舗の控除項目・契約の控除）と源泉所得税を引いた額を渡す。
+ * 金額はすべてサーバーの計算（/api/staff/settlements）をそのまま出す。チェックを変えたら計算し直す。
+ */
+function SettlementModal({ statement, onClose, onSaved, setSave, onManual }: { statement: Statement; onClose: () => void; onSaved: () => Promise<void>; setSave: (s: SaveState) => void; onManual: () => void }) {
+  const [checked, setChecked] = useState<string[] | null>(null);
+  const [withholding, setWithholding] = useState("");
+  const [pv, setPv] = useState<SettlementPreview | null>(null);
+  const [method, setMethod] = useState<"cash" | "bank" | "other">(statement.payment_method === "monthly_bank" ? "bank" : "cash");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
+  const [changed, setChanged] = useState(false);
+  const query =
+    `employee=${statement.employee_id}&from=${statement.start_date}&to=${statement.end_date}` +
+    (checked !== null ? `&deductions=${checked.join(",")}` : "") +
+    (withholding ? `&withholding_amount=${withholding}` : "");
+  async function loadPreview() {
+    try {
+      const d = await api<SettlementPreview>(`/api/staff/settlements?${query}`);
+      setPv(d);
+      if (checked === null) setChecked(d.deduction_options.filter((o) => o.checked).map((o) => o.code));
+      setErr(null);
+      setChanged(false);
+    } catch (e) {
+      setErr(e);
+    }
+  }
+  useEffect(() => {
+    loadPreview();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query]);
+  const salaryInput = pv?.withholding_enabled && pv.category === "salary";
+  const net = pv ? toInt(pv.net_amount) : 0;
+  const options = (pv?.deduction_options ?? []).filter((o) => !o.done);
+  return (
+    <Modal
+      title={`${statement.employee_name} に締め払い（${fmtDate(statement.start_date)}〜${fmtDate(statement.end_date)} 分）`}
+      onClose={busy ? undefined : onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose} disabled={busy}>
+            やめる
+          </button>
+          {changed ? (
+            <button className="btn btn-primary btn-lg" onClick={loadPreview}>
+              最新の金額を見る
+            </button>
+          ) : (
+            <button
+              className="btn btn-ok btn-lg"
+              disabled={busy || !pv || net <= 0}
+              onClick={async () => {
+                if (!pv) return;
+                setBusy(true);
+                setSave({ kind: "saving" });
+                try {
+                  await api("/api/staff/settlements/pay", {
+                    method: "POST",
+                    idempotencyKey: newIdempotencyKey(),
+                    body: {
+                      employee_id: statement.employee_id,
+                      from: statement.start_date,
+                      to: statement.end_date,
+                      method,
+                      deductions: checked ?? [],
+                      expected_amount: String(net),
+                      ...(salaryInput && withholding ? { withholding_amount: withholding } : {}),
+                      note,
+                    },
+                  });
+                  setSave({ kind: "saved", label: `${statement.employee_name} に ${yen(net)} 渡しました` });
+                  await onSaved();
+                } catch (e) {
+                  setErr(e);
+                  setChanged(e instanceof ApiError && e.code === "amount_changed");
+                  setSave({ kind: "error", error: e });
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              {busy ? "記録中…" : `渡した（${yen(net)}）`}
+            </button>
+          )}
+        </>
+      }
+    >
+      <ErrorBox error={err} />
+      {!pv && !err && <Spinner />}
+      {pv && (
+        <div className="space-y-3">
+          <div className="card-2 num space-y-0.5">
+            <div className="flex justify-between">
+              <span>支給対象額（時給分{toInt(pv.statement.send_amount) > 0 ? "＋送り" : ""}＋確定バック）</span>
+              <span>{yen(pv.statement.gross_amount)}</span>
+            </div>
+            {toInt(pv.statement.paid_amount) + toInt(pv.statement.withheld_amount) + toInt(pv.statement.deducted_amount) > 0 && (
+              <div className="flex justify-between">
+                <span>この期間に精算済み（渡した額・控除など）</span>
+                <span>−{yen(toInt(pv.statement.paid_amount) + toInt(pv.statement.withheld_amount) + toInt(pv.statement.deducted_amount))}</span>
+              </div>
+            )}
+            <div className="flex justify-between font-semibold">
+              <span>残額</span>
+              <span>{yen(pv.remaining_gross)}</span>
+            </div>
+            {pv.deductions.map((d) => (
+              <div key={d.code} className="flex justify-between">
+                <span>
+                  {d.label}
+                  {d.calc === "percent" && `（${Number(d.value)}%）`}
+                </span>
+                <span>−{yen(d.amount)}</span>
+              </div>
+            ))}
+            {toInt(pv.withholding_amount) > 0 && (
+              <div className="flex justify-between">
+                <span>源泉所得税</span>
+                <span>−{yen(pv.withholding_amount)}</span>
+              </div>
+            )}
+            <div className="flex justify-between font-bold text-2xl pt-1">
+              <span>渡す額</span>
+              <span style={{ color: "var(--color-warn)" }}>{yen(net)}</span>
+            </div>
+          </div>
+          {options.length > 0 && (
+            <div className="space-y-2">
+              <div className="font-semibold">今回引くものにチェック</div>
+              {options.map((o) => {
+                const on = (checked ?? []).includes(o.code);
+                return (
+                  <label key={o.code} className="card-2 flex items-center gap-3 cursor-pointer text-lg">
+                    <input
+                      type="checkbox"
+                      className="h-6 w-6"
+                      checked={on}
+                      disabled={busy}
+                      onChange={(e) => setChecked(e.target.checked ? [...(checked ?? []), o.code] : (checked ?? []).filter((c) => c !== o.code))}
+                    />
+                    <span className="flex-1">
+                      {o.label} <span className="text-sm" style={{ color: "var(--color-muted)" }}>{Number(o.percent)}%</span>
+                    </span>
+                    <span className="num">−{yen(o.amount)}</span>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+          {salaryInput && (
+            <Field label="源泉所得税（給与計算ソフトで計算した額・円）" hint="給与の所得税は NOXIA では計算しません。なければ空欄のまま。">
+              <input className="input" inputMode="numeric" value={withholding} onChange={(e) => setWithholding(e.target.value.replace(/[^\d]/g, ""))} />
+            </Field>
+          )}
+          <div>
+            <span className="label">渡し方</span>
+            <div className="flex flex-wrap gap-2" role="group" aria-label="渡し方">
+              {(
+                [
+                  ["cash", "レジの現金"],
+                  ["bank", "振込"],
+                  ["other", "現金（レジ以外）"],
+                ] as const
+              ).map(([k, label]) => (
+                <button key={k} type="button" className={`btn ${method === k ? "btn-primary" : ""}`} onClick={() => setMethod(k)} aria-pressed={method === k}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="text-sm" style={{ color: "var(--color-muted)" }}>
+            {method === "cash"
+              ? "いま営業中の営業日のレジから出金します（レジ締めの理論現金から引かれます）。レジを開けていないときは渡せません。"
+              : "レジの計算は変わりません。"}
+            {" "}支払いは今日の日付で記録し、{fmtDate(statement.start_date)}〜{fmtDate(statement.end_date)} の分として数えます（この期間の残額が 0 になります）。
+          </p>
+          <Field label="メモ">
+            <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+          </Field>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={onManual} disabled={busy}>
+            金額を指定して記録する（前払い・その他）
+          </button>
+          {err != null && !changed && <p className="text-sm" style={{ color: "var(--color-danger)" }}>{errorMessage(err)}</p>}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+/** 金額を指定して記録する支払い（前払い・その他。振込・レジ以外の現金）。対象期間を付けて、その期間に数える */
+function ManualPaymentModal({ statement, businessDate, onClose, onSaved, setSave }: { statement: Statement; businessDate: string | null; onClose: () => void; onSaved: () => Promise<void>; setSave: (s: SaveState) => void }) {
   const [amount, setAmount] = useState(String(Math.max(0, toInt(statement.balance_amount))));
-  const [kind, setKind] = useState("settlement");
+  const [kind, setKind] = useState("advance");
   const [method, setMethod] = useState<"bank" | "other">("bank");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   return (
     <Modal
-      title={`${statement.employee_name} への締め払いを記録`}
+      title={`${statement.employee_name} への支払いを記録`}
       onClose={onClose}
       footer={
         <>
@@ -756,7 +1026,20 @@ function PaymentModal({ statement, businessDate, onClose, onSaved, setSave }: { 
               setBusy(true);
               setSave({ kind: "saving" });
               try {
-                await api("/api/staff/payments", { method: "POST", idempotencyKey: newIdempotencyKey(), body: { employee_id: statement.employee_id, amount: toInt(amount), method, kind, note, business_date: recordOn } });
+                await api("/api/staff/payments", {
+                  method: "POST",
+                  idempotencyKey: newIdempotencyKey(),
+                  body: {
+                    employee_id: statement.employee_id,
+                    amount: toInt(amount),
+                    method,
+                    kind,
+                    note,
+                    ...(businessDate ? { business_date: businessDate } : {}),
+                    period_start: statement.start_date,
+                    period_end: statement.end_date,
+                  },
+                });
                 setSave({ kind: "saved" });
                 await onSaved();
               } catch (e) {
@@ -775,38 +1058,27 @@ function PaymentModal({ statement, businessDate, onClose, onSaved, setSave }: { 
       <ErrorBox error={err} />
       <div className="card-2 mb-3 num space-y-0.5">
         <div className="flex justify-between">
-          <span>支給対象額（時給分＋確定バック）</span>
+          <span>支給対象額</span>
           <span>{yen(statement.gross_amount)}</span>
         </div>
         <div className="flex justify-between">
           <span>渡した額（日払いなど）</span>
           <span>−{yen(statement.paid_amount)}</span>
         </div>
-        {toInt(statement.deducted_amount) > 0 && (
-          <div className="flex justify-between">
-            <span>その他控除</span>
-            <span>−{yen(statement.deducted_amount)}</span>
-          </div>
-        )}
-        {toInt(statement.withheld_amount) > 0 && (
-          <div className="flex justify-between">
-            <span>源泉所得税</span>
-            <span>−{yen(statement.withheld_amount)}</span>
-          </div>
-        )}
         <div className="flex justify-between font-bold text-lg">
-          <span>残額（締めで渡す額）</span>
+          <span>残額</span>
           <span>{yen(statement.balance_amount)}</span>
         </div>
         <div className="text-sm" style={{ color: "var(--color-muted)" }}>
-          集計期間 {fmtDate(statement.start_date)} 〜 {fmtDate(statement.end_date)}。この支払いは {fmtDate(recordOn)} の分として記録します（この期間の残額が 0 になります）。
+          {fmtDate(statement.start_date)}〜{fmtDate(statement.end_date)} の分として数えます。控除（厚生費など）は引きません。残額をまとめて渡すときは「締め払い」を使ってください。
         </div>
       </div>
       <p className="text-sm mb-2" style={{ color: "var(--color-muted)" }}>
-        レジの現金から出す支払いはここでは記録できません（レジ締めの計算に入らないように、振込やレジ以外の現金で渡した分を記録します）。
+        ここではレジの現金から出す支払いは記録できません（レジから渡すときは「締め払い」か、レジ締めの画面の「日払い・前払い」）。
       </p>
       <div className="space-y-3">
-        <Field label="渡し方">
+        <div>
+          <span className="label">渡し方</span>
           <div className="flex flex-wrap gap-2" role="group" aria-label="渡し方">
             <button type="button" className={`btn btn-sm ${method === "bank" ? "btn-primary" : ""}`} onClick={() => setMethod("bank")} aria-pressed={method === "bank"}>
               振込
@@ -815,11 +1087,11 @@ function PaymentModal({ statement, businessDate, onClose, onSaved, setSave }: { 
               現金（レジ以外。封筒・オーナーの手元など）
             </button>
           </div>
-        </Field>
+        </div>
         <Field label="種別">
           <select className="input" value={kind} onChange={(e) => setKind(e.target.value)}>
-            <option value="settlement">締め支払い（残額）</option>
             <option value="advance">前払い</option>
+            <option value="settlement">締め支払い（残額）</option>
             <option value="other">その他</option>
           </select>
         </Field>

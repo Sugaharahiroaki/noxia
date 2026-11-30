@@ -33,7 +33,7 @@ from apps.core.permissions import (
 from apps.inventory.models import GoodsReceiptLine, PurchaseOrder, StockMovement
 from apps.sales.models import Checkout, OrderLine, Payment, Refund, Visit
 from apps.staff.models import BackEntry, EmployeePayment, Shift
-from apps.staff.payroll import shift_minutes, shift_wage
+from apps.staff.payroll import shift_minutes, shift_pay
 
 
 def _range(request) -> tuple[date, date]:
@@ -161,10 +161,10 @@ class BreakdownView(APIView):
         for s in shifts:
             mnt = shift_minutes(s)
             minutes += mnt
-            w, amt = shift_wage(s, mnt)
-            if w is None:
+            p = shift_pay(s, mnt)
+            if p["wage"] is None:
                 missing_wage += 1
-            wage_total += amt
+            wage_total += p["amount"] + p["send_amount"]
         back_total = sum(backs.values(), ZERO)
         labor_estimate = wage_total + back_total
         # 仕入（入荷金額）と経費
@@ -297,12 +297,14 @@ class ExportView(APIView):
             return _csv_response(request, f"backs_{tag}.csv", ["営業日", "従業員", "種別", "伝票番号", "明細", "基準額", "分配%", "金額", "状態", "確定時点", "理由"], rows, "export.backs")
         if kind == "attendance":
             qs = Shift.objects.filter(store=store, business_date__gte=f, business_date__lte=t).select_related("employee").prefetch_related("breaks").order_by("clock_in")
-            rows = [[s.business_date, s.employee.display_name, s.clock_in.isoformat(), s.clock_out.isoformat() if s.clock_out else "", shift_minutes(s), s.note] for s in qs]
-            return _csv_response(request, f"attendance_{tag}.csv", ["営業日", "従業員", "出勤", "退勤", "勤務分（休憩除く）", "メモ"], rows, "export.attendance")
+            rows = [[s.business_date, s.employee.display_name, s.clock_in.isoformat(), s.clock_out.isoformat() if s.clock_out else "", shift_minutes(s), s.send_count, s.note] for s in qs]
+            return _csv_response(request, f"attendance_{tag}.csv", ["営業日", "従業員", "出勤", "退勤", "勤務分（休憩除く）", "送り件数", "メモ"], rows, "export.attendance")
         if kind == "payroll":
             qs = EmployeePayment.objects.filter(store=store, business_date__gte=f, business_date__lte=t).select_related("employee").order_by("paid_at")
-            rows = [[p.business_date, p.employee.display_name, p.kind, p.method, p.amount, "取消" if p.is_voided else "", p.cash_movement_id or "", p.note] for p in qs]
-            return _csv_response(request, f"employee_payments_{tag}.csv", ["営業日", "従業員", "種別", "方法", "金額", "取消", "現金出金ID", "メモ"], rows, "export.payroll")
+            rows = [[p.business_date, p.employee.display_name, p.kind, p.method, p.amount, p.withholding_amount, p.deduction_amount,
+                     f"{p.period_start}〜{p.period_end}" if p.period_end else "", "取消" if p.is_voided else "", p.cash_movement_id or "", p.note] for p in qs]
+            return _csv_response(request, f"employee_payments_{tag}.csv", ["営業日", "従業員", "種別", "方法", "金額", "源泉所得税", "控除", "対象期間", "取消", "現金出金ID", "メモ"],
+                                 rows, "export.payroll")
         if kind == "inventory":
             qs = StockMovement.objects.filter(store=store, occurred_at__date__gte=f, occurred_at__date__lte=t).select_related("product").order_by("occurred_at")
             rows = [[m.occurred_at.isoformat(), m.product.name, m.kind, m.quantity, "理論" if m.is_theoretical else "", m.reference, m.reason] for m in qs]

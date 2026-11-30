@@ -64,8 +64,15 @@ class WageSettingSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = WageSetting
-        fields = ["id", "employee", "hourly_wage", "effective_from", "note", "created_by_name", "created_at"]
+        fields = ["id", "employee", "hourly_wage", "per_send_amount", "effective_from", "note", "created_by_name", "created_at"]
         read_only_fields = ["id", "employee", "created_at"]
+
+    def validate_per_send_amount(self, value):
+        if value < 0:
+            raise serializers.ValidationError("送り 1 件の額は 0 以上で入力してください。")
+        if value != value.to_integral_value():
+            raise serializers.ValidationError("送り 1 件の額は円単位で入力してください。")
+        return value
 
     def get_created_by_name(self, obj):
         return str(obj.created_by) if obj.created_by else ""
@@ -145,15 +152,24 @@ class ShiftSerializer(serializers.ModelSerializer):
     breaks = ShiftBreakSerializer(many=True, read_only=True)
     corrections = ShiftCorrectionSerializer(many=True, read_only=True)
     worked_minutes = serializers.SerializerMethodField()
+    send_rate = serializers.SerializerMethodField()
 
     class Meta:
         model = Shift
-        fields = ["id", "employee", "employee_name", "business_date", "clock_in", "clock_out", "note", "breaks", "corrections", "worked_minutes"]
+        fields = ["id", "employee", "employee_name", "business_date", "clock_in", "clock_out", "send_count", "send_rate", "note", "breaks", "corrections",
+                  "worked_minutes"]
 
     def get_worked_minutes(self, obj):
         from .payroll import shift_minutes
 
         return shift_minutes(obj)
+
+    def get_send_rate(self, obj):
+        """送り 1 件の額（その営業日に有効な設定）。送りの報酬がない人は None（画面で送り件数を聞かない）。"""
+        from .payroll import send_rate_for
+
+        rate = send_rate_for(obj.employee, obj.store, obj.business_date)
+        return str(rate) if rate is not None else None
 
 
 class EmployeePaymentSerializer(serializers.ModelSerializer):
@@ -163,7 +179,7 @@ class EmployeePaymentSerializer(serializers.ModelSerializer):
     class Meta:
         model = EmployeePayment
         fields = ["id", "employee", "employee_name", "kind", "kind_label", "amount", "withholding_amount", "deduction_amount", "method", "paid_at",
-                  "business_date", "pay_period", "cash_movement", "is_voided", "void_reason", "note", "created_at"]
+                  "business_date", "work_date", "period_start", "period_end", "pay_period", "cash_movement", "is_voided", "void_reason", "note", "created_at"]
 
 
 class PayStatementSerializer(serializers.ModelSerializer):

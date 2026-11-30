@@ -20,6 +20,7 @@ from apps.core.money import D, ZERO, percent_of
 
 DEFAULT_PAY_ITEMS: dict[str, dict] = {
     "base_pay": {"label": "基本報酬（時給×勤務時間）", "withholding_target": True},
+    "send_pay": {"label": "送り（送り件数×1件の額）", "withholding_target": True},
     "nomination_back": {"label": "指名バック", "withholding_target": True},
     "drink_back": {"label": "ドリンクバック", "withholding_target": True},
     "douhan_back": {"label": "同伴バック", "withholding_target": True},
@@ -130,12 +131,14 @@ def classify_back(entry) -> str:
     return _CATEGORY_ITEM.get(kind, "other_back")
 
 
-def daily_items(store, employee, work_date: date, wage_amount: Decimal) -> list[dict]:
-    """その日の報酬（時給分＋確定バック）を報酬項目ごとに分ける。"""
+def daily_items(store, employee, work_date: date, wage_amount: Decimal, send_amount: Decimal = ZERO) -> list[dict]:
+    """その日の報酬（時給分＋送り＋確定バック）を報酬項目ごとに分ける。"""
     from apps.staff.models import BackEntry, BackEntryStatus
 
     items_cfg = pay_items(store.company)
     totals: dict[str, Decimal] = {"base_pay": D(wage_amount)}
+    if D(send_amount):
+        totals["send_pay"] = D(send_amount)
     entries = BackEntry.objects.filter(store=store, employee=employee, business_date=work_date, status=BackEntryStatus.CONFIRMED).select_related(
         "order_line__product__category"
     )
@@ -155,8 +158,11 @@ def target_of(items: list[dict]) -> Decimal:
     return sum((D(i["amount"]) for i in items if i.get("withholding_target")), ZERO)
 
 
-def other_deductions(contract, day_gross: Decimal) -> list[dict]:
-    """契約に設定した、源泉所得税以外の控除（1日分）。percent: 報酬総額の%、per_day: 1日あたり、per_payment: 1回あたり。"""
+def other_deductions(contract, day_gross: Decimal, days: int = 1) -> list[dict]:
+    """
+    契約に設定した、源泉所得税以外の控除。percent: 報酬総額の%、per_day: 1日あたり（× days）、per_payment: 1回あたり。
+    日払いは 1 日分（days=1）、締め払いは期間の報酬総額と勤務日数で計算する。
+    """
     if contract is None:
         return []
     rows = []
@@ -168,7 +174,9 @@ def other_deductions(contract, day_gross: Decimal) -> list[dict]:
         calc = d.get("calc")
         if calc == "percent":
             amount = percent_of(day_gross, value, "floor")
-        elif calc in ("per_day", "per_payment"):
+        elif calc == "per_day":
+            amount = value * max(int(days), 0)
+        elif calc == "per_payment":
             amount = value
         else:
             continue
@@ -186,11 +194,13 @@ def deducted_by_code(payments: list[dict]) -> dict[str, Decimal]:
     return out
 
 
-def payout_deductions(store, contract, day_gross: Decimal, *, deducted: dict[str, Decimal], selected: list[str] | None) -> tuple[list[dict], list[dict]]:
+def payout_deductions(store, contract, day_gross: Decimal, *, deducted: dict[str, Decimal], selected: list[str] | None,
+                      days: int = 1) -> tuple[list[dict], list[dict]]:
     """
     今回の支払いで差し引く控除（applied）と、店舗の控除項目の選択肢（options）。
     契約の控除（厚生費など）は自動。店舗の控除項目はチェックしたもの（selected=None なら「最初からチェック」の項目）だけ。
     どちらもその日の報酬総額に対する額から、同じ日の支払いで差し引き済みの分を除く。
+    締め払いでは day_gross に期間の報酬総額、days に勤務日数、deducted に期間の支払いで差し引き済みの額を渡す。
     """
     left = dict(deducted)
 
@@ -200,7 +210,7 @@ def payout_deductions(store, contract, day_gross: Decimal, *, deducted: dict[str
         return amount - done
 
     applied = []
-    for r in other_deductions(contract, day_gross):
+    for r in other_deductions(contract, day_gross, days):
         rest = rest_of(r["code"], D(r["amount"]))
         if rest > 0:
             applied.append({**r, "amount": str(rest)})

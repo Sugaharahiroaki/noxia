@@ -238,6 +238,59 @@ def settle_simple(store, employee, *, amount: Decimal, on_date: date, paid_on: d
                       taxpayer=taxpayer)
 
 
+def settle_period_payment(store, employee, *, start: date, end: date, remaining_gross: Decimal, period_gross: Decimal, worked_days: int,
+                          deducted: dict[str, Decimal], selected: list[str] | None, paid_on: date, manual_withholding: Decimal | None = None,
+                          lock: bool = True) -> tuple[Settlement, list[dict]]:
+    """
+    締め払い（月払い・日払い＋締め払いの人に、期間の残額をまとめて渡す）。
+      報酬（gross）     = 期間の残額（支給対象額 − 渡した額 − 源泉所得税 − その他控除）
+      その他控除        = 契約の控除（% は期間の支給対象額に、1 日あたりは勤務日数分、1 回あたりは 1 回）
+                          ＋ 店舗の控除項目のうちチェックしたもの（期間の支給対象額の %）。期間の支払いで差し引き済みの分は除く
+      源泉所得税        = 店舗設定でオフなら 0。給与（確認済み）は給与計算ソフトの額（manual_withholding）、
+                          ホステス報酬（確認済み）はこの期間で計算する。それ以外は計算せず要確認
+      差引支給額（net） = 報酬 − 源泉所得税 − その他控除
+    戻り値: (Settlement, 店舗の控除項目の選択肢)。lock=False はプレビュー用（事業者の行をロックしない）。
+    """
+    profile = compensation.tax_profile(employee, store, end)
+    contract = profile["contract"]
+    category = profile["category"]
+    enabled = compensation.withholding_enabled(store)
+    taxpayer = compensation.taxpayer_for(store)
+    if lock and taxpayer is not None and enabled:
+        taxpayer = TaxPayer.objects.select_for_update().get(pk=taxpayer.pk)
+    gross = D(remaining_gross)
+    items = [{"code": "period_settlement", "label": f"締め払い（{start.isoformat()}〜{end.isoformat()}）", "amount": str(gross), "withholding_target": True}]
+    rows, options = ([], [])
+    if gross > 0:
+        rows, options = compensation.payout_deductions(store, contract, D(period_gross), deducted=deducted, selected=selected, days=worked_days)
+    other = sum((D(r["amount"]) for r in rows), ZERO)
+    withholding = ZERO
+    calc = None
+    status = "disabled"
+    reasons: list[str] = []
+    if manual_withholding and (not enabled or category != TaxCategory.SALARY):
+        raise ApiError("validation_error", "源泉徴収額を入力できるのは、源泉所得税を差し引く店舗で、税務区分が「給与」（確認済み）の人だけです。")
+    if enabled and gross > 0:
+        reasons = list(profile["reasons"])
+        if category == TaxCategory.SALARY:
+            withholding = D(manual_withholding or 0)
+            status = "external"
+        elif category == TaxCategory.HOSTESS_FEE:
+            calc = calculate_for_payment(taxpayer, employee, target_amount=gross, period=(start, end), paid_on=paid_on)
+            status = calc.status
+            reasons += calc.reasons
+            if calc.status == "calculated":
+                withholding = calc.withholding_amount
+        else:
+            status = "needs_review"
+    net = gross - withholding - other
+    st = Settlement(
+        gross=gross, target=gross, withholding=withholding, other_deduction=other, net=net, category=category, status=status, reasons=reasons,
+        calc=calc, items=items, deduction_rows=rows, contract_id=contract.id if contract else None, period=(start, end), taxpayer=taxpayer,
+    )
+    return st, options
+
+
 def record_salary_entry_for_payment(payment, settlement: Settlement, user) -> SalaryWithholdingEntry | None:
     """給与（確認済み）の支払いで源泉徴収額を入力した場合、給与の徴収高計算書の集計にも入れる。"""
     if settlement.category != TaxCategory.SALARY or settlement.withholding <= 0 or settlement.taxpayer is None:

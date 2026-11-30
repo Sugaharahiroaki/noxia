@@ -332,7 +332,7 @@ def store_roles(store) -> dict[int, str]:
 def daily_metrics(store, f: date, t: date) -> list[dict]:
     """
     営業日ごとの収支の元の数字（f〜t の全日。伝票が無い日は 0）。
-    売上は確定済みの会計、人件費は「時給×勤務時間（既存の shift_wage）＋その日の確定バック（既存の BackEntry）」。新しい計算はしない。
+    売上は確定済みの会計、人件費は「時給×勤務時間＋送り（staff.payroll.shift_pay）＋その日の確定バック（既存の BackEntry）」。新しい計算はしない。
     """
     from datetime import timedelta
 
@@ -341,7 +341,7 @@ def daily_metrics(store, f: date, t: date) -> list[dict]:
     from apps.cash.models import CashMovement
     from apps.sales.models import Checkout, Payment, Refund
     from apps.staff.models import BackEntry, EmployeePayment, Shift
-    from apps.staff.payroll import shift_minutes, shift_wage
+    from apps.staff.payroll import shift_minutes, shift_pay
 
     settings = report_settings(store)
     days: dict[date, dict] = {}
@@ -382,8 +382,8 @@ def daily_metrics(store, f: date, t: date) -> list[dict]:
     roles = store_roles(store)
     is_cast = lambda eid: roles.get(eid) == "cast"  # noqa: E731
     for sh in Shift.objects.filter(store=store, **rng).select_related("employee", "store").prefetch_related("breaks"):
-        _, amount = shift_wage(sh, shift_minutes(sh))
-        days[sh.business_date]["labor_cast" if is_cast(sh.employee_id) else "labor_staff"] += amount
+        p = shift_pay(sh, shift_minutes(sh))
+        days[sh.business_date]["labor_cast" if is_cast(sh.employee_id) else "labor_staff"] += p["amount"] + p["send_amount"]
     for r in BackEntry.objects.filter(store=store, status="confirmed", **rng).values("business_date", "employee_id").annotate(s=Sum("amount")):
         days[r["business_date"]]["labor_cast" if is_cast(r["employee_id"]) else "labor_staff"] += r["s"] or ZERO
     # 手入力の調整（既存の「バック調整」）は 1 件ずつ見て、正はボーナス、負はマイナスとして見せる（人件費には上で含めてある）
@@ -548,19 +548,19 @@ def daily_report(store, d: date) -> dict:
 # ---------------------------------------------------------------------------
 # M3: キャスト・スタッフ集計（報酬）
 # ---------------------------------------------------------------------------
-# 報酬は新しく計算しない。既存の結果（勤怠×時給 = shift_wage、確定したバック = BackEntry、支払い = EmployeePayment）を集めるだけ。
-#   総支給額   = 時間報酬 ＋ バック計（調整を含む）      … staff.payroll.compute_statement の gross_amount と同じ
+# 報酬は新しく計算しない。既存の結果（勤怠×時給・送り = shift_pay、確定したバック = BackEntry、支払い = EmployeePayment）を集めるだけ。
+#   総支給額   = 時間報酬 ＋ 送り ＋ バック計（調整を含む）      … staff.payroll.compute_statement の gross_amount と同じ
 #   残り支給額 = 総支給額 − 日払いなどの支払い − 源泉所得税 − その他控除   … 同 balance_amount と同じ
 PRODUCT_BACK_GROUPS = {"drink": "drink", "cast_drink": "drink", "bottle": "bottle", "shot": "bottle", "food": "food"}
 PAY_MONEY_KEYS = (
-    "wage", "back_nomination", "back_jounai", "back_yobi", "back_douhan", "back_yobi_subtotal", "back_douhan_subtotal",
+    "wage", "send", "back_nomination", "back_jounai", "back_yobi", "back_douhan", "back_yobi_subtotal", "back_douhan_subtotal",
     "back_seat_move", "back_catch",
     "back_drink", "back_bottle", "back_food", "back_other", "back_total", "bonus", "minus", "gross",
     "paid", "withheld", "deducted", "balance",
     "sales_drink", "sales_bottle", "sales_food", "order_subtotal",
     "yobi_subtotal", "yobi_total", "douhan_subtotal", "douhan_total",
 )
-PAY_NUMBER_KEYS = ("minutes", "days", "qty_drink", "qty_bottle", "qty_food", "nomination_count", "jounai_count", "yobi_count", "douhan_count",
+PAY_NUMBER_KEYS = ("minutes", "days", "send_count", "qty_drink", "qty_bottle", "qty_food", "nomination_count", "jounai_count", "yobi_count", "douhan_count",
                    "nomination_groups", "jounai_groups", "yobi_groups", "douhan_groups")
 
 
@@ -574,7 +574,7 @@ def _empty_pay() -> dict:
 def pay_rows(store, f: date, t: date, employee_ids=None) -> dict[tuple[int, date], dict]:
     """（従業員, 営業日）ごとの報酬の内訳。月の集計はこれを足すだけなので、月の合計は必ず日別の合計と一致する。"""
     from apps.staff.models import BackEntry, EmployeePayment, Shift
-    from apps.staff.payroll import shift_minutes, shift_wage
+    from apps.staff.payroll import payment_counted_on, payments_in_range_q, shift_minutes, shift_pay
 
     rows: dict[tuple[int, date], dict] = {}
 
@@ -589,12 +589,16 @@ def pay_rows(store, f: date, t: date, employee_ids=None) -> dict[tuple[int, date
         if not want(sh.employee_id):
             continue
         minutes = shift_minutes(sh)
-        wage, amount = shift_wage(sh, minutes)
+        p = shift_pay(sh, minutes)
+        wage, amount = p["wage"], p["amount"]
         r = row(sh.employee_id, sh.business_date)
         r["minutes"] += minutes
         r["wage"] += amount
+        r["send"] += p["send_amount"]
+        r["send_count"] += p["send_count"]
         r["shifts"].append({"clock_in": sh.clock_in.isoformat(), "clock_out": sh.clock_out.isoformat() if sh.clock_out else None, "minutes": minutes,
-                            "hourly_wage": str(wage) if wage is not None else None, "amount": str(amount)})
+                            "hourly_wage": str(wage) if wage is not None else None, "amount": str(amount),
+                            "send_count": p["send_count"], "send_amount": str(p["send_amount"])})
     for (eid, d), r in rows.items():
         r["days"] = Decimal(1) if r["shifts"] else Decimal(0)
 
@@ -627,10 +631,11 @@ def pay_rows(store, f: date, t: date, employee_ids=None) -> dict[tuple[int, date
                 r[f"qty_{group}"] += line.quantity
                 r["order_subtotal"] += line.amount
 
-    for p in EmployeePayment.objects.filter(store=store, is_voided=False, **rng):
+    # 支払いは支払集計と同じ日に数える（締め払いは対象期間の最終日、それ以外は払った営業日）
+    for p in EmployeePayment.objects.filter(payments_in_range_q(f, t), store=store, is_voided=False):
         if not want(p.employee_id):
             continue
-        r = row(p.employee_id, p.business_date)
+        r = row(p.employee_id, payment_counted_on(p))
         r["paid"] += p.amount
         r["withheld"] += p.withholding_amount
         r["deducted"] += p.deduction_amount
@@ -652,7 +657,7 @@ def pay_rows(store, f: date, t: date, employee_ids=None) -> dict[tuple[int, date
                     r[f"{kind}_groups"] += 1
 
     for r in rows.values():
-        r["gross"] = r["wage"] + r["back_total"]
+        r["gross"] = r["wage"] + r["send"] + r["back_total"]
         r["balance"] = r["gross"] - r["paid"] - r["withheld"] - r["deducted"]
     return rows
 

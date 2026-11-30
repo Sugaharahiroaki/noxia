@@ -38,6 +38,8 @@ def pay_statement_pdf(report: dict, labels: dict[str, str]) -> bytes:
     story.append(Spacer(1, 3 * mm))
 
     pay = [["支給対象", "金額"], ["時間報酬", yen(t["wage"])]]
+    if D(t.get("send") or 0):
+        pay.append([f"送り（{int(D(t['send_count']))}件）", yen(t["send"])])
     if cast:
         pay += [[tx(label), yen(t[key])] for label, key in (
             ("呼び小計バック", "back_yobi_subtotal"), ("同伴小計バック", "back_douhan_subtotal"), ("本指名バック", "back_nomination"),

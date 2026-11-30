@@ -298,7 +298,8 @@ function ContractModal({
         <Field label="支払方法">
           <select className="input" value={f.payment_method} onChange={(e) => set("payment_method", e.target.value)}>
             <option value="daily_cash">日払い（レジ現金）</option>
-            <option value="monthly_bank">月払い（振込）</option>
+            <option value="monthly_cash">月払い（月末締め・レジ現金）</option>
+            <option value="monthly_bank">月払い（月末締め・振込）</option>
             <option value="mixed">日払い＋締め払い</option>
             <option value="other">その他</option>
           </select>

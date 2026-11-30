@@ -25,6 +25,8 @@ urlpatterns = [
     path("staff/daily-payouts", views.DailyPayoutsView.as_view()),
     path("staff/daily-payouts/pay", views.DailyPayoutPayView.as_view()),
     path("staff/statements", views.StatementsView.as_view()),
+    path("staff/settlements", views.SettlementView.as_view()),
+    path("staff/settlements/pay", views.SettlementPayView.as_view()),
     path("staff/pay-periods", views.PayPeriodsView.as_view()),
     path("staff/pay-periods/<int:period_id>", views.PayPeriodDetailView.as_view()),
     path("staff/pay-periods/<int:period_id>/close", views.PayPeriodCloseView.as_view()),

@@ -536,13 +536,19 @@ export type DailyPayout = {
   employee_id: number;
   employee_name: string;
   work_date: string;
-  status: "working" | "ready" | "partial" | "paid" | "nothing" | "missing_wage" | "absent";
+  /** monthly: 月払いの人（日払いでは渡さず、月末締めで渡す） */
+  status: "working" | "ready" | "partial" | "paid" | "nothing" | "missing_wage" | "absent" | "monthly";
   working: boolean;
   on_break: boolean;
   open_shift_id: number | null;
-  shifts: { shift_id: number; clock_in: string; clock_out: string | null; minutes: number; hourly_wage: Money | null; amount: Money }[];
+  shifts: { shift_id: number; clock_in: string; clock_out: string | null; minutes: number; hourly_wage: Money | null; amount: Money; send_count: number; send_amount: Money }[];
   worked_minutes: number;
   wage_amount: Money;
+  /** ドライバーの送り（件数・金額） */
+  send_count: number;
+  send_amount: Money;
+  /** 送り 1 件の額（その日に有効な設定）。null = 送りの報酬がない人（退勤のときに件数を聞かない） */
+  send_rate: Money | null;
   back_confirmed: Money;
   back_pending: Money;
   gross_amount: Money;
@@ -554,8 +560,8 @@ export type DailyPayout = {
   remaining_gross: Money;
   /** いま全部渡すときの額（源泉所得税・その他控除を引いた後） */
   remaining_amount: Money;
-  /** daily_settlement: 日払い＋締め払い（1日の日払いは固定額まで、残りは締め）。daily: その日の全額を渡す */
-  pay_plan: "daily" | "daily_settlement";
+  /** daily_settlement: 日払い＋締め払い（1日の日払いは固定額まで、残りは締め）。daily: その日の全額を渡す。monthly: 月払い（日払いでは渡さない） */
+  pay_plan: "daily" | "daily_settlement" | "monthly";
   payment_method_label: string;
   /** 日払い＋締め払いの人の 1日の日払いの額 */
   daily_fixed_amount: Money | null;

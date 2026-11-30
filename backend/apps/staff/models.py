@@ -54,6 +54,8 @@ class WageSetting(TimestampedModel):
     employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name="wage_settings")
     store = models.ForeignKey(Store, on_delete=models.CASCADE, related_name="wage_settings")
     hourly_wage = models.DecimalField("時給", max_digits=10, decimal_places=2)
+    # ドライバーの「送り 1 件いくら」。0 = 送りの報酬なし（勤怠で送り件数を入れても報酬にしない）。時給と同じく適用開始日で切り替える
+    per_send_amount = models.DecimalField("送り 1 件の額", max_digits=10, decimal_places=2, default=Decimal("0"))
     effective_from = models.DateField("適用開始日")
     note = models.CharField(max_length=200, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
@@ -237,6 +239,8 @@ class Shift(TimestampedModel):
     business_date = models.DateField()
     clock_in = models.DateTimeField()
     clock_out = models.DateTimeField(null=True, blank=True)
+    # ドライバーの送りの件数（退勤のとき・勤怠の修正で入れる）。報酬 = 件数 × その営業日に有効な WageSetting.per_send_amount
+    send_count = models.PositiveSmallIntegerField("送り件数", default=0)
     note = models.CharField(max_length=200, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
 
@@ -297,6 +301,10 @@ class EmployeePayment(TimestampedModel):
     business_date = models.DateField()  # 支払った（レジから出した）営業日
     # どの営業日の勤務分か（日払い）。その日のお渡し額と突き合わせて二重払いを防ぐ
     work_date = models.DateField(null=True, blank=True)
+    # どの期間の分の締め払いか（月払いの人の「11/1〜11/30 分」を 12/15 に払う、など）。
+    # 支払集計は period_end がある支払いを、払った日ではなく period_end の期間に数える（翌月の集計に入れない）
+    period_start = models.DateField("締め払いの対象期間（開始）", null=True, blank=True)
+    period_end = models.DateField("締め払いの対象期間（終了）", null=True, blank=True)
     pay_period = models.ForeignKey("PayPeriod", null=True, blank=True, on_delete=models.SET_NULL, related_name="payments")
     cash_movement = models.OneToOneField("cash.CashMovement", null=True, blank=True, on_delete=models.SET_NULL, related_name="employee_payment")
     is_voided = models.BooleanField(default=False)

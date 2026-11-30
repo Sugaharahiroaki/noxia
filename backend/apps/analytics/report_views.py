@@ -191,6 +191,7 @@ CAST_CSV_COLUMNS = [
     ("名前", "employee_name"), ("総支給額", "gross"), ("残り支給額", "balance"), ("オーダー小計", "order_subtotal"),
     ("呼び本計", "yobi_total"), ("呼び小計", "yobi_subtotal"), ("同伴本計", "douhan_total"), ("同伴小計", "douhan_subtotal"), ("給率(%)", "pay_ratio"),
     ("勤務日数", "days"), ("勤務分", "minutes"), ("平均時給", "avg_hourly"), ("時間報酬", "wage"),
+    ("送り件数", "send_count"), ("送り", "send"),
     ("本指名 組数", "nomination_groups"), ("本指名 回数", "nomination_count"), ("本指名バック", "back_nomination"),
     ("場内 組数", "jounai_groups"), ("場内 回数", "jounai_count"), ("場内バック", "back_jounai"),
     ("呼び 組数", "yobi_groups"), ("呼び 回数", "yobi_count"), ("呼びバック", "back_yobi"),

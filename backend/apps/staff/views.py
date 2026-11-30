@@ -186,7 +186,9 @@ class EmployeeWagesView(APIView):
     def get(self, request, employee_id):
         emp = _get_employee(request, employee_id)
         qs = WageSetting.objects.filter(employee=emp, store=request.store)
-        return Response({"current": str(payroll.wage_for(emp, request.store, current_business_date(request.store)) or ""),
+        today = current_business_date(request.store)
+        return Response({"current": str(payroll.wage_for(emp, request.store, today) or ""),
+                         "current_send": str(payroll.send_rate_for(emp, request.store, today) or ""),
                          "history": WageSettingSerializer(qs, many=True).data})
 
     @transaction.atomic
@@ -197,7 +199,7 @@ class EmployeeWagesView(APIView):
         if ser.validated_data["hourly_wage"] < 0:
             raise ApiError("validation_error", "時給は0以上で入力してください。")
         ws = ser.save(employee=emp, store=request.store, created_by=request.user)
-        audit(request, "wage.set", target=emp, changes={"hourly_wage": ws.hourly_wage, "effective_from": ws.effective_from})
+        audit(request, "wage.set", target=emp, changes={"hourly_wage": ws.hourly_wage, "per_send_amount": ws.per_send_amount, "effective_from": ws.effective_from})
         return Response(WageSettingSerializer(ws).data, status=201)
 
 
@@ -362,10 +364,21 @@ def _shift_target(request, employee_id) -> Employee:
     return emp
 
 
+def _send_count(value) -> int:
+    """送り件数（0〜99 の整数）。"""
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ApiError("validation_error", "送り件数は 0 以上の整数で入力してください。")
+    if n < 0 or n > 99:
+        raise ApiError("validation_error", "送り件数は 0〜99 で入力してください。")
+    return n
+
+
 def _shift_snapshot(shift: Shift) -> dict:
     return {
         "clock_in": shift.clock_in.isoformat(), "clock_out": shift.clock_out.isoformat() if shift.clock_out else None,
-        "business_date": shift.business_date.isoformat(), "note": shift.note,
+        "business_date": shift.business_date.isoformat(), "note": shift.note, "send_count": shift.send_count,
         "breaks": [{"started_at": b.started_at.isoformat(), "ended_at": b.ended_at.isoformat() if b.ended_at else None} for b in shift.breaks.all()],
     }
 
@@ -408,8 +421,9 @@ class ShiftsView(APIView):
         shift = Shift.objects.create(
             employee=emp, store=request.store, business_date=business_date_for(clock_in, st.business_day_switch_time, store_tz(request.store)),
             clock_in=clock_in, clock_out=clock_out, note=(request.data.get("note") or "")[:200], created_by=request.user,
+            send_count=_send_count(request.data.get("send_count") or 0),
         )
-        audit(request, "shift.create", target=shift, changes={"employee": emp.display_name})
+        audit(request, "shift.create", target=shift, changes={"employee": emp.display_name, "send_count": shift.send_count})
         return Response(ShiftSerializer(shift).data, status=201)
 
 
@@ -445,8 +459,13 @@ class ClockOutView(APIView):
         now = timezone.now()
         shift.breaks.filter(ended_at__isnull=True).update(ended_at=now)
         shift.clock_out = now
-        shift.save(update_fields=["clock_out", "updated_at"])
-        audit(request, "shift.clock_out", target=shift)
+        fields = ["clock_out", "updated_at"]
+        # ドライバーは退勤のときに送り件数を入れる（あとから「勤怠の修正」でも直せる）
+        if request.data.get("send_count") not in (None, ""):
+            shift.send_count = _send_count(request.data["send_count"])
+            fields.append("send_count")
+        shift.save(update_fields=fields)
+        audit(request, "shift.clock_out", target=shift, changes={"send_count": shift.send_count} if "send_count" in fields else None)
         return Response(ShiftSerializer(shift).data)
 
 
@@ -512,6 +531,8 @@ class ShiftCorrectView(APIView):
                 ShiftBreak.objects.create(shift=shift, started_at=s, ended_at=e)
         if "note" in request.data:
             shift.note = (request.data.get("note") or "")[:200]
+        if "send_count" in request.data:
+            shift.send_count = _send_count(request.data.get("send_count") or 0)
         from apps.core.business_date import business_date_for, store_tz
 
         shift.business_date = business_date_for(shift.clock_in, request.store.settings.business_day_switch_time, store_tz(request.store))
@@ -578,6 +599,8 @@ class EmployeePaymentsView(APIView):
         ep = EmployeePayment.objects.create(
             employee=emp, store=request.store, kind=kind, amount=st.net, withholding_amount=st.withholding, method=method, paid_at=now,
             business_date=business_date, pay_period=pay_period, recorded_by=request.user, note=(request.data.get("note") or "")[:200],
+            # 対象期間を指定した支払いは、支払集計ではその期間（period_end）に数える
+            period_start=ps if ps and pe else None, period_end=pe if ps and pe else None,
         )
         rec = accounting.record_withholding(ep, st, work_date=None, user=request.user)
         accounting.record_salary_entry_for_payment(ep, st, request.user)
@@ -586,6 +609,160 @@ class EmployeePaymentsView(APIView):
             "withholding_status": rec.status if rec else st.status,
         })
         return Response(EmployeePaymentSerializer(ep).data, status=201)
+
+
+def _settlement_args(request, source) -> tuple[Employee, "date", "date"]:
+    emp = _get_employee(request, source.get("employee_id") or source.get("employee"))
+    start = parse_date(source.get("from") or source.get("period_start") or "")
+    end = parse_date(source.get("to") or source.get("period_end") or "")
+    if not start or not end:
+        raise ApiError("validation_error", "締め払いの対象期間（from, to）を指定してください。")
+    if end < start:
+        raise ApiError("validation_error", "対象期間の終了日は開始日以降にしてください。")
+    if (end - start).days > 62:
+        raise ApiError("validation_error", "締め払いの対象期間は 2 か月以内にしてください。")
+    return emp, start, end
+
+
+def _selected_deductions(value) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [c for c in value.split(",") if c]
+    if isinstance(value, list) and all(isinstance(c, str) for c in value):
+        return value
+    raise ApiError("validation_error", "deductions は控除項目のコードの配列で指定してください。")
+
+
+def _manual_withholding(value):
+    """給与（確認済み）の人の、給与計算ソフトで計算した源泉所得税（円）。"""
+    if value in (None, ""):
+        return None
+    try:
+        w = D(value)
+    except Exception:
+        raise ApiError("validation_error", "源泉徴収額は数字で入力してください。")
+    if w < 0 or w != w.to_integral_value():
+        raise ApiError("validation_error", "源泉徴収額は0以上の円単位で入力してください。")
+    return w
+
+
+def _settlement(store, emp, start, end, *, selected, manual_withholding=None, lock=False):
+    """期間の残額を締め払いで渡すときの計算（支払集計・控除・源泉所得税・差引支給額）。"""
+    from apps.accounting import compensation
+    from apps.accounting import services as accounting
+
+    stmt = payroll.compute_statement(store, emp, start, end)
+    payments = payroll._payments_qs(store, emp, start, end)
+    deducted = compensation.deducted_by_code([{"deduction_items": p.deduction_items} for p in payments])
+    st, options = accounting.settle_period_payment(
+        store, emp, start=start, end=end, remaining_gross=D(stmt["balance_amount"]), period_gross=D(stmt["gross_amount"]),
+        worked_days=stmt["worked_days"], deducted=deducted, selected=selected, paid_on=timezone.localdate(), manual_withholding=manual_withholding, lock=lock,
+    )
+    return stmt, st, options
+
+
+class SettlementView(APIView):
+    """
+    締め払いのプレビュー（GET ?employee=&from=&to=&deductions=code,code）。
+    期間の残額・差し引く控除（店舗の控除項目はチェック欄）・源泉所得税・差引支給額を返す。
+    """
+
+    def get_permissions(self):
+        return [StoreCaps(CAP_PAYROLL_PAY)]
+
+    def get(self, request):
+        emp, start, end = _settlement_args(request, request.query_params)
+        manual_w = _manual_withholding(request.query_params.get("withholding_amount"))
+        stmt, st, options = _settlement(request.store, emp, start, end, selected=_selected_deductions(request.query_params.get("deductions")),
+                                        manual_withholding=manual_w)
+        from apps.accounting.compensation import withholding_enabled
+
+        return Response({
+            "statement": stmt,
+            "remaining_gross": str(st.gross),
+            "deductions": st.deduction_rows,
+            "deduction_options": options,
+            "other_deduction_amount": str(st.other_deduction),
+            "withholding_enabled": withholding_enabled(request.store),
+            "category": st.category,
+            "withholding_status": st.status,
+            "withholding_amount": str(st.withholding),
+            "reasons": st.reasons,
+            "net_amount": str(st.net),
+        })
+
+
+class SettlementPayView(APIView):
+    """
+    締め払いを渡した: 期間の残額から控除・源泉所得税を引いた額（差引支給額）を 1 件の支払いとして記録する。
+      method=cash: レジの現金から出す（いま営業中の営業日の出金。レジ締めの理論現金から引かれる）
+      method=bank / other: 振込・レジ以外の現金（レジの計算は変わらない）
+    支払いは払った営業日で記録し、対象期間（period_start/end）を持つ。支払集計ではその期間に数える（翌月の残額に入らない）。
+    expected_amount（画面に出ていた差引支給額）と今の額が違えば拒否し、古い画面での二重払いを防ぐ。
+    """
+
+    def get_permissions(self):
+        return [StoreCaps(CAP_PAYROLL_PAY)]
+
+    @idempotent
+    @transaction.atomic
+    def post(self, request):
+        from apps.accounting import services as accounting
+        from apps.cash.models import CashMovement, CashMovementKind
+        from apps.cash.services import require_open_business_day
+
+        store = request.store
+        emp, start, end = _settlement_args(request, request.data)
+        Employee.objects.select_for_update().filter(pk=emp.pk).first()
+        method = request.data.get("method") or "cash"
+        if method not in ("cash", "bank", "other"):
+            raise ApiError("validation_error", "渡し方は cash（レジの現金）・bank（振込）・other（レジ以外の現金）のどれかです。")
+        manual_w = _manual_withholding(request.data.get("withholding_amount"))
+        stmt, st, _ = _settlement(store, emp, start, end, selected=_selected_deductions(request.data.get("deductions")), manual_withholding=manual_w, lock=True)
+        if st.gross <= 0:
+            raise ApiError("nothing_to_pay", f"{emp.display_name}さんのこの期間の残額はありません（渡し済み）。", status=409)
+        if st.net <= 0:
+            raise ApiError("validation_error", "差引支給額が0円以下になるため渡せません。控除の設定を確認してください。")
+        expected = request.data.get("expected_amount")
+        if expected not in (None, "") and D(expected) != st.net:
+            raise ApiError("amount_changed", f"渡す額が変わりました（いまは ¥{st.net:,.0f}）。画面を更新して確認してください。", status=409,
+                           details={"net_amount": str(st.net)})
+        now = timezone.now()
+        label = f"{start.month}/{start.day}〜{end.month}/{end.day} 分"
+        mv = None
+        if method == "cash":
+            day = require_open_business_day(store)
+            business_date = day.date
+            mv = CashMovement.objects.create(
+                store=store, business_day=day, kind=CashMovementKind.DAILY_PAY, amount=st.net, employee=emp,
+                reason=f"締め払い {emp.display_name}（{label}）"[:200], occurred_at=now, performed_by=request.user,
+            )
+        else:
+            business_date = current_business_date(store)
+        ep = EmployeePayment.objects.create(
+            employee=emp, store=store, kind="settlement", amount=st.net, withholding_amount=st.withholding, deduction_amount=st.other_deduction,
+            deduction_items=st.deduction_rows, method=method, paid_at=now, business_date=business_date, period_start=start, period_end=end,
+            cash_movement=mv, recorded_by=request.user, note=(request.data.get("note") or "")[:200],
+        )
+        rec = accounting.record_withholding(ep, st, work_date=None, user=request.user)
+        accounting.record_salary_entry_for_payment(ep, st, request.user)
+        audit(request, "payout.settlement", target=ep, changes={
+            "employee": emp.display_name, "period": f"{start.isoformat()}〜{end.isoformat()}", "method": method, "amount": st.net, "gross": st.gross,
+            "withholding": st.withholding, "other_deduction": st.other_deduction, "deductions": [f"{d['label']} {d['amount']}" for d in st.deduction_rows],
+            "cash_movement_id": mv.id if mv else None,
+        })
+        return Response({
+            "payment_id": ep.id,
+            "cash_movement_id": mv.id if mv else None,
+            "withholding_record_id": rec.id if rec else None,
+            "amount": str(st.net),
+            "gross_amount": str(st.gross),
+            "withholding_amount": str(st.withholding),
+            "other_deduction_amount": str(st.other_deduction),
+            "other_deductions": st.deduction_rows,
+            "statement": payroll.compute_statement(store, emp, start, end),
+        }, status=201)
 
 
 class StatementsView(APIView):
@@ -678,9 +855,11 @@ class DailyPayoutsView(APIView):
         work_date = _payout_date(request)
         include_rate = CAP_WAGES_VIEW in request.store_access.caps
         rows = [payroll.daily_payout(request.store, e, work_date, include_rate=include_rate) for e in payroll.daily_payout_employees(request.store, work_date)]
-        order = {"working": 0, "ready": 1, "partial": 1, "missing_wage": 2, "paid": 3, "nothing": 4, "absent": 5}
+        order = {"working": 0, "ready": 1, "partial": 1, "missing_wage": 2, "paid": 3, "nothing": 4, "monthly": 4, "absent": 5}
         rows.sort(key=lambda r: (order.get(r["status"], 9), r["employee_name"]))
         due = [r for r in rows if r["status"] in ("ready", "partial")]
+        # お渡し合計・お渡し済みは日払いの人だけ（月払いの人は締めで渡すので、今日のお渡しに数えない）
+        daily_rows = [r for r in rows if r["pay_plan"] != "monthly"]
         from apps.accounting.compensation import withholding_enabled
 
         withholding = withholding_enabled(request.store)
@@ -688,8 +867,8 @@ class DailyPayoutsView(APIView):
             "work_date": work_date.isoformat(),
             "rows": rows,
             "totals": {
-                "gross": str(sum((D(r["gross_amount"]) for r in rows), ZERO)),
-                "paid": str(sum((D(r["paid_amount"]) for r in rows), ZERO)),
+                "gross": str(sum((D(r["gross_amount"]) for r in daily_rows), ZERO)),
+                "paid": str(sum((D(r["paid_amount"]) for r in daily_rows), ZERO)),
                 "withheld": str(sum((D(r["withheld_amount"]) for r in rows), ZERO)),
                 "deducted": str(sum((D(r["deducted_amount"]) for r in rows), ZERO)),
                 # お渡し待ちの合計は「今日渡す額」（日払い＋締め払いの人は固定額まで）
@@ -736,6 +915,8 @@ class DailyPayoutPayView(APIView):
             raise ApiError("validation_error", f"{emp.display_name}さんはこの日の勤務がありません。")
         if info["working"]:
             raise ApiError("still_working", f"{emp.display_name}さんはまだ退勤していません。退勤してから渡してください。", status=409)
+        if info["pay_plan"] == "monthly":
+            raise ApiError("monthly_pay", f"{emp.display_name}さんは月払いです。日払いでは渡しません（月末締めで「支払集計・締め払い」から渡します）。", status=409)
         if info["missing_wage_setting"]:
             raise ApiError("missing_wage", f"{emp.display_name}さんの時給が未設定です。「従業員管理」で時給を設定してください。", status=409)
         remaining = D(info["remaining_amount"])

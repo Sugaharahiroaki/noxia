@@ -49,6 +49,10 @@ class GrantSerializer(serializers.ModelSerializer):
 DEDUCTION_CALCS = ("percent", "per_day", "per_payment")
 
 
+# 支払方法（staff.payroll.PAYMENT_METHOD_LABELS と同じ）。月払い（monthly_*）の人は日払いの対象にせず、月末に未払金を立てる
+PAYMENT_METHODS = ("daily_cash", "monthly_cash", "monthly_bank", "mixed", "other")
+
+
 class CastContractSerializer(serializers.ModelSerializer):
     employee = StorePK(model=Employee, scope="company")
     employee_name = serializers.CharField(source="employee.display_name", read_only=True)
@@ -81,6 +85,8 @@ class CastContractSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"end_date": "契約終了日は開始日以降にしてください。"})
         # 日払い＋締め払い: 1日あたりの日払いの額が必要（残りは締めで渡す）。それ以外の支払方法では使わないので消しておく
         method = attrs.get("payment_method", getattr(self.instance, "payment_method", "daily_cash"))
+        if method not in PAYMENT_METHODS:
+            raise serializers.ValidationError({"payment_method": "支払方法を選んでください。"})
         if method == "mixed":
             amount = attrs.get("daily_pay_amount", getattr(self.instance, "daily_pay_amount", None))
             if amount is None or amount <= 0:

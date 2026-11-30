@@ -115,6 +115,7 @@ const STATUS: Record<DailyPayout["status"], { label: string; cls: string }> = {
   paid: { label: "✓ お渡し済み", cls: "badge badge-ok" },
   nothing: { label: "お渡しなし", cls: "badge" },
   missing_wage: { label: "時給未設定", cls: "badge badge-danger" },
+  monthly: { label: "月払い（締めで渡す）", cls: "badge badge-accent" },
 };
 
 /**
@@ -130,6 +131,8 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
   const [payTarget, setPayTarget] = useState<{ row: DailyPayout; greeting?: boolean } | null>(null);
   const [customTarget, setCustomTarget] = useState<DailyPayout | null>(null);
   const [undoTarget, setUndoTarget] = useState<DailyPayout | null>(null);
+  // ドライバー（送り 1 件の額がある人）は退勤のときに送り件数を聞く
+  const [sendTarget, setSendTarget] = useState<DailyPayout | null>(null);
   const [err, setErr] = useState<unknown>(null);
 
   async function refresh() {
@@ -137,12 +140,17 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
     onChanged?.();
   }
 
-  async function clock(row: DailyPayout, action: "in" | "out" | "break") {
+  async function clock(row: DailyPayout, action: "in" | "out" | "break", sendCount?: number) {
+    if (action === "out" && row.send_rate && sendCount === undefined) {
+      setSendTarget(row);
+      return;
+    }
     setBusy(row.employee_id);
     setErr(null);
     try {
       if (action === "in") await api("/api/staff/shifts/clock-in", { method: "POST", idempotencyKey: newIdempotencyKey(), body: { employee_id: row.employee_id } });
-      else if (action === "out") await api(`/api/staff/shifts/${row.open_shift_id}/clock-out`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: {} });
+      else if (action === "out")
+        await api(`/api/staff/shifts/${row.open_shift_id}/clock-out`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: sendCount !== undefined ? { send_count: sendCount } : {} });
       else await api(`/api/staff/shifts/${row.open_shift_id}/break`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { action: row.on_break ? "end" : "start" } });
       const list = await api<DailyPayoutList>(`/api/staff/daily-payouts${workDate ? `?date=${workDate}` : ""}`);
       q.setData(list);
@@ -153,7 +161,13 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
         const after = list.rows.find((r) => r.employee_id === row.employee_id);
         // 退勤したら、そのままお渡し額を出す
         if (after && (after.status === "ready" || after.status === "partial")) setPayTarget({ row: after, greeting: true });
-        else toast.show({ message: `${row.employee_name}さん 退勤しました` });
+        else
+          toast.show({
+            message:
+              `${row.employee_name}さん 退勤しました` +
+              (sendCount !== undefined ? `（送り ${sendCount}件）` : "") +
+              (after?.status === "monthly" ? "・月払いなので今日は渡しません" : ""),
+          });
       }
     } catch (e) {
       setErr(e);
@@ -262,6 +276,11 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
                   日払い＋締め払い（1日 {yen(r.daily_fixed_amount)}）
                 </div>
               )}
+              {r.pay_plan === "monthly" && (
+                <div className="text-base" style={{ color: "var(--color-muted)" }}>
+                  {r.payment_method_label}。今日は渡しません（月末に「支払集計・締め払い」で渡します）。
+                </div>
+              )}
 
               {r.status === "absent" && !compact && (
                 <button className="btn btn-xl btn-ok w-full" disabled={busy !== null} onClick={() => clock(r, "in")}>
@@ -298,6 +317,12 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
                     </span>
                     <span>{yen(r.wage_amount)}</span>
                   </div>
+                  {(r.send_rate || r.send_count > 0) && (
+                    <div className="flex justify-between">
+                      <span>送り {r.send_count}件</span>
+                      <span>{yen(r.send_amount)}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span>バック</span>
                     <span>{yen(r.back_confirmed)}</span>
@@ -408,6 +433,17 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
           }}
         />
       )}
+      {sendTarget && (
+        <SendCountModal
+          row={sendTarget}
+          onClose={() => setSendTarget(null)}
+          onConfirm={async (n) => {
+            const row = sendTarget;
+            setSendTarget(null);
+            await clock(row, "out", n);
+          }}
+        />
+      )}
       {customTarget && (
         <CustomPay
           row={customTarget}
@@ -504,7 +540,8 @@ function PayConfirm({ row, greeting, onClose, onPay, onReload }: { row: DailyPay
           {yen(d.payNow)}
         </div>
         <div className="text-lg num" style={{ color: "var(--color-muted)" }}>
-          勤務 {fmtMinutes(row.worked_minutes)} {yen(row.wage_amount)} ＋ バック {yen(row.back_confirmed)}
+          勤務 {fmtMinutes(row.worked_minutes)} {yen(row.wage_amount)}
+          {(row.send_rate || row.send_count > 0) && ` ＋ 送り ${row.send_count}件 ${yen(row.send_amount)}`} ＋ バック {yen(row.back_confirmed)}
           {toInt(row.settled_amount) > 0 && ` − 精算済み ${yen(row.settled_amount)}`}
           {tax > 0 && ` − 源泉所得税 ${yen(tax)}`}
           {[...d.fixed, ...d.picked].map((x) => ` − ${x.label} ${yen(x.amount)}`).join("")}
@@ -612,6 +649,70 @@ function CustomPay({ row, onClose, onPay }: { row: DailyPayout; onClose: () => v
           {error && <p className="font-bold" style={{ color: "var(--color-danger)" }}>{error}</p>}
         </div>
         <NumberPad value={value} onChange={setTyped} />
+      </div>
+    </Modal>
+  );
+}
+
+/** 退勤のときの送り件数（ドライバー）。報酬 = 件数 × 送り 1 件の額（従業員の時給の設定） */
+export function SendCountModal({ row, onClose, onConfirm }: { row: { employee_name: string; send_rate: string | null }; onClose: () => void; onConfirm: (n: number) => Promise<void> }) {
+  const [n, setN] = useState(0);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Modal
+      title={`${row.employee_name}さん 退勤`}
+      onClose={busy ? undefined : onClose}
+      footer={
+        <>
+          <button className="btn btn-xl" onClick={onClose} disabled={busy}>
+            やめる
+          </button>
+          <button
+            className="btn btn-xl btn-danger"
+            style={{ minWidth: 220 }}
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await onConfirm(n);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {busy ? "記録中…" : `退勤する（送り ${n}件）`}
+          </button>
+        </>
+      }
+    >
+      <div className="text-center space-y-3">
+        <div className="text-xl">今日の送りは何件？</div>
+        <div className="flex items-center justify-center gap-4">
+          <button className="btn btn-xl" style={{ minWidth: 80 }} disabled={busy || n <= 0} onClick={() => setN(Math.max(0, n - 1))} aria-label="1件減らす">
+            −
+          </button>
+          <div className="font-bold num" style={{ fontSize: "4rem", lineHeight: 1, minWidth: 120 }} aria-live="polite">
+            {n}
+          </div>
+          <button className="btn btn-xl" style={{ minWidth: 80 }} disabled={busy || n >= 99} onClick={() => setN(Math.min(99, n + 1))} aria-label="1件増やす">
+            ＋
+          </button>
+        </div>
+        <div className="flex flex-wrap justify-center gap-2">
+          {[0, 1, 2, 3, 4, 5, 6, 8, 10].map((k) => (
+            <button key={k} className={`btn btn-lg ${n === k ? "btn-primary" : ""}`} style={{ minWidth: 64 }} disabled={busy} onClick={() => setN(k)}>
+              {k}
+            </button>
+          ))}
+        </div>
+        {row.send_rate && (
+          <div className="text-lg num" style={{ color: "var(--color-muted)" }}>
+            送り 1件 {yen(row.send_rate)}（金額は退勤後のお渡し・支払集計に出ます）
+          </div>
+        )}
+        <div className="text-base" style={{ color: "var(--color-muted)" }}>
+          あとから「勤怠・支払集計」の「全員の勤怠」の「修正」で直せます。
+        </div>
       </div>
     </Modal>
   );

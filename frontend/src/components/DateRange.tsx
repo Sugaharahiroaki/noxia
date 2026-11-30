@@ -22,14 +22,16 @@ export function useDateRange(): [DateRange | null, (r: DateRange) => void, strin
   return [range, setRange, bd];
 }
 
-/** 期間の選択バー: 本日（営業日）／過去7日／今月 ＋ 日付を指定 */
+/** 期間の選択バー: 本日（営業日）／過去7日／今月／先月（月末締めの締め払い用） ＋ 日付を指定 */
 export function DateRangeBar({ range, onChange, businessDate, children }: { range: DateRange | null; onChange: (r: DateRange) => void; businessDate: string | null; children?: React.ReactNode }) {
   const [custom, setCustom] = useState(false);
   if (!range || !businessDate) return null;
+  const lastMonthEnd = addDays(monthStart(businessDate), -1);
   const presets: { label: string; r: DateRange }[] = [
     { label: "本日（営業日）", r: { from: businessDate, to: businessDate } },
     { label: "過去7日", r: { from: addDays(businessDate, -6), to: businessDate } },
     { label: "今月", r: { from: monthStart(businessDate), to: businessDate } },
+    { label: "先月", r: { from: monthStart(lastMonthEnd), to: lastMonthEnd } },
   ];
   const active = presets.find((p) => p.r.from === range.from && p.r.to === range.to);
   return (

@@ -4,6 +4,9 @@ import type { ReportSettings } from "./types_reports";
 
 export type PayRow = {
   wage: Money;
+  /** ドライバーの送り（件数 × 送り 1 件の額） */
+  send: Money;
+  send_count: string;
   back_nomination: Money;
   back_jounai: Money;
   back_yobi: Money;
@@ -51,7 +54,7 @@ export type PayRow = {
 
 export type PersonRow = PayRow & { employee_id: number; employee_name: string; is_active: boolean; role: string };
 export type PeopleReport = { month: string; from: string; to: string; rows: PersonRow[]; totals: PayRow; settings: ReportSettings };
-export type PayShift = { clock_in: string; clock_out: string | null; minutes: number; hourly_wage: Money | null; amount: Money };
+export type PayShift = { clock_in: string; clock_out: string | null; minutes: number; hourly_wage: Money | null; amount: Money; send_count?: number; send_amount?: Money };
 export type PersonReport = {
   month: string;
   from: string;
@@ -97,6 +100,8 @@ export const PAY_GROUPS: PayGroup[] = [
       { key: "avg_hourly", label: "平均時給", kind: "money" },
       { key: "minutes", label: "時間", kind: "hours" },
       { key: "wage", label: "報酬額", kind: "money" },
+      { key: "send_count", label: "送り 件数", kind: "count" },
+      { key: "send", label: "送り 金額", kind: "money" },
     ],
   },
   {
