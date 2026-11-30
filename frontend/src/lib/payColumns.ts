@@ -10,6 +10,8 @@ export type PayRow = {
   back_douhan: Money;
   back_yobi_subtotal: Money;
   back_douhan_subtotal: Money;
+  back_seat_move: Money;
+  back_catch: Money;
   back_drink: Money;
   back_bottle: Money;
   back_food: Money;
@@ -116,6 +118,8 @@ export const PAY_GROUPS: PayGroup[] = [
       { key: "back_douhan", label: "金額", kind: "money" },
       { key: "back_yobi_subtotal", label: "呼び小計バック", kind: "money" },
       { key: "back_douhan_subtotal", label: "同伴小計バック", kind: "money" },
+      { key: "back_seat_move", label: "席移動バック", kind: "money" },
+      { key: "back_catch", label: "キャッチバック", kind: "money" },
     ],
   },
   {

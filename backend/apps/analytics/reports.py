@@ -550,6 +550,7 @@ def daily_report(store, d: date) -> dict:
 PRODUCT_BACK_GROUPS = {"drink": "drink", "cast_drink": "drink", "bottle": "bottle", "shot": "bottle", "food": "food"}
 PAY_MONEY_KEYS = (
     "wage", "back_nomination", "back_jounai", "back_yobi", "back_douhan", "back_yobi_subtotal", "back_douhan_subtotal",
+    "back_seat_move", "back_catch",
     "back_drink", "back_bottle", "back_food", "back_other", "back_total", "bonus", "minus", "gross",
     "paid", "withheld", "deducted", "balance",
     "sales_drink", "sales_bottle", "sales_food", "order_subtotal",
@@ -609,6 +610,9 @@ def pay_rows(store, f: date, t: date, employee_ids=None) -> dict[tuple[int, date
             r[f"back_{e.kind}"] += e.amount
         elif e.kind in ("yobi_subtotal", "douhan_subtotal"):
             r[f"back_{e.kind}"] += e.amount
+        elif e.kind in ("seat_move", "catch", "seat_move_subtotal", "catch_subtotal"):
+            # 席移動・キャッチは 1 回ごと・会計の% をまとめて「席移動バック」「キャッチバック」
+            r[f"back_{e.kind.removesuffix('_subtotal')}"] += e.amount
         else:
             line = e.order_line
             group = PRODUCT_BACK_GROUPS.get(line.category_kind if line is not None else "", "other")

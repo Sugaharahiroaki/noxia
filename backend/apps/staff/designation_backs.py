@@ -1,8 +1,10 @@
 """
 指名・同伴のバック（店舗共通）を、種類ごとの簡単な形で読み書きする（「指名・同伴」の設定画面）。
 
-- 1 回ごと: 呼び・同伴・本指名・場内指名の明細ごとのバック。対象 yobi / douhan / nomination / jounai。固定額（円 × 回数）か料金の %。
-- 会計の %: その種類のある会計に対するバック。対象 yobi_subtotal / douhan_subtotal / nomination_subtotal / jounai_subtotal。
+- 1 回ごと: 呼び・同伴・本指名・場内指名・席移動・キャッチの明細ごとのバック。対象 yobi / douhan / nomination / jounai / seat_move / catch。
+  固定額（円 × 回数）か料金の %。
+- 会計の %: その種類のある会計に対するバック。対象 yobi_subtotal / douhan_subtotal / nomination_subtotal / jounai_subtotal /
+  seat_move_subtotal / catch_subtotal（席移動・キャッチはほかの種類のバックとは別に、上乗せで付く。backs.SUBTOTAL_BACKS）。
   基準額（セット＋延長／会計全体 TAX 前／TAX 込み）と複数人のときの分け方は既存のルールの項目（backs.subtotal_back_base）。
 - 個人の%だけ（per_cast）: 店舗共通のバックはなし（画面では「なし」）にして、従業員管理で % を入れた人だけその % で付ける。
   基準額・分け方・値引きの扱いは店舗で 1 つ（StoreSettings.per_cast_backs）。% を入れていない人にはバックは付かない。
@@ -27,12 +29,16 @@ from apps.core.money import D
 from .backs import models_q_effective_to
 from .models import BackCalcType, BackRule, BackTargetType, SubtotalBackBasis, SubtotalBackSplit
 
-# 並びは設定画面の並び（呼び・同伴・本指名・場内指名）
-PER_UNIT = (BackTargetType.YOBI, BackTargetType.DOUHAN, BackTargetType.NOMINATION, BackTargetType.JOUNAI)
-SUBTOTAL = (BackTargetType.YOBI_SUBTOTAL, BackTargetType.DOUHAN_SUBTOTAL, BackTargetType.NOMINATION_SUBTOTAL, BackTargetType.JOUNAI_SUBTOTAL)
+# 並びは設定画面の並び（呼び・同伴・本指名・場内指名・席移動・キャッチ）
+PER_UNIT = (BackTargetType.YOBI, BackTargetType.DOUHAN, BackTargetType.NOMINATION, BackTargetType.JOUNAI, BackTargetType.SEAT_MOVE, BackTargetType.CATCH)
+SUBTOTAL = (BackTargetType.YOBI_SUBTOTAL, BackTargetType.DOUHAN_SUBTOTAL, BackTargetType.NOMINATION_SUBTOTAL, BackTargetType.JOUNAI_SUBTOTAL,
+            BackTargetType.SEAT_MOVE_SUBTOTAL, BackTargetType.CATCH_SUBTOTAL)
+# 従業員管理で個人の % を入れられる種類（席移動・キャッチは店舗で一律なので入れない）
+PERSONAL_SUBTOTAL = (BackTargetType.YOBI_SUBTOTAL, BackTargetType.DOUHAN_SUBTOTAL, BackTargetType.NOMINATION_SUBTOTAL, BackTargetType.JOUNAI_SUBTOTAL)
 TARGETS = tuple(str(t) for t in PER_UNIT + SUBTOTAL)
 KINDS = tuple(str(t) for t in PER_UNIT)
 PER_CAST = "per_cast"
+PER_CAST_KINDS = tuple(str(t).removesuffix("_subtotal") for t in PERSONAL_SUBTOTAL)
 MODES = ("none", BackCalcType.FIXED.value, BackCalcType.PERCENT.value, PER_CAST)
 MAX_FIXED = Decimal("9999999")
 # 会計の % の計算条件（店舗で 1 つ。個人別のときは StoreSettings.per_cast_backs に持つ）
@@ -150,6 +156,8 @@ def _clean(raw) -> list[dict]:
             raise ApiError("validation_error", "バックの決め方は none / fixed / percent / per_cast のどれかです。")
         if mode == PER_CAST and target not in SUBTOTAL:
             raise ApiError("validation_error", "個人の%だけにできるのは「会計の%」のバックだけです。")
+        if mode == PER_CAST and _kind(target) not in PER_CAST_KINDS:
+            raise ApiError("validation_error", "席移動・キャッチのバックは店舗で一律です（個人の%にはできません）。")
         row = {"target": target, "mode": mode}
         if mode == "percent":
             row["value"] = _percent(item.get("value"))
@@ -310,7 +318,7 @@ def employee_payload(store, employee) -> dict:
     on_date = current_business_date(store)
     per_cast = _per_cast(store)
     rows = []
-    for target in SUBTOTAL:
+    for target in PERSONAL_SUBTOTAL:
         t = str(target)
         kind = _kind(t)
         mine = _rules(store, t, on_date, employee)
@@ -342,7 +350,7 @@ def save_employee(store, user, employee, raw) -> dict:
     items: list[tuple[str, Decimal | None]] = []
     seen: set[str] = set()
     for item in raw:
-        if not isinstance(item, dict) or item.get("target") not in {str(t) for t in SUBTOTAL}:
+        if not isinstance(item, dict) or item.get("target") not in {str(t) for t in PERSONAL_SUBTOTAL}:
             raise ApiError("validation_error", "バックの対象が不正です。")
         if item["target"] in seen:
             raise ApiError("validation_error", "同じ対象が 2 回指定されています。")

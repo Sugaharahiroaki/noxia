@@ -86,6 +86,8 @@ export const LINE_TYPE_LABELS: Record<string, string> = {
   jounai: "場内指名",
   yobi: "呼び",
   douhan: "同伴",
+  seat_move: "席移動",
+  catch: "キャッチ",
   product: "商品",
   discount: "値引き",
   charge: "チャージ",

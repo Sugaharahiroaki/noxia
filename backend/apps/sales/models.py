@@ -178,10 +178,13 @@ class LineType(models.TextChoices):
     PRODUCT = "product", "商品"
     DISCOUNT = "discount", "値引き"
     CHARGE = "charge", "チャージ"  # セット構成のチャージ料（1 人 1 行。チャージカットはこの行の取消）
+    # 卓詳細で名前を選んでその子に付ける項目（料金は店舗設定。0 = 料金なし。バックは「指名・同伴」の設定）
+    SEAT_MOVE = "seat_move", "席移動"
+    CATCH = "catch", "キャッチ"
 
 
-# 指名・同伴の明細（料金は店舗設定。対象の従業員 1 人をバック対象にする）
-FEE_LINE_TYPES = ("nomination", "jounai", "yobi", "douhan")
+# 指名・同伴・席移動・キャッチの明細（料金は店舗設定。対象の従業員 1 人をバック対象にする）
+FEE_LINE_TYPES = ("nomination", "jounai", "yobi", "douhan", "seat_move", "catch")
 
 
 class LineStatus(models.TextChoices):

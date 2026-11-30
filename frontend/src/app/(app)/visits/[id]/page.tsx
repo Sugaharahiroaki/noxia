@@ -22,12 +22,21 @@ import { useLoad } from "@/lib/useLoad";
 import { computeAlarm, syncServerClock, useNow } from "@/lib/useServerClock";
 
 type BatchResult = Visit & { created_line_ids: number[] };
-type FeeKind = "yobi" | "douhan" | "nomination" | "jounai";
-// 並びは設定画面「指名・同伴」と同じ（呼び・同伴・本指名・場内指名）
-const FEE_LABELS: Record<FeeKind, string> = { yobi: "呼び", douhan: "同伴", nomination: "本指名", jounai: "場内指名" };
-const FEE_FIELD = { yobi: "yobi_fee", douhan: "douhan_fee", nomination: "nomination_fee", jounai: "jounai_fee" } as const;
+type FeeKind = "yobi" | "douhan" | "nomination" | "jounai" | "seat_move" | "catch";
+// 並びは設定画面「指名・同伴」と同じ（呼び・同伴・本指名・場内指名・席移動・キャッチ）。席移動・キャッチも名前を選んでその子に付ける
+const FEE_LABELS: Record<FeeKind, string> = { yobi: "呼び", douhan: "同伴", nomination: "本指名", jounai: "場内指名", seat_move: "席移動", catch: "キャッチ" };
+const FEE_FIELD = { yobi: "yobi_fee", douhan: "douhan_fee", nomination: "nomination_fee", jounai: "jounai_fee", seat_move: "seat_move_fee", catch: "catch_fee" } as const;
 /** 店舗設定で使わないことにした種類は出さない（POS 設定「指名・同伴」） */
-const FEE_ENABLED = { yobi: "yobi_enabled", douhan: "douhan_enabled", nomination: "nomination_enabled", jounai: "jounai_enabled" } as const;
+const FEE_ENABLED = {
+  yobi: "yobi_enabled",
+  douhan: "douhan_enabled",
+  nomination: "nomination_enabled",
+  jounai: "jounai_enabled",
+  seat_move: "seat_move_enabled",
+  catch: "catch_enabled",
+} as const;
+/** 初めは「使わない」の種類（設定で「使う」にしたときだけ出す）。ほかの種類は設定が読めるまでも出す */
+const OFF_BY_DEFAULT = new Set<FeeKind>(["seat_move", "catch"]);
 /** セットの時系列に出す明細（延長・無制限へ変更）。セット料金（course_set）は 1 人 1 行で「注文」に出し、取消 = セットカット */
 const TIMELINE_TYPES = new Set(["extension", "course_change"]);
 
@@ -440,7 +449,7 @@ export default function VisitDetailPage() {
       {more && (
         <Modal title="その他の操作" onClose={() => setMore(false)}>
           <div className="grid grid-cols-2 gap-3">
-            {(Object.keys(FEE_LABELS) as FeeKind[]).filter((k) => settings.data?.[FEE_ENABLED[k]] !== false).map((k) => (
+            {(Object.keys(FEE_LABELS) as FeeKind[]).filter((k) => (OFF_BY_DEFAULT.has(k) ? settings.data?.[FEE_ENABLED[k]] === true : settings.data?.[FEE_ENABLED[k]] !== false)).map((k) => (
               <button key={k} className="btn btn-xl" onClick={() => { setMore(false); setFee(k); }}>
                 ＋ <Tx>{FEE_LABELS[k]}</Tx>
               </button>
@@ -448,8 +457,9 @@ export default function VisitDetailPage() {
             <button className="btn btn-xl" onClick={() => { setMore(false); setDiscount(true); }}>
               − 値引き
             </button>
+            {/* 伝票ごと別の卓へ移す（名前を選んで付ける「席移動」とは別） */}
             <button className="btn btn-xl" onClick={() => { setMore(false); setMove(true); }}>
-              席移動
+              卓移動
             </button>
             <button className="btn btn-xl btn-danger" onClick={() => { setMore(false); setCancelVisit(true); }}>
               伝票を取消
@@ -764,7 +774,7 @@ function FeeModal({ kind, casts, fee, guard, onClose, onSubmit }: { kind: FeeKin
               }
             }}
           >
-            {busy ? "処理中…" : emp ? `${emp.display_name}の${label}を追加（${yen(fee)}）` : `誰の${label}か選んでください`}
+            {busy ? "処理中…" : emp ? `${emp.display_name}の${label}を追加（${fee !== null && Number(fee) === 0 ? "料金なし" : yen(fee)}）` : `誰の${label}か選んでください`}
           </button>
         </>
       }

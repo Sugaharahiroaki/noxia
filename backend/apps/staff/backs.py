@@ -20,7 +20,7 @@ from apps.core.money import D, ZERO, HUNDRED, percent_of, round_yen, tax_from_in
 from .models import BackCalcType, BackEntry, BackEntryStatus, BackRule, BackTargetType, SubtotalBackBasis, SubtotalBackSplit
 
 
-FEE_KINDS = ("nomination", "jounai", "yobi", "douhan")
+FEE_KINDS = ("nomination", "jounai", "yobi", "douhan", "seat_move", "catch")
 
 
 def validate_targets(targets: list[dict], line_amount: Decimal) -> list[dict]:
@@ -81,6 +81,10 @@ def _matches(rule: BackRule, line) -> bool:
         return rule.target_type == BackTargetType.YOBI
     if lt == "douhan":
         return rule.target_type == BackTargetType.DOUHAN
+    if lt == "seat_move":
+        return rule.target_type == BackTargetType.SEAT_MOVE
+    if lt == "catch":
+        return rule.target_type == BackTargetType.CATCH
     if lt != "product":
         return False
     if rule.target_type == BackTargetType.ALL_PRODUCTS:
@@ -188,6 +192,9 @@ SUBTOTAL_BACKS = (
     ("yobi_subtotal", (("nomination", BackTargetType.NOMINATION_SUBTOTAL), ("yobi", BackTargetType.YOBI_SUBTOTAL),
                        ("jounai", BackTargetType.JOUNAI_SUBTOTAL))),
     ("douhan_subtotal", (("douhan", BackTargetType.DOUHAN_SUBTOTAL),)),
+    # 席移動・キャッチは種類ごとに別のバック（ほかの種類のバックがある人にも上乗せで付く）
+    ("seat_move_subtotal", (("seat_move", BackTargetType.SEAT_MOVE_SUBTOTAL),)),
+    ("catch_subtotal", (("catch", BackTargetType.CATCH_SUBTOTAL),)),
 )
 
 

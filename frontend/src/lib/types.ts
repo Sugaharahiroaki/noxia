@@ -112,6 +112,11 @@ export type StoreSettings = {
   jounai_enabled: boolean;
   yobi_enabled: boolean;
   douhan_enabled: boolean;
+  /** 席移動・キャッチ（卓詳細で名前を選んでその子に付ける）の料金と使う。料金 0 = お客様の料金なし、null = 未設定 */
+  seat_move_fee: Money | null;
+  catch_fee: Money | null;
+  seat_move_enabled: boolean;
+  catch_enabled: boolean;
   alarm_mode: "10" | "5" | "both";
   business_day_switch_time: string;
   default_opening_float: Money;
@@ -202,7 +207,7 @@ export type BackTarget = { employee: number; employee_name: string; share_type: 
 export type OrderLine = {
   id: number;
   visit: number;
-  line_type: "course_set" | "extension" | "course_change" | "nomination" | "jounai" | "yobi" | "douhan" | "product" | "discount" | "charge";
+  line_type: "course_set" | "extension" | "course_change" | "nomination" | "jounai" | "yobi" | "douhan" | "seat_move" | "catch" | "product" | "discount" | "charge";
   line_type_label: string;
   course_entry: number | null;
   product: number | null;

@@ -78,6 +78,12 @@ class BackTargetType(models.TextChoices):
     JOUNAI_SUBTOTAL = "jounai_subtotal", "場内指名のある会計"
     YOBI_SUBTOTAL = "yobi_subtotal", "呼びのある会計"
     DOUHAN_SUBTOTAL = "douhan_subtotal", "同伴のある会計"
+    # 席移動・キャッチ（卓詳細で名前を選んで付ける）。会計の%は「席移動バック」（seat_move_subtotal）・「キャッチバック」（catch_subtotal）として
+    # ほかのバックとは別に付く（同じ人に本指名のバックがあっても上乗せ）
+    SEAT_MOVE = "seat_move", "席移動"
+    CATCH = "catch", "キャッチ"
+    SEAT_MOVE_SUBTOTAL = "seat_move_subtotal", "席移動のある会計"
+    CATCH_SUBTOTAL = "catch_subtotal", "キャッチのある会計"
 
 
 class BackCalcType(models.TextChoices):
@@ -150,6 +156,10 @@ class BackRule(TimestampedModel):
             BackTargetType.YOBI_SUBTOTAL: 4,
             BackTargetType.DOUHAN_SUBTOTAL: 4,
             BackTargetType.DOUHAN: 4,
+            BackTargetType.SEAT_MOVE: 4,
+            BackTargetType.CATCH: 4,
+            BackTargetType.SEAT_MOVE_SUBTOTAL: 4,
+            BackTargetType.CATCH_SUBTOTAL: 4,
         }.get(self.target_type, 0)
 
     def snapshot(self) -> dict:

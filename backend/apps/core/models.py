@@ -169,6 +169,12 @@ class StoreSettings(TimestampedModel):
     jounai_enabled = models.BooleanField("場内指名を使う", default=True)
     yobi_enabled = models.BooleanField("呼びを使う", default=True)
     douhan_enabled = models.BooleanField("同伴を使う", default=True)
+    # 席移動・キャッチ: 卓詳細で名前を選んでその子に付ける項目（バックは「指名・同伴」の設定で決める。例: 会計の%）。
+    # 既存の店舗の画面を変えないよう、初めは「使わない」。料金は 0 = お客様の料金なし（空欄 = 未設定）
+    seat_move_fee = models.DecimalField("席移動の料金", max_digits=12, decimal_places=2, null=True, blank=True, default=Decimal("0"))
+    catch_fee = models.DecimalField("キャッチの料金", max_digits=12, decimal_places=2, null=True, blank=True, default=Decimal("0"))
+    seat_move_enabled = models.BooleanField("席移動を使う", default=False)
+    catch_enabled = models.BooleanField("キャッチを使う", default=False)
 
     # 集計（管理用の集計画面だけに効く。会計・バック・報酬の計算には使わない）
     # 1 つの伝票に指名（同伴）のキャストが複数いるとき、伝票の小計・本計をどう分けるか。equal = 均等割り（仮）、full_each = 全員に全額

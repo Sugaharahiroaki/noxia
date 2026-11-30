@@ -39,7 +39,7 @@ PEOPLE_COLUMNS = [
     ("場内指名 組数", "jounai_groups"), ("場内指名 回数", "jounai_count"), ("場内指名バック", "back_jounai"),
     ("呼び 組数", "yobi_groups"), ("呼び 回数", "yobi_count"), ("呼びバック", "back_yobi"),
     ("同伴 組数", "douhan_groups"), ("同伴 回数", "douhan_count"), ("同伴バック", "back_douhan"),
-    ("呼び小計バック", "back_yobi_subtotal"), ("同伴小計バック", "back_douhan_subtotal"),
+    ("呼び小計バック", "back_yobi_subtotal"), ("同伴小計バック", "back_douhan_subtotal"), ("席移動バック", "back_seat_move"), ("キャッチバック", "back_catch"),
     ("ドリンク売上", "sales_drink"), ("ドリンク本数", "qty_drink"), ("ドリンクバック", "back_drink"),
     ("ボトル売上", "sales_bottle"), ("ボトル本数", "qty_bottle"), ("ボトルバック", "back_bottle"),
     ("フード売上", "sales_food"), ("フード回数", "qty_food"), ("フードバック", "back_food"),

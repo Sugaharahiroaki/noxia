@@ -43,7 +43,8 @@ class DesignationBacksTests(APITestCase):
 
     def test_empty_store_shows_none(self):
         rows = self.rows()
-        self.assertEqual(list(rows), ["yobi", "douhan", "nomination", "jounai", "yobi_subtotal", "douhan_subtotal", "nomination_subtotal", "jounai_subtotal"])
+        self.assertEqual(list(rows), ["yobi", "douhan", "nomination", "jounai", "seat_move", "catch",
+                                      "yobi_subtotal", "douhan_subtotal", "nomination_subtotal", "jounai_subtotal", "seat_move_subtotal", "catch_subtotal"])
         self.assertTrue(all(r["mode"] == "none" and r["rule_id"] is None for r in rows.values()))
         self.assertEqual((rows["nomination"]["kind"], rows["douhan_subtotal"]["kind"]), ("per_unit", "subtotal"))
 

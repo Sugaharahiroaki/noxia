@@ -11,7 +11,8 @@ import type { Money, StoreSettings } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
 /**
- * 指名・同伴の一覧（呼び・同伴・本指名・場内指名）。1 行ずつ「使う・名前・お客様の料金・キャストのバック（なし／円／会計の%）」を決める。
+ * 指名・同伴の一覧（呼び・同伴・本指名・場内指名・席移動・キャッチ）。1 行ずつ「使う・名前・お客様の料金・キャストのバック（なし／円／会計の%）」を決める。
+ * 席移動・キャッチの会計の%は、ほかの種類のバックとは別に上乗せで付く（店舗で一律。従業員ごとの % はない）。
  * 呼びはバックを「なし」（店舗共通のバックをオフ）にすると、従業員管理で % を入れた人だけその % で付く。その % の基準額・分け方は店舗で 1 つ、ここで決める
  * （サーバーには per_cast として送る）。「使わない」は入店・卓の画面に出さない設定なので、呼びそのものが付けられず、個人の % も付かない。
  * - 使う・料金は店舗設定（settings.edit）、名前は名称変更（同じく settings.edit）、バックは店舗共通のバックルール（backs.rules.edit。見るのは backs.rules.view）。
@@ -20,7 +21,7 @@ import { useLoad } from "@/lib/useLoad";
  * PC の「時給・バック・料金」とタブレットの「POS 設定」の両方で使う。
  */
 
-type Kind = "yobi" | "douhan" | "nomination" | "jounai";
+type Kind = "yobi" | "douhan" | "nomination" | "jounai" | "seat_move" | "catch";
 type Mode = "none" | "fixed" | "percent" | "per_cast";
 type Basis = "set_extension" | "subtotal" | "total";
 type Split = "equal" | "full_each";
@@ -49,12 +50,17 @@ const ROWS: { key: Kind; hint: string; perCast?: boolean }[] = [
   { key: "douhan", hint: "キャストと一緒に来店" },
   { key: "nomination", hint: "来店前から決まっている指名" },
   { key: "jounai", hint: "来店後に席で受けた指名" },
+  // 席移動・キャッチは卓詳細の「指名・同伴・値引き・席移動など」で名前を選んでその子に付ける。初めは「使わない」
+  { key: "seat_move", hint: "名前を選んだ子に付ける" },
+  { key: "catch", hint: "店の外で声をかけて連れてきたお客様" },
 ];
 const FIELDS = {
   yobi: { enabled: "yobi_enabled", fee: "yobi_fee" },
   douhan: { enabled: "douhan_enabled", fee: "douhan_fee" },
   nomination: { enabled: "nomination_enabled", fee: "nomination_fee" },
   jounai: { enabled: "jounai_enabled", fee: "jounai_fee" },
+  seat_move: { enabled: "seat_move_enabled", fee: "seat_move_fee" },
+  catch: { enabled: "catch_enabled", fee: "catch_fee" },
 } as const;
 const BASIS_LABELS: Record<Basis, string> = { set_extension: "セット＋延長", subtotal: "会計（TAX前）", total: "会計（TAX込み）" };
 const SPLIT_LABELS: Record<Split, string> = { equal: "人数で割る", full_each: "全員に全額" };
@@ -96,7 +102,7 @@ function sameBack(a: BackDraft, b: BackDraft, perCast = false) {
   return a.mode === "fixed" || (a.basis === b.basis && a.split === b.split);
 }
 
-export function DesignationSettings({ variant, title = "指名・同伴（呼び・同伴・本指名・場内指名）" }: { variant: "page" | "pane"; title?: string }) {
+export function DesignationSettings({ variant, title = "指名・同伴（呼び・同伴・本指名・場内指名・席移動・キャッチ）" }: { variant: "page" | "pane"; title?: string }) {
   const { can } = useSession();
   const toast = useToast();
   const terms = useTerms();

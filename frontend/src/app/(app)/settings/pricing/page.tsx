@@ -43,8 +43,10 @@ const TARGET_LABELS: Record<string, string> = {
   yobi: "呼び（1 回ごと）", douhan: "同伴（1 回ごと）", nomination: "本指名（1 回ごと）", jounai: "場内指名（1 回ごと）",
   yobi_subtotal: "呼びのある会計（会計の%）", douhan_subtotal: "同伴のある会計（会計の%）",
   nomination_subtotal: "本指名のある会計（会計の%）", jounai_subtotal: "場内指名のある会計（会計の%）",
+  seat_move: "席移動（1 回ごと）", catch: "キャッチ（1 回ごと）",
+  seat_move_subtotal: "席移動のある会計（会計の%）", catch_subtotal: "キャッチのある会計（会計の%）",
 };
-const SUBTOTAL_TARGETS = ["yobi_subtotal", "douhan_subtotal", "nomination_subtotal", "jounai_subtotal"];
+const SUBTOTAL_TARGETS = ["yobi_subtotal", "douhan_subtotal", "nomination_subtotal", "jounai_subtotal", "seat_move_subtotal", "catch_subtotal"];
 const SUBTOTAL_BASIS_LABELS: Record<string, string> = {
   set_extension: "セット料金＋延長だけ",
   subtotal: "会計全体（TAX・サービス料の前）",
@@ -86,7 +88,7 @@ export default function PricingPage() {
         }
       />
       {tab === "courses" && <CoursesTab canEdit={can("catalog.edit")} setSave={setSave} />}
-      {tab === "designations" && <DesignationSettings variant="page" title="呼び・同伴・本指名・場内指名（お客様の料金・キャストのバック）" />}
+      {tab === "designations" && <DesignationSettings variant="page" title="呼び・同伴・本指名・場内指名・席移動・キャッチ（お客様の料金・キャストのバック）" />}
       {tab === "fees" && <FeesTab canEdit={can("settings.edit")} setSave={setSave} />}
       {tab === "backs" && <BacksTab canEdit={can("backs.rules.edit")} setSave={setSave} />}
     </div>

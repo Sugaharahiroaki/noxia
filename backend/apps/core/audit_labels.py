@@ -14,10 +14,10 @@ ACTION_LABELS: dict[str, str] = {
     "auth.select_store": "店舗の選択", "auth.change_password": "パスワードの変更", "auth.accept_invite": "招待の受諾",
     # 営業（伝票）
     "visit.open": "入店", "visit.add_course": "コースの追加", "visit.extend": "延長", "visit.change_unlimited": "無制限へ変更",
-    "visit.guest_leave": "お客様の退店", "visit.tags": "タグの変更", "visit.move_table": "席移動", "visit.change_time": "開始時刻の訂正",
+    "visit.guest_leave": "お客様の退店", "visit.tags": "タグの変更", "visit.move_table": "卓移動", "visit.change_time": "開始時刻の訂正",
     "visit.remove_entry": "セットを外す", "visit.cancel": "伝票の取消",
     "line.add.batch": "注文の追加", "line.add.product": "商品の追加", "line.add.nomination": "本指名の追加", "line.add.jounai": "場内指名の追加", "line.add.yobi": "呼びの追加",
-    "line.add.douhan": "同伴の追加", "line.add.discount": "値引きの追加", "line.cancel": "明細の取消", "line.cancel.batch": "明細の取消（まとめて）",
+    "line.add.douhan": "同伴の追加", "line.add.seat_move": "席移動の追加", "line.add.catch": "キャッチの追加", "line.add.discount": "値引きの追加", "line.cancel": "明細の取消", "line.cancel.batch": "明細の取消（まとめて）",
     "line.back_targets": "バック対象の変更",
     "checkout.confirm": "会計の確定", "checkout.void": "会計の取消", "checkout.refund": "返金",
     "checkout.delete": "会計の取消（記録ごと削除）",  # いまは書かない。以前に書かれた記録の表示用
@@ -98,8 +98,9 @@ KEY_LABELS: dict[str, str] = {
     "affects_profit": "粗利に含める", "quantity": "数量", "short_name": "略称", "refunds": "返金", "store": "店舗", "role": "役割", "user": "ユーザー",
     "username": "ユーザー名", "email": "メール", "discount": "値引き", "service_charge": "サービス料", "tax_total": "消費税", "items": "項目", "count": "件数",
     "created": "追加", "updated": "変更", "public_id": "ID",
-    "nomination": "本指名", "jounai": "場内指名", "yobi": "呼び", "douhan": "同伴",
+    "nomination": "本指名", "jounai": "場内指名", "yobi": "呼び", "douhan": "同伴", "seat_move": "席移動", "catch": "キャッチ",
     "nomination_subtotal": "本指名のある会計", "jounai_subtotal": "場内指名のある会計", "yobi_subtotal": "呼びのある会計", "douhan_subtotal": "同伴のある会計",
+    "seat_move_subtotal": "席移動のある会計", "catch_subtotal": "キャッチのある会計",
     "issued_via": "発行方法", "addressee": "宛名", "proviso": "但し書き", "reissue": "再発行",
 }
 
@@ -108,7 +109,7 @@ VALUE_LABELS: dict[str, dict[str, str]] = {
     "mode": {"refund": "お客様に全額返す", "redo": "打ち間違い", "net": "手取り"},
     "kind": {
         "expense": "現金経費", "daily_pay": "日払い", "other_in": "その他入金", "other_out": "その他出金", "mid_collection": "途中回収", "float_adjust_in": "釣銭補充",
-        "product": "商品", "nomination": "本指名", "jounai": "場内指名", "yobi": "呼び", "douhan": "同伴", "discount": "値引き", "full": "全額", "partial": "一部", "daily": "日払い",
+        "product": "商品", "nomination": "本指名", "jounai": "場内指名", "yobi": "呼び", "douhan": "同伴", "seat_move": "席移動", "catch": "キャッチ", "discount": "値引き", "full": "全額", "partial": "一部", "daily": "日払い",
     },
     "status": {"open": "営業中", "closed": "退店", "cancelled": "取消", "confirmed": "確定", "voided": "取消", "pending": "未確定", "active": "使用中"},
     "direction": {"in": "入金", "out": "出金"},

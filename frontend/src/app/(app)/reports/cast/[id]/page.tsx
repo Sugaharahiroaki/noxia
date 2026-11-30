@@ -74,6 +74,8 @@ function Inner() {
                         line("場内バック", "back_jounai"),
                         line("呼びバック", "back_yobi"),
                         line("同伴バック", "back_douhan"),
+                        line("席移動バック", "back_seat_move"),
+                        line("キャッチバック", "back_catch"),
                         line("ドリンクバック", "back_drink"),
                         line("ボトルバック", "back_bottle"),
                         line("フードバック", "back_food"),

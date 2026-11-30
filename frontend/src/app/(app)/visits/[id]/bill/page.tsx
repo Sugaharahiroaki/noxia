@@ -8,7 +8,7 @@ import { yen } from "@/lib/format";
 import type { OrderLine, Visit } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
-const FEE = new Set(["nomination", "jounai", "yobi", "douhan"]);
+const FEE = new Set(["nomination", "jounai", "yobi", "douhan", "seat_move", "catch"]);
 // セット料金（1 人 1 行）・延長・変更・チャージ（1 人 1 行）
 const SET = new Set(["course_set", "extension", "course_change", "charge"]);
 

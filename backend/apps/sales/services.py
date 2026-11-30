@@ -577,6 +577,8 @@ def fee_setting(st, kind: str):
         "jounai": (st.jounai_fee, "場内指名料", LineType.JOUNAI, st.jounai_enabled),
         "yobi": (st.yobi_fee, "呼び", LineType.YOBI, st.yobi_enabled),
         "douhan": (st.douhan_fee, "同伴料", LineType.DOUHAN, st.douhan_enabled),
+        "seat_move": (st.seat_move_fee, "席移動", LineType.SEAT_MOVE, st.seat_move_enabled),
+        "catch": (st.catch_fee, "キャッチ", LineType.CATCH, st.catch_enabled),
     }
     if kind not in table:
         raise ApiError("validation_error", "種別が不正です。")
