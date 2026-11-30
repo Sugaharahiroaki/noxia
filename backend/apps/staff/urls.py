@@ -1,7 +1,7 @@
 from django.urls import path
 from rest_framework.routers import SimpleRouter
 
-from . import views
+from . import attendance_views, views
 
 router = SimpleRouter(trailing_slash=False)
 router.register("staff/back-rules", views.BackRuleViewSet, basename="back-rule")
@@ -31,4 +31,9 @@ urlpatterns = [
     path("staff/pay-periods/<int:period_id>", views.PayPeriodDetailView.as_view()),
     path("staff/pay-periods/<int:period_id>/close", views.PayPeriodCloseView.as_view()),
     path("staff/me", views.MyStaffView.as_view()),
+    # 出勤・退勤の画面（金額を返さない）
+    path("staff/attendance-board", attendance_views.AttendanceBoardView.as_view()),
+    path("staff/attendance-board/shifts", attendance_views.AttendanceShiftCreateView.as_view()),
+    path("staff/attendance-board/shifts/<int:shift_id>", attendance_views.AttendanceShiftView.as_view()),
+    path("staff/attendance-board/shifts/<int:shift_id>/times", attendance_views.AttendanceShiftTimesView.as_view()),
 ] + router.urls

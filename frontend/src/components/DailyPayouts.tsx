@@ -711,7 +711,7 @@ export function SendCountModal({ row, onClose, onConfirm }: { row: { employee_na
           </div>
         )}
         <div className="text-base" style={{ color: "var(--color-muted)" }}>
-          あとから「勤怠・支払集計」の「全員の勤怠」の「修正」で直せます。
+          あとから「出勤・退勤」の画面の「直す」で直せます。
         </div>
       </div>
     </Modal>

@@ -19,9 +19,10 @@ TABLET_MENU_ITEMS: list[tuple[str, str, str]] = [
     ("/closing", "開店・日締め・現金", "営業"),
     ("/sales", "売上・会計履歴", "営業"),
     ("/receipts", "領収書・経費登録", "営業"),
-    ("/attendance", "出勤・退勤・日払い", "営業"),
+    ("/attendance", "出勤・退勤（押すだけ。金額は出ない）", "営業"),
     ("/reservations", "予約・LINE", "営業"),
     ("/customers", "顧客・ボトルキープ", "営業"),
+    ("/payroll", "給与・支払い（本日のお渡し・バック集計・支払集計・締め払い）", "管理"),
     ("/employees", "従業員管理", "管理"),
     ("/inventory", "商品・在庫・棚卸し", "管理"),
     ("/purchasing", "仕入先・発注", "管理"),
@@ -48,8 +49,9 @@ TABLET_MENU_ITEMS: list[tuple[str, str, str]] = [
 # 経理の画面はパソコンだけ（タブレットには出せない。表では「—」で固定）
 PC_ONLY_GROUPS = frozenset({"経理"})
 TABLET_MENU_KEYS = [k for k, _l, g in TABLET_MENU_ITEMS if g not in PC_ONLY_GROUPS]
-# 既定: 営業の画面だけ（卓一覧・入店・開店と日締めと現金・売上と会計履歴・領収書と経費・出勤と日払い）
-DEFAULT_TABLET_MENU = ["/floor", "/visits/new", "/closing", "/sales", "/receipts", "/attendance"]
+# 既定: 営業の画面（卓一覧・入店・開店と日締めと現金・売上と会計履歴・領収書と経費・出勤と退勤）＋ 管理の「給与・支払い」
+# （日払いのお渡しは毎日タブレットで行うので既定で出す。出勤・退勤の画面には金額を出さず、お渡しはこちらに分けた）
+DEFAULT_TABLET_MENU = ["/floor", "/visits/new", "/closing", "/sales", "/receipts", "/attendance", "/payroll"]
 
 # タブレットに付け外しできる操作: (キー, 名前, ケイパビリティ, 既定で許可するか)
 # 既定の組み合わせ = これまでのタブレット用アカウント（店舗管理者）と同じ操作。既定で外れているものは、これまでオーナーだけだった操作

@@ -100,7 +100,7 @@ export function useShiftGuard(onClockedIn?: () => void) {
           </button>
           {!canClockIn && (
             <p className="text-base" style={{ color: "var(--color-muted)" }}>
-              ほかの人の出勤は店長が「出勤・お渡し」から押せます。
+              ほかの人の出勤は店長が「出勤・退勤」から押せます。
             </p>
           )}
           {error && (

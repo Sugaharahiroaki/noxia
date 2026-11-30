@@ -30,7 +30,8 @@ const NAV: NavItem[] = [
   { href: "/sales", label: "売上・会計履歴", caps: ["sales.view"], group: "営業" },
   { href: "/reservations", label: "予約・LINE", anyCaps: ["reservations.operate", "line.view"], group: "営業" },
   { href: "/customers", label: "顧客・ボトルキープ", caps: ["customers.view"], group: "営業" },
-  { href: "/attendance", label: "出勤・退勤・日払い", caps: ["attendance.self"], group: "営業" },
+  { href: "/attendance", label: "出勤・退勤", caps: ["attendance.self"], group: "営業" },
+  { href: "/payroll", label: "給与・支払い", anyCaps: ["payroll.pay", "payroll.view_all", "backs.view_all", "payroll.view_self"], group: "管理" },
   { href: "/employees", label: "従業員管理", caps: ["employees.view"], group: "管理" },
   { href: "/inventory", label: "商品・在庫・棚卸し", caps: ["inventory.view"], group: "管理" },
   { href: "/purchasing", label: "仕入先・発注", caps: ["inventory.view"], group: "管理" },
@@ -207,7 +208,7 @@ function ShellInner({ children }: { children: React.ReactNode }) {
           )}
           {can("attendance.manage") && tabletMenu.allows("/attendance") && (
             <Link href="/attendance" className={`btn btn-lg whitespace-nowrap shrink-0 ${pathname === "/attendance" ? "btn-primary" : ""}`} style={{ minHeight: 54 }}>
-              出勤・お渡し
+              出勤・退勤
             </Link>
           )}
           {can("expenses.submit") && tabletMenu.allows("/receipts") && (
