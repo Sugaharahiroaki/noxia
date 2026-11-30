@@ -207,3 +207,30 @@ class RegisterCashTests(TestCase):
         self.assertFalse(CashMovement.objects.filter(business_day=other_day).exists())
         self.assertEqual(self.live(), [D(3240)])
         self.assertEqual(ExpenseReceipt.objects.get(id=d["id"]).status, "pending")
+
+
+@override_settings(MEDIA_ROOT=MEDIA, RECEIPT_AI_PROVIDER="mock", RECEIPT_AI_ALLOW_MOCK=False)
+class NoMockInProductionTests(TestCase):
+    """本番（RECEIPT_AI_ALLOW_MOCK が無効）では模擬の読取を使わない: 会社の AI 読取がオンでも手入力になり、作り物の金額で帳簿・レジ出金を作らない。"""
+
+    def setUp(self):
+        providers.MOCK_OVERRIDES.clear()
+        self.fx = standard_fixture()
+        make_taxpayer(self.fx, name="個人 夜子", entity_type="sole_proprietor", withholding=False)
+        self.staff = client_for(self.fx.users["staff"], self.fx.store)
+        self.owner = client_for(self.fx.users["owner"], self.fx.store)
+        cs, _ = CompanySettings.objects.get_or_create(company=self.fx.company)
+        cs.ai_enabled = True
+        cs.ai_provider = "mock"
+        cs.save()
+
+    def test_mock_is_not_used(self):
+        self.assertFalse(self.owner.get("/api/expenses/settings/ai").json()["available"])
+        self.assertIsNone(providers.get_provider(self.fx.company))
+        r = upload(self.staff, pattern_png(777))
+        self.assertEqual(r.status_code, 201, r.content)
+        jobs.run_pending()
+        d = self.staff.get(f"/api/expenses/receipts/{r.json()['id']}").json()
+        self.assertEqual((d["ocr"]["status"], d["total_amount"]), ("skipped", None))
+        self.assertIn("AI の接続設定がありません", d["ocr"]["error"])
+        self.assertFalse(CashMovement.objects.filter(kind="expense").exists())

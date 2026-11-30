@@ -201,6 +201,9 @@ FIELD_ENCRYPTION_ALLOW_DERIVED = env_bool("FIELD_ENCRYPTION_ALLOW_DERIVED", DEBU
 # --- 領収書の AI 読取（apps.expenses.ocr） ---
 # mock: 固定結果（開発・テスト）/ anthropic: Claude の画像・PDF 直読み。会社設定 CompanySettings.ai_enabled も必要
 RECEIPT_AI_PROVIDER = os.environ.get("RECEIPT_AI_PROVIDER", "mock")
+# 模擬の読取（mock）を使ってよいか。本番（DJANGO_DEBUG=0）では既定で使わない（作り物の金額が帳簿・レジ出金に入らないように）。
+# 使えないときは「AI の接続設定がありません（手入力）」になる
+RECEIPT_AI_ALLOW_MOCK = env_bool("RECEIPT_AI_ALLOW_MOCK", DEBUG)
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 RECEIPT_AI_MODEL = os.environ.get("RECEIPT_AI_MODEL", "claude-sonnet-5-5")
 RECEIPT_AI_FALLBACK_MODEL = os.environ.get("RECEIPT_AI_FALLBACK_MODEL", "claude-opus-5-5")

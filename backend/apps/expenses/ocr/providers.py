@@ -157,7 +157,8 @@ def get_provider(company) -> BaseProvider | None:
     if name in ("", "none", "off"):
         return None
     if name == "mock":
-        return MockProvider()
+        # 本番（RECEIPT_AI_ALLOW_MOCK が無効）では模擬の読取を使わない（作り物の金額を帳簿に入れない）
+        return MockProvider() if getattr(settings, "RECEIPT_AI_ALLOW_MOCK", True) else None
     if name == "anthropic":
         key = getattr(settings, "ANTHROPIC_API_KEY", "")
         if not key or server_provider_name() != "anthropic":

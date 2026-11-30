@@ -114,7 +114,8 @@ def ai_availability(company) -> dict:
     reason = ""
     if not enabled:
         reason = "会社設定で AI 読取がオフです（手入力）"
-    elif provider in ("none", "off", ""):
+    elif provider in ("none", "off", "") or (provider == "mock" and not getattr(settings, "RECEIPT_AI_ALLOW_MOCK", True)):
+        # 本番では模擬の読取（mock）を使わない。サーバーに Anthropic のキーを入れる（deploy/set-ai-key.sh）まで手入力
         reason = "サーバーに AI の接続設定がありません（手入力）"
     elif provider == "anthropic" and (not getattr(settings, "ANTHROPIC_API_KEY", "") or server != "anthropic"):
         reason = "サーバーに AI の API キーが設定されていません（手入力）"
