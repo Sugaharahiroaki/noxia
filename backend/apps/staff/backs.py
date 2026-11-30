@@ -235,7 +235,8 @@ def create_subtotal_entries(checkout, lines, *, user, has_receivable: bool = Fal
     会計の確定時: この会計に入った 本指名・場内指名・呼び／同伴 の明細の対象の人に、会計に対するバックを付ける。
     ルール（対象「本指名／場内指名／呼び／同伴のある会計」）が無ければ何も作らない（既存の店舗の結果は変わらない）。
       基準額 = ルールの基準（会計全体の小計／セット＋延長／請求額。subtotal_back_base）。
-      対象が複数人なら、ルールの分け方で 均等割り（円未満切り捨て・余りは先頭の人）か、それぞれに全額。
+      対象が複数人なら、ルールの分け方で 均等割り（円未満切り捨て・余りは先頭の人）か、それぞれに半分（ダブル指名。3 人以上でも半分ずつ）か、
+      それぞれに全額。人数は、そのグループの明細に付いた人全員（バックのルールが無い人も数える）。
       金額   = 基準額 × 率（%）。固定額のルールは 1 会計あたりの額。丸めはルールの設定。
     取消・返金・会計の削除は、会計に結び付いたエントリとして既存の処理（打消し／削除）に乗る。
     """
@@ -267,6 +268,9 @@ def create_subtotal_entries(checkout, lines, *, user, has_receivable: bool = Fal
             base = subtotal_back_base(checkout, rule)
             if rule.split_mode == SubtotalBackSplit.FULL_EACH:
                 basis = base
+            elif rule.split_mode == SubtotalBackSplit.HALF_EACH:
+                # ダブル指名など: 2 人以上なら、それぞれ会計の半分（3 人でも半分ずつ。円未満切り捨て）。1 人なら全額
+                basis = base if len(ids) == 1 else round_yen(base / 2, "floor")
             else:
                 each = round_yen(base / len(ids), "floor")
                 basis = each + (base - each * len(ids) if i == 0 else ZERO)

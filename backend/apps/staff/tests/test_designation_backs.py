@@ -8,7 +8,8 @@ from rest_framework.test import APITestCase
 
 from apps.core.business_date import current_business_date
 from apps.core.models import AuditLog, TermOverride
-from apps.core.testing import client_for, standard_fixture
+from apps.core.money import round_yen
+from apps.core.testing import add_employee, client_for, standard_fixture
 from apps.sales import services
 from apps.staff.models import BackEntry, BackRule
 
@@ -384,4 +385,116 @@ class PerCastBacksTests(APITestCase):
         self.assertEqual(self.put_emp(other.employees["cast1"], "10").status_code, 404)
         cross = client_for(self.fx.users["owner"], other.store)                          # 別の会社の店舗の ID を送る
         self.assertEqual(self.put_emp(self.cast1, "10", client=cross).status_code, 403)
+        self.assertFalse(BackRule.objects.exists())
+
+
+class HalfEachSplitTests(APITestCase):
+    """ダブル指名（キャストが 2 人以上）は「それぞれに半分」: 会計の半分に、それぞれのバック率をかける（3 人でも半分ずつ。1 人なら全額）。"""
+
+    def setUp(self):
+        self.fx = standard_fixture()
+        self.store = self.fx.store
+        self.fx.settings.yobi_fee = D(0)
+        self.fx.settings.save()
+        self.manager = self.fx.users["manager"]
+        self.owner = client_for(self.fx.users["owner"], self.store)
+        self.today = current_business_date(self.store)
+        self.cast1 = self.fx.employees["cast1"]
+        self.cast2 = self.fx.employees["cast2"]
+        self.cast3 = add_employee(self.fx, "cast3")
+
+    def put(self, backs):
+        r = self.owner.put(URL, {"backs": backs}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        return {row["target"]: row for row in r.json()["backs"]}
+
+    def put_emp(self, emp, value, target="yobi_subtotal"):
+        r = self.owner.put(f"/api/staff/employees/{emp.id}/designation-backs", {"backs": [{"target": target, "value": value}]}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def pay_with(self, line_type, casts):
+        v = services.open_visit(self.store, self.manager, {"table_id": self.fx.tables[0].id, "entries": [{"guest_count": 5, "course_id": self.fx.hourly.id}]})
+        for emp in casts:
+            services.add_fee_line(self.store, self.manager, v.id, line_type, {"employee_id": emp.id})
+        total = services.quote(v)[0].total
+        co = services.confirm_checkout(self.store, self.manager, v.id, {"payments": [{"method": "card", "amount": str(total)}]})
+        return co, {b.employee_id: b for b in BackEntry.objects.filter(checkout=co, kind="yobi_subtotal")}
+
+    @staticmethod
+    def floor(value):
+        return round_yen(D(value), "floor")
+
+    def test_two_casts_each_get_own_percent_of_half(self):
+        rows = self.put([{"target": "yobi", "mode": "none"}, {"target": "yobi_subtotal", "mode": "per_cast", "split_mode": "half_each"}])
+        self.assertEqual((rows["yobi_subtotal"]["mode"], rows["yobi_subtotal"]["split_mode"]), ("per_cast", "half_each"))
+        self.put_emp(self.cast1, "20")
+        self.put_emp(self.cast2, "10")
+        co, backs = self.pay_with("yobi", [self.cast1, self.cast2])
+        half = self.floor(D(co.subtotal) / 2)
+        self.assertEqual((backs[self.cast1.id].basis_amount, backs[self.cast1.id].amount), (half, self.floor(half * D("0.2"))))
+        self.assertEqual((backs[self.cast2.id].basis_amount, backs[self.cast2.id].amount), (half, self.floor(half * D("0.1"))))
+
+    def test_three_casts_still_get_half_each(self):
+        self.put([{"target": "yobi", "mode": "none"}, {"target": "yobi_subtotal", "mode": "per_cast", "split_mode": "half_each"}])
+        for emp, pct in ((self.cast1, "20"), (self.cast2, "10"), (self.cast3, "30")):
+            self.put_emp(emp, pct)
+        co, backs = self.pay_with("yobi", [self.cast1, self.cast2, self.cast3])
+        half = self.floor(D(co.subtotal) / 2)
+        self.assertEqual({eid: (b.basis_amount, b.amount) for eid, b in backs.items()}, {
+            self.cast1.id: (half, self.floor(half * D("0.2"))),
+            self.cast2.id: (half, self.floor(half * D("0.1"))),
+            self.cast3.id: (half, self.floor(half * D("0.3"))),
+        })
+
+    def test_one_cast_gets_percent_of_the_whole_bill(self):
+        self.put([{"target": "yobi", "mode": "none"}, {"target": "yobi_subtotal", "mode": "per_cast", "split_mode": "half_each"}])
+        self.put_emp(self.cast1, "20")
+        co, backs = self.pay_with("yobi", [self.cast1])
+        self.assertEqual((backs[self.cast1.id].basis_amount, backs[self.cast1.id].amount), (D(co.subtotal), self.floor(D(co.subtotal) * D("0.2"))))
+
+    def test_cast_without_percent_still_counts_as_one_of_the_nominated(self):
+        """% の無い人にはバックは付かないが、ダブル指名の人数には入る（もう 1 人は半分）。"""
+        self.put([{"target": "yobi", "mode": "none"}, {"target": "yobi_subtotal", "mode": "per_cast", "split_mode": "half_each"}])
+        self.put_emp(self.cast1, "20")
+        co, backs = self.pay_with("yobi", [self.cast1, self.cast2])
+        half = self.floor(D(co.subtotal) / 2)
+        self.assertEqual({eid: (b.basis_amount, b.amount) for eid, b in backs.items()}, {self.cast1.id: (half, self.floor(half * D("0.2")))})
+
+    def test_common_percent_on_nomination_with_half_each(self):
+        rows = self.put([{"target": "nomination_subtotal", "mode": "percent", "value": "10", "split_mode": "half_each"}])
+        self.assertEqual(rows["nomination_subtotal"]["split_mode"], "half_each")
+        self.put_emp(self.cast2, "25", target="nomination_subtotal")                  # 個人の % が優先、分け方は店舗にそろう
+        self.assertEqual(BackRule.objects.get(employee=self.cast2).split_mode, "half_each")
+        co, backs = self.pay_with("nomination", [self.cast1, self.cast2, self.cast3])
+        half = self.floor(D(co.subtotal) / 2)
+        self.assertEqual({eid: (b.basis_amount, b.amount) for eid, b in backs.items()}, {
+            self.cast1.id: (half, self.floor(half * D("0.1"))),
+            self.cast2.id: (half, self.floor(half * D("0.25"))),
+            self.cast3.id: (half, self.floor(half * D("0.1"))),
+        })
+        log = AuditLog.objects.filter(action="back_rule.designation_update").latest("id")
+        self.assertIn("それぞれに半分", str(log.changes))
+
+    def test_changing_common_split_follows_on_personal_rules(self):
+        """店舗共通が「会計の%」でも、分け方を変えたら個人の % の人もそろえる（個人別が優先なので、そろえないと効かない）。"""
+        self.put([{"target": "yobi_subtotal", "mode": "percent", "value": "10"}])
+        self.put_emp(self.cast1, "25")
+        old = BackRule.objects.create(store=self.store, employee=self.cast2, name="前からの個人別", target_type="yobi_subtotal", calc_type="percent",
+                                      value=D(15), effective_from=self.today - timedelta(days=10))
+        self.put([{"target": "yobi_subtotal", "mode": "percent", "value": "10", "split_mode": "half_each"}])
+        self.assertEqual(BackRule.objects.get(employee=self.cast1, is_active=True).split_mode, "half_each")   # 今日始めたものは書き換え
+        old.refresh_from_db()
+        self.assertEqual((old.effective_to, old.split_mode), (self.today - timedelta(days=1), "equal"))     # 過去の分はそのまま
+        new = BackRule.objects.get(employee=self.cast2, effective_from=self.today)
+        self.assertEqual((new.value, new.split_mode), (D(15), "half_each"))
+        # % だけ変えたときは、個人の % のルールの条件に触らない
+        new.subtotal_basis = "set_extension"
+        new.save()
+        self.put([{"target": "yobi_subtotal", "mode": "percent", "value": "12"}])
+        new.refresh_from_db()
+        self.assertEqual(new.subtotal_basis, "set_extension")
+
+    def test_invalid_split_is_rejected(self):
+        r = self.owner.put(URL, {"backs": [{"target": "yobi_subtotal", "mode": "percent", "value": "10", "split_mode": "half"}]}, format="json")
+        self.assertEqual(r.status_code, 400)
         self.assertFalse(BackRule.objects.exists())

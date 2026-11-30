@@ -104,8 +104,12 @@ class SubtotalBackBasis(models.TextChoices):
 
 
 class SubtotalBackSplit(models.TextChoices):
-    """1 つの会計に対象のキャストが複数いるときの分け方。"""
+    """
+    1 つの会計に対象のキャストが複数いるときの分け方。
+    half_each はダブル指名など: 2 人以上なら会計の半分を基準額にして、それぞれの % をかける（3 人でも半分ずつ。1 人なら全額）。
+    """
     EQUAL = "equal", "人数で均等に割る"
+    HALF_EACH = "half_each", "それぞれに半分"
     FULL_EACH = "full_each", "それぞれに全額"
 
 

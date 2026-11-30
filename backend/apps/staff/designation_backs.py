@@ -5,7 +5,8 @@
   固定額（円 × 回数）か料金の %。
 - 会計の %: その種類のある会計に対するバック。対象 yobi_subtotal / douhan_subtotal / nomination_subtotal / jounai_subtotal /
   seat_move_subtotal / catch_subtotal（席移動・キャッチはほかの種類のバックとは別に、上乗せで付く。backs.SUBTOTAL_BACKS）。
-  基準額（セット＋延長／会計全体 TAX 前／TAX 込み）と複数人のときの分け方は既存のルールの項目（backs.subtotal_back_base）。
+  基準額（セット＋延長／会計全体 TAX 前／TAX 込み）と複数人のときの分け方（人数で割る／それぞれに半分＝ダブル指名／それぞれに全額）は
+  既存のルールの項目（backs.subtotal_back_base・create_subtotal_entries）。店舗共通の基準額などを変えると、個人の % のルールもそろえる。
 - 個人の%だけ（per_cast）: 店舗共通のバックはなし（画面では「なし」）にして、従業員管理で % を入れた人だけその % で付ける。
   基準額・分け方・値引きの扱いは店舗で 1 つ（StoreSettings.per_cast_backs）。% を入れていない人にはバックは付かない。
   基準額などを変えると、その種類のキャスト個人別のルールもそろえる（% はそのまま）。いまの画面で使うのは呼びだけ。
@@ -299,6 +300,7 @@ def save(store, user, raw) -> dict:
                 changes[target] = {"before": before, "after": after}
             continue
         fields = {"calc_type": row["mode"], "value": row["value"]}
+        prev = None
         if target in SUBTOTAL:
             prev = _conditions(cur, per_cast_before.get(kind) if cur is None else None)
             for k in CONDITION_KEYS:
@@ -306,6 +308,11 @@ def save(store, user, raw) -> dict:
         after = _apply(store, user, target, rules, fields, on_date, note="「指名・同伴」の設定画面から登録")
         if after is not None:
             changes[target] = {"before": before, "after": _describe(after)}
+        if prev is not None:
+            cond = {k: fields[k] for k in CONDITION_KEYS}
+            if cond != prev:
+                # 基準額・分け方・値引きを変えたら、個人の % の人もそろえる（個人別が優先なので、そろえないと変えた条件が効かない）
+                _sync_personal(store, user, target, cond, on_date)
     if per_cast != per_cast_before:
         settings.per_cast_backs = per_cast
         settings.save(update_fields=["per_cast_backs", "updated_at"])

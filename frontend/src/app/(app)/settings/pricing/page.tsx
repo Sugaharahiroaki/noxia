@@ -30,7 +30,7 @@ type BackRule = {
   rounding: string;
   /** 対象が「指名伝票の小計」「同伴伝票の小計」のときだけ使う */
   subtotal_basis: "subtotal" | "set_extension" | "total";
-  split_mode: "equal" | "full_each";
+  split_mode: "equal" | "half_each" | "full_each";
   confirm_timing: string;
   effective_from: string;
   effective_to: string | null;
@@ -52,7 +52,7 @@ const SUBTOTAL_BASIS_LABELS: Record<string, string> = {
   subtotal: "会計全体（TAX・サービス料の前）",
   total: "会計全体（TAX・サービス料込みの請求額）",
 };
-const SPLIT_LABELS: Record<string, string> = { equal: "人数で均等に割る", full_each: "それぞれに全額" };
+const SPLIT_LABELS: Record<string, string> = { equal: "人数で均等に割る", half_each: "それぞれに半分（2 人以上）", full_each: "それぞれに全額" };
 const KIND_LABELS: Record<string, string> = { drink: "ドリンク", cast_drink: "キャストドリンク", bottle: "ボトル", shot: "ショット", food: "フード", other: "その他" };
 
 export default function PricingPage() {

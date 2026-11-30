@@ -24,7 +24,7 @@ import { useLoad } from "@/lib/useLoad";
 type Kind = "yobi" | "douhan" | "nomination" | "jounai" | "seat_move" | "catch";
 type Mode = "none" | "fixed" | "percent" | "per_cast";
 type Basis = "set_extension" | "subtotal" | "total";
-type Split = "equal" | "full_each";
+type Split = "equal" | "half_each" | "full_each";
 export type BackApiRow = {
   target: string;
   kind: "per_unit" | "subtotal";
@@ -63,7 +63,8 @@ const FIELDS = {
   catch: { enabled: "catch_enabled", fee: "catch_fee" },
 } as const;
 const BASIS_LABELS: Record<Basis, string> = { set_extension: "セット＋延長", subtotal: "会計（TAX前）", total: "会計（TAX込み）" };
-const SPLIT_LABELS: Record<Split, string> = { equal: "人数で割る", full_each: "全員に全額" };
+// half_each = ダブル指名など。2 人以上なら会計の半分にそれぞれの % をかける（3 人でも半分ずつ。1 人なら全額）
+const SPLIT_LABELS: Record<Split, string> = { equal: "人数で割る", half_each: "全員に半分", full_each: "全員に全額" };
 
 const num = (v: Money | null | undefined) => (v === null || v === undefined ? "" : String(Number(v)));
 
@@ -373,6 +374,11 @@ export function DesignationSettings({ variant, title = "指名・同伴（呼び
                             </select>
                           </label>
                         </>
+                      )}
+                      {(d.back.mode === "percent" || (d.back.mode === "none" && r.perCast)) && d.back.split === "half_each" && (
+                        <div className="text-sm" style={{ gridColumn: "1 / -1", color: "var(--color-muted)" }} data-testid={`half-each-${r.key}`}>
+                          キャストが 2 人以上（ダブル指名など）のときは、会計の半分にそれぞれの % をかけます（3 人でも半分ずつ。1 人のときは全額）。
+                        </div>
                       )}
                       {d.back.mode === "fixed" && (
                         <div className="text-sm self-center" style={{ gridColumn: "span 2", color: "var(--color-muted)" }}>

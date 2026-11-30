@@ -22,7 +22,7 @@ type EmpBackRow = {
   store: { mode: "none" | "fixed" | "percent" | "per_cast"; value: string | null; subtotal_basis: string; split_mode: string; include_discount: boolean };
 };
 const BASIS_TEXT: Record<string, string> = { set_extension: "セット＋延長", subtotal: "会計（TAX前）", total: "会計（TAX込み）" };
-const SPLIT_TEXT: Record<string, string> = { equal: "人数で割る", full_each: "全員に全額" };
+const SPLIT_TEXT: Record<string, string> = { equal: "人数で割る", half_each: "全員に半分", full_each: "全員に全額" };
 const pct = (v: string | null | undefined) => (v === null || v === undefined ? "" : String(Number(v)));
 
 export default function EmployeesPage() {
