@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ReceiptCameraButton } from "@/components/ReceiptCameraButton";
 import { api } from "@/lib/api";
 import { fmtTime, storeRoleLabel, yen } from "@/lib/format";
 import { fmtRemainShort, undoLines } from "@/lib/pos";
@@ -210,9 +211,9 @@ function ShellInner({ children }: { children: React.ReactNode }) {
             </Link>
           )}
           {can("expenses.submit") && tabletMenu.allows("/receipts") && (
-            <Link href="/receipts/new" className={`btn btn-lg whitespace-nowrap shrink-0 ${pathname.startsWith("/receipts") ? "btn-primary" : ""}`} style={{ minHeight: 54 }} aria-label="領収書を撮る" title="領収書を撮る">
-              📷<span className="hidden xl:inline ml-1">領収書</span>
-            </Link>
+            <ReceiptCameraButton className={`btn btn-lg whitespace-nowrap shrink-0 ${pathname.startsWith("/receipts") ? "btn-primary" : ""}`} style={{ minHeight: 54 }} title="レシートを撮る（カメラが開きます）">
+              📷<span className="hidden xl:inline ml-1">レシート</span>
+            </ReceiptCameraButton>
           )}
           <button className="btn whitespace-nowrap shrink-0" style={{ minHeight: 54 }} onClick={() => setMenuOpen((v) => !v)} aria-label="メニュー" aria-expanded={menuOpen}>
             ☰<span className="hidden lg:inline ml-1">メニュー</span>

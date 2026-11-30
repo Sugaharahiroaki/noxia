@@ -259,14 +259,17 @@ def daily_store_lines(day, taxpayer: TaxPayer | None = None) -> tuple[list[dict]
         lines.append(_line("credit", "customer_receivable", c.amount, memo="ツケ回収"))
     # レジ現金の入出金（日払いは下でまとめる。納付・資金移動に紐づくものはそれぞれの仕訳で計上）
     unassigned_expense = 0
-    for mv in CashMovement.objects.filter(business_day=day, is_voided=False).select_related("employee", "account"):
+    for mv in CashMovement.objects.filter(business_day=day, is_voided=False).select_related("employee", "account", "expense_receipt"):
         if hasattr(mv, "tax_remittance") or hasattr(mv, "owner_transfer") or mv.kind == "daily_pay":
             continue
         if mv.kind == "expense":
+            receipt = getattr(mv, "expense_receipt", None)
+            if receipt is not None and receipt.own_journal:
+                # 領収書 1 枚 1 仕訳（税率ごとの行）で別に計上する出金（expenses の receipt_cash）。ここに入れると二重になる
+                continue
             # 承認済みの領収書などで勘定科目が付いていればその科目・税区分。無ければ雑費（警告）
             if mv.account_id and mv.account is not None:
                 key, tax = mv.account.key, (mv.account.default_tax if mv.account.default_tax in TAXES else "purchase_10")
-                receipt = getattr(mv, "expense_receipt", None)
                 if receipt is not None and getattr(receipt, "approved_tax_category", ""):
                     tax = receipt.approved_tax_category
                 counterparty = getattr(receipt, "approved_vendor", "") if receipt is not None else ""
@@ -525,6 +528,10 @@ def freee_csv_rows(taxpayer: TaxPayer, journals) -> list[list[str]]:
             dr = debits[i] if i < len(debits) else None
             cr = credits[i] if i < len(credits) else None
             memo = (dr or cr).get("memo") or j.description
+            # 支払先（領収書の店名など）が摘要に無ければ頭に付ける（freee で何の支払いか分かるように）
+            cp = (dr or cr).get("counterparty") or ""
+            if cp and cp not in memo:
+                memo = f"{cp} {memo}".strip()
             rows.append([
                 str(j.id), j.issue_date.strftime("%Y/%m/%d"),
                 names.get(dr["key"], dr["key"]) if dr else "", _freee_tax(dr["tax"], "debit") if dr else "", _freee_amount(dr["amount"]) if dr else "",

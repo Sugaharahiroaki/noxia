@@ -332,6 +332,8 @@ class CompanySettings(TimestampedModel):
     ai_enabled = models.BooleanField("領収書の AI 読取を使う", default=False)
     ai_monthly_budget_jpy = models.DecimalField("AI の月間予算（円。0 なら上限なし）", max_digits=10, decimal_places=0, default=Decimal("3000"))
     ai_provider = models.CharField("AI の接続先（空ならサーバー設定）", max_length=20, blank=True)
+    # AI が決めた勘定科目・税率のまま、登録と同時に帳簿へ入れる（人の承認を待たない）。決められなかったものは確認待ちに残る
+    ai_auto_confirm = models.BooleanField("AI の仕分けをそのまま帳簿に入れる", default=True)
     note = models.TextField(blank=True)
 
     class Meta:

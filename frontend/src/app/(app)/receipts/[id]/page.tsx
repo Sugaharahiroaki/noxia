@@ -9,14 +9,14 @@ import { useToast } from "@/components/Toast";
 import { ConfirmDialog, ErrorBox, Field, PageHeader, Spinner } from "@/components/ui";
 import { api, ApiError, newIdempotencyKey } from "@/lib/api";
 import { fmtDateTime, yen } from "@/lib/format";
-import { PAYMENT_METHODS, STATUS_BADGE, type Receipt, type ReceiptEvent, type ReceiptPaymentMethod } from "@/lib/types_expenses";
+import { PAYMENT_METHODS, STATUS_BADGE, statusLabel, type Receipt, type ReceiptEvent, type ReceiptFull, type ReceiptPaymentMethod } from "@/lib/types_expenses";
 import { useLoad } from "@/lib/useLoad";
 
 export default function ReceiptDetailPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
   const toast = useToast();
-  const q = useLoad<Receipt>(`/api/expenses/receipts/${id}`, [id]);
+  const q = useLoad<Receipt & Partial<ReceiptFull>>(`/api/expenses/receipts/${id}`, [id]);
   const events = useLoad<ReceiptEvent[]>(`/api/expenses/receipts/${id}/events`, [id]);
   const [form, setForm] = useState<{ receipt_date: string; total_amount: string; vendor: string; payment_method: ReceiptPaymentMethod; memo: string } | null>(null);
   const [err, setErr] = useState<unknown>(null);
@@ -62,7 +62,7 @@ export default function ReceiptDetailPage() {
         title={`領収書 ${r.vendor || ""}`}
         subtitle={
           <span className="flex items-center gap-2">
-            <span className={STATUS_BADGE[r.status]}>{r.status_label}</span>
+            <span className={STATUS_BADGE[r.status]}>{statusLabel(r)}</span>
             <span>{r.store_name}</span>
           </span>
         }
@@ -115,16 +115,33 @@ export default function ReceiptDetailPage() {
               <div className="card-2">{r.memo || "—"}</div>
             )}
           </Field>
-          {r.tax_breakdown.length > 0 && (
+          {(r.tax_breakdown.length > 0 || r.account_name || r.ocr.suggested_account_name) && (
             <div className="card-2">
-              <div className="label">税率の内訳</div>
-              {r.tax_breakdown.map((b, i) => (
+              <div className="label">{r.auto_approved ? "AI の仕分け（このまま帳簿に入っています）" : "勘定科目・税率の内訳"}</div>
+              {(r.account_name || r.ocr.suggested_account_name) && (
+                <div className="flex justify-between">
+                  <span>勘定科目{r.status !== "approved" ? "（AI の案）" : ""}</span>
+                  <strong>{r.account_name || r.ocr.suggested_account_name}</strong>
+                </div>
+              )}
+              {(r.status === "approved" && r.approved_tax_breakdown?.length ? r.approved_tax_breakdown : r.tax_breakdown).map((b, i) => (
                 <div key={i} className="flex justify-between num">
-                  <span>{b.rate}% 対象</span>
+                  <span>{Number(b.rate) === 0 ? "税の対象外" : `${b.rate}% 対象`}</span>
                   <span>{yen(b.taxable_incl)}</span>
                 </div>
               ))}
+              {r.journal?.exported_at && <div className="text-sm mt-1" style={{ color: "var(--color-muted)" }}>freee 用 CSV に出力済み（伝票番号 {r.journal.journal_id}）</div>}
             </div>
+          )}
+          {r.status === "pending" && r.auto_note && (
+            <p className="badge badge-warn" style={{ whiteSpace: "normal" }}>
+              自動で仕分けできなかったので、オーナー・経理の確認待ちです: {r.auto_note}
+            </p>
+          )}
+          {!r.can_edit && r.status === "approved" && r.can_void && (
+            <button className="btn btn-ghost w-full" disabled={busy} onClick={() => setConfirmVoid(true)}>
+              この登録を取り消す（帳簿からも外します）
+            </button>
           )}
           {r.can_edit && (
             <div className="grid grid-cols-2 gap-3 pt-2">
@@ -155,7 +172,7 @@ export default function ReceiptDetailPage() {
       {confirmVoid && (
         <ConfirmDialog
           title="この登録を取り消しますか"
-          message="取り消した領収書は帳簿に入りません。撮り直すときは新しく登録してください。"
+          message={r.status === "approved" ? "帳簿に入れた内容（レジの出金・経費）も取り消します。撮り直すときは新しく登録してください。" : "取り消した領収書は帳簿に入りません。撮り直すときは新しく登録してください。"}
           confirmLabel="取り消す"
           danger
           busy={busy}
@@ -188,6 +205,8 @@ const EVENT_LABELS: Record<string, string> = {
   submit: "登録",
   resubmit: "再登録",
   approve: "承認",
+  auto_approve: "AI の仕分けで帳簿に入れた",
+  auto_skip: "自動では仕分けできず確認待ち",
   return: "差戻し",
   reject: "却下",
   void: "取消",

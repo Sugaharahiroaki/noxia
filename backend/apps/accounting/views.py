@@ -1210,8 +1210,29 @@ class FreeeView(APIView):
         return Response(_conn_payload(_conn(tp)))
 
 
-def _freee_csv_queryset(tp, f, t, *, only_new: bool):
-    qs = Journal.objects.filter(taxpayer=tp, issue_date__gte=f, issue_date__lte=t, is_void=False).order_by("issue_date", "id")
+def _freee_csv_scope(request) -> str:
+    """receipts = 領収書（レシート）から作った仕訳だけ。出力済みの印は全部の仕訳の CSV と同じものを使うので、片方で出した仕訳はもう片方の「未出力」に出ない。"""
+    scope = request.query_params.get("scope") or ""
+    if scope not in ("", "receipts"):
+        raise ApiError("validation_error", "scope の指定が不正です。")
+    return scope
+
+
+def _freee_csv_range(request, scope: str):
+    """期間。レシート分だけ（scope=receipts）で期間の指定が無いときは、期間を絞らない（未出力のレシートを全部出すため）。"""
+    if scope == "receipts" and not request.query_params.get("from") and not request.query_params.get("to"):
+        return None, None
+    return date_range(request)
+
+
+def _freee_csv_queryset(tp, f, t, *, only_new: bool, scope: str = "", void: bool = False):
+    qs = Journal.objects.filter(taxpayer=tp, is_void=void).order_by("issue_date", "id")
+    if f is not None:
+        qs = qs.filter(issue_date__gte=f, issue_date__lte=t)
+    if scope == "receipts":
+        from apps.expenses.services import receipt_journal_q
+
+        qs = qs.filter(receipt_journal_q(tp))
     if only_new:
         # 一度も出していないもの、または出した後に内容が変わったもの（訂正・取消→再作成）
         qs = qs.filter(Q(freee_csv_exported_at__isnull=True) | ~Q(freee_csv_exported_revision=F("revision")))
@@ -1219,34 +1240,65 @@ def _freee_csv_queryset(tp, f, t, *, only_new: bool):
 
 
 class FreeeCsvStatusView(APIView):
-    """freee 取込用 CSV の状況: 期間内の仕訳の件数と、まだ出していない（または出した後に変わった）件数。"""
+    """
+    freee 取込用 CSV の状況: 期間内の仕訳の件数と、まだ出していない（または出した後に変わった）件数。
+    voided は「CSV に出した後に NOXIA で取り消した仕訳」（freee に残っているので、freee 側で消す必要がある。期間では絞らない）。
+    """
 
     def get_permissions(self):
         return [StoreCaps(CAP_ACCOUNTING_VIEW)]
 
     def get(self, request):
         tp = get_taxpayer(request)
-        f, t = date_range(request)
-        total = _freee_csv_queryset(tp, f, t, only_new=False)
-        new = _freee_csv_queryset(tp, f, t, only_new=True)
+        scope = _freee_csv_scope(request)
+        f, t = _freee_csv_range(request, scope)
+        total = _freee_csv_queryset(tp, f, t, only_new=False, scope=scope)
+        new = _freee_csv_queryset(tp, f, t, only_new=True, scope=scope)
         last = Journal.objects.filter(taxpayer=tp, freee_csv_exported_at__isnull=False).order_by("-freee_csv_exported_at").values_list("freee_csv_exported_at", flat=True).first()
         changed = total.filter(freee_csv_exported_at__isnull=False).exclude(freee_csv_exported_revision=F("revision")).count()
-        return Response({"from": f.isoformat(), "to": t.isoformat(), "total": total.count(), "new": new.count(), "changed": changed,
-                         "last_exported_at": last, "can_mark": CAP_ACCOUNTING_FREEE in request.store_access.caps})
+        voided = _freee_csv_queryset(tp, None, None, only_new=False, scope=scope, void=True).filter(freee_csv_exported_at__isnull=False)
+        return Response({"from": f.isoformat() if f else None, "to": t.isoformat() if t else None, "scope": scope, "total": total.count(), "new": new.count(),
+                         "changed": changed, "last_exported_at": last, "can_mark": CAP_ACCOUNTING_FREEE in request.store_access.caps,
+                         "voided": [{"id": j.id, "issue_date": j.issue_date, "description": j.description} for j in voided[:100]]})
+
+
+class FreeeCsvVoidedAckView(APIView):
+    """CSV に出した後に取り消した仕訳を「freee 側でも消した」ことにして、お知らせから外す（出力済みの印を外すだけ。仕訳は変えない）。"""
+
+    def get_permissions(self):
+        return [StoreCaps(CAP_ACCOUNTING_FREEE)]
+
+    @idempotent
+    def post(self, request):
+        tp = get_taxpayer(request)
+        ids = request.data.get("journal_ids") if isinstance(request.data, dict) else None
+        if not isinstance(ids, list) or not ids or not all(str(i).isdigit() for i in ids):
+            raise ApiError("validation_error", "仕訳を選んでください。", details={"journal_ids": "必須"})
+        qs = Journal.objects.filter(taxpayer=tp, id__in=[int(i) for i in ids], is_void=True, freee_csv_exported_at__isnull=False)
+        if qs.count() != len(set(int(i) for i in ids)):
+            # 別の事業者の仕訳・取り消していない仕訳の番号は受け付けない
+            raise ApiError("not_found", "対象の仕訳が見つかりません。", status=404)
+        n = qs.update(freee_csv_exported_at=None, freee_csv_exported_revision=None)
+        audit(request, "accounting.freee_csv.voided_ack", changes={"journal_ids": [int(i) for i in ids]})
+        return Response({"cleared": n})
 
 
 class FreeeCsvView(APIView):
-    """freee の「他社会計ソフトインポート」で取り込む仕訳 CSV。only_new=1 で未出力分だけ、mark=0 で出力済みの印を付けない。"""
+    """
+    freee の「他社会計ソフトインポート」で取り込む仕訳 CSV。only_new=1 で未出力分だけ、mark=0 で出力済みの印を付けない。
+    scope=receipts で領収書（レシート）から作った仕訳だけ（期間の指定が無ければ全期間）。
+    """
 
     def get_permissions(self):
         return [StoreCaps(CAP_ACCOUNTING_VIEW)]
 
     def get(self, request):
         tp = get_taxpayer(request)
-        f, t = date_range(request)
+        scope = _freee_csv_scope(request)
+        f, t = _freee_csv_range(request, scope)
         only_new = request.query_params.get("only_new") in ("1", "true")
         mark = request.query_params.get("mark", "1") in ("1", "true") and CAP_ACCOUNTING_FREEE in request.store_access.caps
-        qs = _freee_csv_queryset(tp, f, t, only_new=only_new)
+        qs = _freee_csv_queryset(tp, f, t, only_new=only_new, scope=scope)
         js = list(qs)
         rows = journals.freee_csv_rows(tp, js)
         if mark and js:
@@ -1254,7 +1306,8 @@ class FreeeCsvView(APIView):
             for j in js:
                 Journal.objects.filter(pk=j.pk).update(freee_csv_exported_at=now, freee_csv_exported_revision=j.revision)
         encoding = "cp932" if request.query_params.get("encoding") == "sjis" else "utf-8-sig"
-        name = f"freee_journals_{f:%Y%m%d}_{t:%Y%m%d}{'_new' if only_new else ''}.csv"
+        span = f"{f:%Y%m%d}_{t:%Y%m%d}" if f else f"{current_business_date(request.store):%Y%m%d}"
+        name = f"freee_{'receipts' if scope == 'receipts' else 'journals'}_{span}{'_new' if only_new else ''}.csv"
         resp = csv_response(request, name, journals.FREEE_CSV_HEADER, rows, "export.freee_csv") if encoding == "utf-8-sig" else \
             exports_mod.file_response(request, name, exports_mod.csv_bytes(journals.FREEE_CSV_HEADER, rows, encoding="cp932"), "text/csv; charset=Shift_JIS", "export.freee_csv")
         resp["X-Row-Count"] = str(len(rows))

@@ -23,6 +23,8 @@ export type OcrInfo = {
   receipt_count: number;
   suggested_accounts?: { key: string; reason: string }[];
   suggested_account_key?: string;
+  /** AI が選んだ勘定科目の名前（承認できる人にだけ返る） */
+  suggested_account_name?: string;
   cost_jpy?: Money;
 };
 
@@ -53,6 +55,12 @@ export type Receipt = {
   reviewed_at: string | null;
   version: number;
   can_edit: boolean;
+  /** 登録した人が自分で取り消せるか（AI の仕分けでそのまま帳簿に入ったものも取り消せる） */
+  can_void: boolean;
+  /** AI の仕分け（科目・税率）のまま帳簿に入った（人の承認なし） */
+  auto_approved: boolean;
+  /** 店舗現金でレジから引いた出金（登録した時点で引く。レジ締めの理論現金・手残りから引かれる）。無ければ null */
+  register_cash: { amount: Money; business_date: string; day_open: boolean; reserved: boolean } | null;
   has_duplicate_warning: boolean;
   created_at: string;
   poll_after_ms?: number;
@@ -86,6 +94,11 @@ export type ReceiptFull = Receipt & {
   payable: number | null;
   reviewed_by_name: string;
   corrected_from: number | null;
+  /** AI の仕分けでそのまま帳簿に入れられなかった理由（確認待ちに残ったもの） */
+  auto_note: string;
+  own_journal: boolean;
+  /** 帳簿に入れた仕訳の番号（freee 取込用 CSV の伝票番号）と出力状況。帳簿に入っていなければ null */
+  journal: { journal_id: number; exported_at: string | null; changed: boolean } | null;
   cash_movement_candidates?: CashMovementCandidate[];
 };
 
@@ -136,7 +149,21 @@ export type RegisterCheckDay = {
 };
 export type RegisterCheckRange = { store_id: number; from: string; to: string; rows: RegisterCheckDay[]; no_receipt_count: number; diff_days: number };
 
-export type AiSettings = { enabled: boolean; provider: string; server_provider: string; available: boolean; reason: string; budget_jpy: Money; spent_jpy: Money; model: string };
+export type AiSettings = { enabled: boolean; provider: string; server_provider: string; available: boolean; reason: string; budget_jpy: Money; spent_jpy: Money; model: string; auto_confirm: boolean };
+
+/** freee 取込用 CSV の状況（scope=receipts はレシートから作った仕訳だけ） */
+export type FreeeCsvStatus = {
+  from: string | null;
+  to: string | null;
+  scope: string;
+  total: number;
+  new: number;
+  changed: number;
+  last_exported_at: string | null;
+  can_mark: boolean;
+  /** CSV に出した後に NOXIA で取り消した仕訳（freee 側でも消す必要がある） */
+  voided: { id: number; issue_date: string; description: string }[];
+};
 
 export const STATUS_LABELS: Record<ReceiptStatus, string> = {
   draft: "下書き",
@@ -147,6 +174,16 @@ export const STATUS_LABELS: Record<ReceiptStatus, string> = {
   rejected: "却下",
   voided: "取消",
 };
+
+/** 一覧に出す状態の名前。AI の仕分けでそのまま帳簿に入ったものは「AI 仕分け済み」。 */
+export function statusLabel(r: { status: ReceiptStatus; status_label: string; auto_approved?: boolean }): string {
+  return r.status === "approved" && r.auto_approved ? "AI 仕分け済み" : r.status_label;
+}
+
+/** 税率ごとの内訳を「8% ¥1,080 / 10% ¥2,160」の形にする。内訳が無ければ空。 */
+export function taxBreakdownText(rows: TaxBreakdownRow[] | undefined, fmt: (v: string) => string): string {
+  return (rows ?? []).map((b) => `${Number(b.rate) === 0 ? "対象外" : `${b.rate}%`} ${fmt(b.taxable_incl)}`).join(" / ");
+}
 
 export const STATUS_BADGE: Record<ReceiptStatus, string> = {
   draft: "badge",

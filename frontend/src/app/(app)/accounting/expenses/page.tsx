@@ -8,6 +8,7 @@ import { useEffect, useMemo, useState } from "react";
 import { FieldErrors, MonthPicker, ReasonPicker, RequireCaps, Tabs } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { FileViewer } from "@/components/FileViewer";
+import { ReceiptCsvExport } from "@/components/ReceiptCsvExport";
 import { useToast } from "@/components/Toast";
 import { ConfirmDialog, Empty, ErrorBox, Field, Modal, PageHeader, Spinner, Stat } from "@/components/ui";
 import { monthRange, thisMonth } from "@/lib/accounting";
@@ -16,8 +17,8 @@ import { fmtDate, fmtDateTime, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import type { Account, AccountsResponse } from "@/lib/types_books";
 import {
-  DUPLICATE_REASON_LABELS, PAYMENT_METHODS, STATUS_BADGE, TAX_CATEGORY_LABELS, type AiSettings, type Payable, type PendingCounts, type ReceiptEvent, type ReceiptFull,
-  type ReceiptList, type RegisterCheckRange,
+  DUPLICATE_REASON_LABELS, PAYMENT_METHODS, STATUS_BADGE, TAX_CATEGORY_LABELS, statusLabel, taxBreakdownText, type AiSettings, type Payable, type PendingCounts,
+  type ReceiptEvent, type ReceiptFull, type ReceiptList, type RegisterCheckRange, type TaxBreakdownRow,
 } from "@/lib/types_expenses";
 import { useLoad } from "@/lib/useLoad";
 
@@ -25,7 +26,7 @@ type TabKey = "pending" | "returned" | "approved" | "rejected" | "duplicates" | 
 const TABS: { key: TabKey; label: string }[] = [
   { key: "pending", label: "確認待ち" },
   { key: "returned", label: "差戻し中" },
-  { key: "approved", label: "承認済み" },
+  { key: "approved", label: "仕分け済み" },
   { key: "rejected", label: "却下・取消" },
   { key: "duplicates", label: "重複候補" },
   { key: "register", label: "レジ出金との突合" },
@@ -46,7 +47,7 @@ export default function ExpensesAdminPage() {
   }));
   return (
     <RequireCaps anyCaps={["expenses.approve", "accounting.view"]}>
-      <PageHeader title="経費・領収書管理" subtitle="店舗で撮った領収書を確認して承認します。承認すると帳簿に入ります（店舗現金はレジの現金経費、それ以外は経費として）。" />
+      <PageHeader title="経費・領収書管理" subtitle="店舗で撮ったレシートは、AI が勘定科目と税率に分けてそのまま帳簿に入ります（「仕分け済み」）。AI が決められなかったものだけ「確認待ち」に残るので、ここで承認します。" />
       <Tabs tabs={tabs} value={tab} onChange={(k) => setTab(k as TabKey)} size="sm" />
       {tab === "register" ? <RegisterCheck /> : tab === "payables" ? <Payables /> : tab === "settings" ? <AiSettingsPanel /> : <ReceiptsTab tab={tab} onChanged={() => counts.reload()} />}
     </RequireCaps>
@@ -115,24 +116,42 @@ function ReceiptsTab({ tab, onChanged }: { tab: TabKey; onChanged: () => void })
         </div>
       )}
       {bulkErr && <p className="badge badge-warn">{bulkErr}</p>}
+      {(tab === "approved" || tab === "pending") && <ReceiptCsvExport onExported={() => q.reload()} />}
       <ErrorBox error={q.error} onRetry={() => q.reload(false)} />
       {q.loading && <Spinner />}
       {q.data && (
         <div className="grid xl:grid-cols-[1fr_1.1fr] gap-4">
           <DataTable<ReceiptFull>
             columns={[
-              { key: "status", label: "状態", render: (r) => <span className={STATUS_BADGE[r.status]}>{r.status_label}</span>, width: 110 },
+              { key: "status", label: "状態", render: (r) => <span className={STATUS_BADGE[r.status]}>{statusLabel(r)}</span>, width: 130 },
               { key: "receipt_date", label: "日付", render: (r) => (r.receipt_date ? fmtDate(r.receipt_date) : "—"), width: 100 },
               { key: "store_name", label: "店舗" },
               { key: "vendor", label: "支払先", render: (r) => r.approved_vendor || r.vendor || "—" },
               { key: "total_amount", label: "金額", align: "right", render: (r) => yen(r.approved_amount ?? r.total_amount) },
               { key: "payment_method", label: "支払", render: (r) => PAYMENT_METHODS.find((m) => m.key === (r.approved_payment_method || r.payment_method))?.label },
               {
+                key: "account_name",
+                label: "科目・税率",
+                render: (r) => {
+                  const name = r.account_name || (r.status !== "approved" ? r.ocr.suggested_account_name : "") || "";
+                  const tax = taxBreakdownText(r.status === "approved" ? r.approved_tax_breakdown : r.tax_breakdown, yen);
+                  return (
+                    <span className="text-sm">
+                      {name || "—"}
+                      {name && r.status !== "approved" ? "（AI の案）" : ""}
+                      {tax ? <span style={{ color: "var(--color-muted)" }}> {tax}</span> : null}
+                    </span>
+                  );
+                },
+              },
+              {
                 key: "flags",
                 label: "",
                 render: (r) => (
                   <span className="flex gap-1">
                     {r.duplicate_candidates.length > 0 && <span className="badge badge-danger">重複?</span>}
+                    {r.status === "pending" && r.auto_note && <span className="badge badge-warn" title={r.auto_note}>AI 未確定</span>}
+                    {r.journal?.exported_at && <span className="badge" title={`伝票番号 ${r.journal.journal_id}`}>freee 出力済み</span>}
                     {r.ocr.warnings.length > 0 && <span className="badge badge-warn">注意</span>}
                     {(r.ocr.status === "failed" || r.ocr.status === "skipped") && <span className="badge">手入力</span>}
                   </span>
@@ -181,16 +200,19 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
   const q = useLoad<ReceiptFull>(`/api/expenses/receipts/${id}`, [id]);
   const events = useLoad<ReceiptEvent[]>(`/api/expenses/receipts/${id}/events`, [id]);
   const r = q.data;
-  const [form, setForm] = useState<{ date: string; vendor: string; amount: string; account: string; tax_category: string; store: string; payment_method: string; note: string; override: string; cash_movement_id: string; closed_day_mode: string } | null>(null);
+  const [form, setForm] = useState<{ date: string; vendor: string; amount: string; account: string; tax_category: string; store: string; payment_method: string; note: string; override: string; cash_movement_id: string; closed_day_mode: string; bd8: string; bd10: string; bdTouched: boolean } | null>(null);
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
-  const [dialog, setDialog] = useState<"return" | "reject" | "correct" | null>(null);
+  const [dialog, setDialog] = useState<"return" | "reject" | "correct" | "void" | null>(null);
   const [reason, setReason] = useState("");
   const expenseAccounts = useMemo(() => accounts.filter((a) => (a.category === "expense" || a.category === "cogs") && a.is_active), [accounts]);
 
   useEffect(() => {
     if (r && !form) {
-      const suggested = r.ocr.suggested_account_key || r.account_key || "";
+      // 帳簿に入っていれば確定した科目、まだなら AI の案
+      const suggested = r.account_key || r.ocr.suggested_account_key || "";
+      const rows: TaxBreakdownRow[] = r.status === "approved" && r.approved_tax_breakdown.length ? r.approved_tax_breakdown : r.tax_breakdown;
+      const sumRate = (rate: number) => rows.filter((b) => Number(b.rate) === rate).reduce((s, b) => s + Number(b.taxable_incl), 0);
       setForm({
         date: r.approved_date ?? r.receipt_date ?? r.ocr.date ?? "",
         vendor: r.approved_vendor || r.vendor || r.ocr.vendor || "",
@@ -203,6 +225,9 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
         override: r.duplicate_override_reason || "",
         cash_movement_id: "",
         closed_day_mode: "",
+        bd8: sumRate(8) ? String(sumRate(8)) : "",
+        bd10: sumRate(10) ? String(sumRate(10)) : "",
+        bdTouched: false,
       });
     }
   }, [r, form, expenseAccounts]);
@@ -213,13 +238,13 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
   const canApprove = can("expenses.approve");
   const pending = r.status === "pending";
 
-  async function act(action: "approve" | "return" | "reject" | "correct", body: Record<string, unknown>) {
+  async function act(action: "approve" | "return" | "reject" | "correct" | "void", body: Record<string, unknown>) {
     if (!r) return;
     setBusy(true);
     setErr(null);
     try {
       await api(`/api/expenses/receipts/${r.id}/${action}`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { ...body, version: r.version } });
-      toast.show({ message: { approve: "承認しました（帳簿に入ります）", return: "差し戻しました", reject: "却下しました", correct: "訂正しました" }[action] });
+      toast.show({ message: { approve: "承認しました（帳簿に入ります）", return: "差し戻しました", reject: "却下しました", correct: "訂正しました", void: "取り消しました（帳簿からも外しました）" }[action] });
       setDialog(null);
       setReason("");
       await q.reload();
@@ -247,13 +272,20 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
     duplicate_override_reason: form.override,
     cash_movement_id: form.cash_movement_id || undefined,
     closed_day_mode: form.closed_day_mode || undefined,
+    // 税率の内訳は、ここで直したときだけ送る（直していなければ読み取った内訳のまま）
+    tax_breakdown: form.bdTouched
+      ? [
+          ...(Number(form.bd8) > 0 ? [{ rate: "8", taxable_incl: form.bd8, tax: null }] : []),
+          ...(Number(form.bd10) > 0 ? [{ rate: "10", taxable_incl: form.bd10, tax: null }] : []),
+        ]
+      : undefined,
   });
 
   return (
     <div className="card space-y-3">
       <div className="flex items-center justify-between">
         <h2 className="text-xl font-bold">
-          領収書 #{r.id} <span className={STATUS_BADGE[r.status]}>{r.status_label}</span>
+          領収書 #{r.id} <span className={STATUS_BADGE[r.status]}>{statusLabel(r)}</span>
         </h2>
         <button className="btn btn-sm btn-ghost" onClick={onClose}>
           閉じる
@@ -278,6 +310,11 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
               {w.message}
             </p>
           ))}
+          {pending && r.auto_note && (
+            <p className="badge badge-warn" style={{ whiteSpace: "normal" }}>
+              AI の仕分けのままでは帳簿に入れられませんでした: {r.auto_note}
+            </p>
+          )}
           {r.ocr.missing_fields.length > 0 && <p className="badge">読めなかった項目: {r.ocr.missing_fields.join("・")}</p>}
           {r.quality_flags.includes("low_resolution") && <p className="badge badge-warn">画像が小さめです（紙の原本も保管してください）</p>}
           {r.duplicate_candidates.length > 0 && (
@@ -310,13 +347,19 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
           <Field label="支払先">
             <input className="input" value={form.vendor} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, vendor: e.target.value })} />
           </Field>
-          {(r.tax_breakdown.length > 0 || r.approved_tax_breakdown.length > 0) && (
-            <div className="text-sm" style={{ color: "var(--color-muted)" }}>
-              内訳: {(r.approved_tax_breakdown.length ? r.approved_tax_breakdown : r.tax_breakdown).map((b) => `${b.rate}% ${yen(b.taxable_incl)}`).join(" / ")}
-              {r.invoice_number ? ` ・ 登録番号 ${r.invoice_number}` : ""}
-            </div>
-          )}
-          <Field label="勘定科目" hint={r.ocr.suggested_accounts?.length ? `AI の提案: ${r.ocr.suggested_accounts.map((s) => `${accounts.find((a) => a.key === s.key)?.name ?? s.key}（${s.reason}）`).join("、")}` : undefined}>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="8%（軽減）の対象額・税込">
+              <input className="input num" inputMode="numeric" value={form.bd8} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, bd8: e.target.value.replace(/[^\d]/g, ""), bdTouched: true })} />
+            </Field>
+            <Field label="10% の対象額・税込">
+              <input className="input num" inputMode="numeric" value={form.bd10} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, bd10: e.target.value.replace(/[^\d]/g, ""), bdTouched: true })} />
+            </Field>
+          </div>
+          <div className="text-sm" style={{ color: "var(--color-muted)" }}>
+            {r.ocr.tax_breakdown.length > 0 ? `AI が読み取った内訳: ${taxBreakdownText(r.ocr.tax_breakdown, yen)}` : "レシートに税率の記載が読み取れなかったので、内訳が空のときは下の税区分で計上します。"}
+            {r.invoice_number ? ` ・ 登録番号 ${r.invoice_number}` : ""}
+          </div>
+          <Field label="勘定科目" hint={r.ocr.suggested_accounts?.length ? `AI の案: ${r.ocr.suggested_accounts.map((s) => `${accounts.find((a) => a.key === s.key)?.name ?? s.key}（${s.reason}）`).join("、")}` : undefined}>
             <select
               className="input"
               value={form.account}
@@ -373,8 +416,9 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
           </Field>
           {r.status === "approved" && (
             <div className="card-2 text-sm">
-              承認: {r.reviewed_by_name} {fmtDateTime(r.reviewed_at)} ・ 科目 {r.account_name} ・ {TAX_CATEGORY_LABELS[r.approved_tax_category] ?? r.approved_tax_category} ・ 店舗 {r.approved_store_name}
+              {r.auto_approved ? "AI の仕分けでそのまま帳簿に入りました" : `承認: ${r.reviewed_by_name}`} {fmtDateTime(r.reviewed_at)} ・ 科目 {r.account_name} ・ {TAX_CATEGORY_LABELS[r.approved_tax_category] ?? r.approved_tax_category} ・ 店舗 {r.approved_store_name}
               {r.cash_movement ? " ・ レジ出金に反映" : r.expense ? " ・ 経費として登録" : r.payable ? " ・ 買掛金として登録" : ""}
+              {r.journal ? ` ・ 伝票番号 ${r.journal.journal_id}${r.journal.exported_at ? `（freee 用 CSV に出力済み ${fmtDateTime(r.journal.exported_at)}）` : "（freee 用 CSV は未出力）"}` : ""}
             </div>
           )}
           {canApprove && pending && (
@@ -396,9 +440,19 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
             </button>
           )}
           {canApprove && r.status === "approved" && dialog !== "correct" && (
-            <button className="btn" disabled={busy} onClick={() => setDialog("correct")}>
-              承認内容を訂正する（取消＋再登録）
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button className="btn" disabled={busy} onClick={() => setDialog("correct")}>
+                科目・税率・金額を訂正する
+              </button>
+              <button className="btn btn-danger" disabled={busy} onClick={() => setDialog("void")}>
+                この領収書を取り消す（帳簿からも外す）
+              </button>
+            </div>
+          )}
+          {r.status === "approved" && r.journal?.exported_at && (dialog === "correct" || dialog === "void") && (
+            <p className="badge badge-warn" style={{ whiteSpace: "normal" }}>
+              freee 用 CSV に出力済みです（伝票番号 {r.journal.journal_id}）。freee に取り込み済みなら、訂正・取消のあとで freee 側のこの伝票番号の仕訳を消してください。
+            </p>
           )}
           {dialog === "correct" && (
             <div className="card-2 space-y-2" style={{ borderColor: "var(--color-warn)" }}>
@@ -427,17 +481,17 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
           </details>
         </div>
       </div>
-      {(dialog === "return" || dialog === "reject") && (
+      {(dialog === "return" || dialog === "reject" || dialog === "void") && (
         <Modal
-          title={dialog === "return" ? "差し戻す理由" : "却下する理由"}
+          title={dialog === "return" ? "差し戻す理由" : dialog === "void" ? "取り消す理由" : "却下する理由"}
           onClose={busy ? undefined : () => setDialog(null)}
           footer={
             <>
               <button className="btn" onClick={() => setDialog(null)} disabled={busy}>
                 やめる
               </button>
-              <button className={`btn ${dialog === "reject" ? "btn-danger" : "btn-primary"}`} disabled={busy || !reason} onClick={() => act(dialog, { reason })}>
-                {dialog === "return" ? "差し戻す" : "却下する"}
+              <button className={`btn ${dialog === "return" ? "btn-primary" : "btn-danger"}`} disabled={busy || !reason} onClick={() => act(dialog, { reason })}>
+                {dialog === "return" ? "差し戻す" : dialog === "void" ? "取り消す" : "却下する"}
               </button>
             </>
           }
@@ -778,13 +832,17 @@ function AiSettingsPanel() {
         <Stat label="今月の使用額（概算）" value={yen(s.spent_jpy)} sub={`予算 ${Number(s.budget_jpy) ? yen(s.budget_jpy) : "上限なし"}`} />
       </div>
       <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-        AI は領収書の読取を手伝うだけです。金額・科目・税区分は必ず人が確認してから承認します。送るのは縮小した画像だけで、店舗名・氏名・ファイル名は送りません。
+        AI がレシートの金額・日付・支払先を読み取り、勘定科目と税率（8%／10%）に分けます。「AI の仕分けをそのまま帳簿に入れる」がオンなら、登録と同時に帳簿に入ります
+        （重複の疑い・科目を決められないものなどは確認待ちに残ります）。オフにすると、これまでどおり人が 1 件ずつ承認します。送るのは縮小した画像だけで、店舗名・氏名・ファイル名は送りません。
         サーバー側の接続先: {s.server_provider}
       </p>
       {can("accounting.settings") && (
         <div className="space-y-2">
           <button className={`btn ${s.enabled ? "btn-ok" : ""}`} onClick={() => save({ ai_enabled: !s.enabled })}>
             {s.enabled ? "AI 読取: オン（押すとオフ）" : "AI 読取: オフ（押すとオン）"}
+          </button>
+          <button className={`btn ml-2 ${s.auto_confirm ? "btn-ok" : ""}`} onClick={() => save({ ai_auto_confirm: !s.auto_confirm })}>
+            {s.auto_confirm ? "AI の仕分けをそのまま帳簿に入れる: オン（押すとオフ）" : "AI の仕分けをそのまま帳簿に入れる: オフ（押すとオン）"}
           </button>
           <Field label="月の予算（円。0 で上限なし）">
             <div className="flex gap-2">

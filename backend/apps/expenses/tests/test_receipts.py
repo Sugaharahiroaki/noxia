@@ -244,7 +244,7 @@ class ReceiptFlowTests(TestCase):
         self.assertEqual([x["receipt_id"] for x in full_c["duplicate_candidates"]], [])
 
     # --- 承認 ---
-    def test_approve_store_cash_creates_cash_movement_and_daily_journal_uses_account(self):
+    def test_approve_store_cash_creates_cash_movement_and_own_journal(self):
         d = self.submit_receipt(receipt_date=self.today.isoformat())  # 営業日は本日（開店済み）
         full = self.owner.get(f"/api/expenses/receipts/{d['id']}").json()
         r = self.owner.post(f"/api/expenses/receipts/{d['id']}/approve", {"account": "supplies", "tax_category": "purchase_10", "version": full["version"]},
@@ -263,14 +263,21 @@ class ReceiptFlowTests(TestCase):
         # レジ締めの理論現金から引かれる（既存の現金経費と同じ扱い）
         s = self.manager.get("/api/cash/current").json()["day"]["summary"]
         self.assertEqual(Decimal(s["cash_out_expense"]), Decimal("3240"))
-        close_day(self.manager)
-        res = journals.build(self.tp, self.today - timedelta(days=40), self.today)
-        self.assertGreaterEqual(res["built"], 1)
-        jr = Journal.objects.get(source_type="daily")
+        # 領収書 1 枚 1 仕訳（科目／現金）。締める前でも帳簿に出る
+        jr = Journal.objects.get(source_type="receipt_cash", source_id=str(d["id"]), is_void=False)
         line = JournalLine.objects.get(journal=jr, account__key="supplies")
         self.assertEqual(line.amount, Decimal("3240"))
         self.assertEqual(line.counterparty, "○○マート")
-        self.assertFalse(any("勘定科目が未設定" in w for w in jr.warnings))
+        self.assertEqual(JournalLine.objects.get(journal=jr, side="credit").account.key, "cash")
+        self.assertTrue(ExpenseReceipt.objects.get(id=d["id"]).own_journal)
+        close_day(self.manager)
+        res = journals.build(self.tp, self.today - timedelta(days=40), self.today)
+        self.assertGreaterEqual(res["built"], 1)
+        # 日次仕訳にはこの出金を入れない（領収書の仕訳と二重にしない）
+        daily = Journal.objects.get(source_type="daily")
+        self.assertFalse(JournalLine.objects.filter(journal=daily, account__key="supplies").exists())
+        self.assertFalse(any("勘定科目が未設定" in w for w in daily.warnings))
+        self.assertEqual(Journal.objects.filter(source_type="receipt_cash", is_void=False).count(), 1)
         self.assertFalse(Journal.objects.filter(source_type="expense").exists())  # 経費としての二重計上なし
         # 証憑の検索項目が確定値に同期される
         self.assertEqual(mv.expense_receipt.evidence.amount, Decimal("3240"))
@@ -303,8 +310,9 @@ class ReceiptFlowTests(TestCase):
         mv_id = r.json()["id"]
         d = self.submit_receipt(receipt_date=self.today.isoformat(), total_amount="1100", vendor="氷屋")
         full = self.owner.get(f"/api/expenses/receipts/{d['id']}").json()
-        self.assertEqual(full["cash_movement_candidates"][0]["cash_movement_id"], mv_id)
-        self.assertTrue(full["cash_movement_candidates"][0]["amount_match"])
+        # 店舗現金の領収書は登録した時点でレジから引く。同じ金額の出金をレジで先に入れてあれば、そのときにそれへ結び付く（二重に引かない）
+        self.assertEqual(full["cash_movement"], mv_id)
+        self.assertEqual(full["cash_movement_candidates"], [])
         r = self.owner.post(f"/api/expenses/receipts/{d['id']}/approve", {"account": "purchases", "cash_movement_id": mv_id, "version": full["version"]},
                             format="json", **key())
         self.assertEqual(r.status_code, 200, r.content)

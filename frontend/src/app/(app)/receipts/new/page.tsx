@@ -1,23 +1,27 @@
 "use client";
 
 /**
- * 領収書の登録（店舗タブレット）: 1/4 撮影 → 2/4 確認 → 3/4 支払方法 → 4/4 登録。
- * 勘定科目・税区分はスタッフに判断させない。登録後は卓一覧へ戻り「取り消す」付きの通知を出す。
+ * レシート（領収書）の登録: 1/3 撮影 → 2/3 確認 → 3/3 支払方法・登録。
+ * 上部バーの「レシート」ボタンで撮った写真はここへ渡され、開いた瞬間に送信して AI が読み取る（撮り直しは確認の画面から）。
+ * 勘定科目と税率は AI が分ける。登録すると、決められたものはそのまま帳簿に入り、決められなかったものは確認待ちに残る。
+ * 登録後は卓一覧へ戻り「取り消す」付きの通知を出す。
  */
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CameraCapture, type CapturedFile } from "@/components/CameraCapture";
 import { FieldErrors, ReasonPicker, RequireCaps, Wizard } from "@/components/common";
 import { PollingDialog } from "@/components/PollingDialog";
 import { useToast } from "@/components/Toast";
 import { ErrorBox, NumberPad } from "@/components/ui";
-import { api, ApiError, errorMessage, newIdempotencyKey, uploadFile } from "@/lib/api";
+import { api, ApiError, newIdempotencyKey, uploadFile } from "@/lib/api";
 import { fmtDate, yen } from "@/lib/format";
+import { onPendingCapture, takePendingCapture } from "@/lib/pendingCapture";
 import { useSession } from "@/lib/session";
 import { PAYMENT_METHODS, type Receipt, type ReceiptPaymentMethod } from "@/lib/types_expenses";
 
-const STEPS = ["撮影", "確認", "支払方法", "登録"];
+const STEPS = ["撮影", "確認", "支払方法・登録"];
 const MEMO_OPTIONS = ["氷・レモン・割り物", "お菓子・乾き物", "備品・消耗品", "お酒の仕入", "タクシー・交通費", "お客様用の買い物"];
+const METHOD_KEY = "noxia.receipt.method"; // 前回選んだ支払方法（次の初期値にする）
 
 function todayJst(): string {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Tokyo" });
@@ -27,6 +31,15 @@ function addDays(iso: string, d: number): string {
   dt.setDate(dt.getDate() + d);
   return dt.toLocaleDateString("sv-SE", { timeZone: "Asia/Tokyo" });
 }
+function lastMethod(): ReceiptPaymentMethod {
+  try {
+    const v = window.localStorage.getItem(METHOD_KEY);
+    if (v && PAYMENT_METHODS.some((m) => m.key === v)) return v as ReceiptPaymentMethod;
+  } catch {
+    /* 保存できない端末では既定のまま */
+  }
+  return "store_cash";
+}
 
 export default function NewReceiptPage() {
   const router = useRouter();
@@ -34,7 +47,6 @@ export default function NewReceiptPage() {
   const { can } = useSession();
   const [step, setStep] = useState(0);
   const [captured, setCaptured] = useState<CapturedFile | null>(null);
-  const [uploadKey, setUploadKey] = useState(newIdempotencyKey());
   const [progress, setProgress] = useState<number | null>(null);
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [polling, setPolling] = useState(false);
@@ -46,27 +58,37 @@ export default function NewReceiptPage() {
   const [vendor, setVendor] = useState("");
   const [method, setMethod] = useState<ReceiptPaymentMethod>("store_cash");
   const [memo, setMemo] = useState("");
-
-  // 撮り直したら新しい登録として扱う（二重登録防止キーも変える）
-  useEffect(() => {
-    if (!captured) setUploadKey(newIdempotencyKey());
-  }, [captured]);
+  // 送信中の写真と二重登録防止キー（撮り直すたびに新しいキー。同じ写真の再送は同じキー）
+  const uploadKey = useRef(newIdempotencyKey());
+  const draft = useRef<Receipt | null>(null);
 
   function fillFrom(r: Receipt) {
     setReceipt(r);
+    draft.current = r;
     if (r.receipt_date) setDate(r.receipt_date);
     if (r.total_amount) setAmount(String(Math.round(Number(r.total_amount))));
     if (r.vendor) setVendor(r.vendor);
   }
 
-  async function upload() {
-    if (!captured) return;
+  /** 登録していない下書きを捨てる（撮り直したとき。失敗しても先へ進む）。 */
+  async function discardDraft() {
+    const d = draft.current;
+    draft.current = null;
+    if (!d) return;
+    try {
+      await api(`/api/expenses/receipts/${d.id}/void`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { reason: "撮り直し" } });
+    } catch {
+      /* 下書きが残るだけ（一覧から取り消せる） */
+    }
+  }
+
+  async function upload(c: CapturedFile) {
     setBusy(true);
     setErr(null);
     setProgress(0);
     try {
-      const r = await uploadFile<Receipt>("/api/expenses/receipts", captured.file, { payment_method: method, origin: captured.isPdf ? "electronic" : "paper_photo", captured_at: new Date().toISOString() },
-        { idempotencyKey: uploadKey, onProgress: setProgress });
+      const r = await uploadFile<Receipt>("/api/expenses/receipts", c.file, { payment_method: lastMethod(), origin: c.isPdf ? "electronic" : "paper_photo", captured_at: new Date().toISOString() },
+        { idempotencyKey: uploadKey.current, onProgress: setProgress });
       fillFrom(r);
       if (r.status === "ocr_running") setPolling(true);
       else setStep(1);
@@ -78,6 +100,41 @@ export default function NewReceiptPage() {
     }
   }
 
+  /** 撮れた写真で始める: すぐ送信して AI 読取へ（「これでよい」は聞かない）。 */
+  function begin(c: CapturedFile) {
+    void discardDraft();
+    uploadKey.current = newIdempotencyKey();
+    setCaptured(c);
+    setReceipt(null);
+    setPolling(false);
+    setStep(0);
+    setDate(todayJst());
+    setAmount("");
+    setVendor("");
+    setMemo("");
+    void upload(c);
+  }
+
+  function retake() {
+    void discardDraft();
+    setCaptured(null);
+    setReceipt(null);
+    setErr(null);
+    setStep(0);
+  }
+
+  // 「レシート」ボタンで撮った写真が渡されていれば、開いた瞬間に始める。開いたままもう一度撮ったときも同じ
+  useEffect(() => {
+    setMethod(lastMethod());
+    const start = () => {
+      const c = takePendingCapture();
+      if (c) begin(c);
+    };
+    start();
+    return onPendingCapture(start);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   async function finish() {
     if (!receipt) return;
     setBusy(true);
@@ -88,8 +145,19 @@ export default function NewReceiptPage() {
         body: { receipt_date: date, total_amount: amount, vendor, payment_method: method, memo, version: receipt.version },
       });
       const r2 = await api<Receipt>(`/api/expenses/receipts/${receipt.id}/submit`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { version: r1.version } });
+      draft.current = null;
+      try {
+        window.localStorage.setItem(METHOD_KEY, method);
+      } catch {
+        /* 保存できなくても登録は済んでいる */
+      }
+      const sorted = r2.status === "approved";
+      // 店舗現金は登録した時点でレジから引く（レジ締めで差し引かれる）。AI 読取中で金額が未定なら、読み終わったときに引く
+      const fromRegister = r2.register_cash ? `・レジから ${yen(r2.register_cash.amount)} 引きました` : "";
       toast.show({
-        message: `領収書を登録しました（${yen(r2.total_amount)}・確認待ち）`,
+        message: sorted
+          ? `レシートを登録しました（${yen(r2.total_amount)}・AI が仕分けて帳簿に入れました${fromRegister}）`
+          : `レシートを登録しました（${yen(r2.total_amount)}・確認待ち${fromRegister}）`,
         action: {
           label: "取り消す",
           onClick: async () => {
@@ -110,6 +178,8 @@ export default function NewReceiptPage() {
   const missing = useMemo(() => new Set(ocr?.missing_fields ?? []), [ocr]);
   const breakdownTotal = (receipt?.tax_breakdown ?? []).reduce((s, r) => s + Number(r.taxable_incl), 0);
   const mismatch = receipt && receipt.tax_breakdown.length > 0 && amount !== "" && breakdownTotal !== Number(amount);
+  const aiRead = ocr?.status === "done";
+  const aiAccount = ocr?.suggested_account_name || ""; // 承認できる人にだけ返る
 
   return (
     <RequireCaps caps={["expenses.submit"]} message="領収書を登録する権限がありません。">
@@ -120,19 +190,29 @@ export default function NewReceiptPage() {
 
         {step === 0 && (
           <div className="space-y-3">
-            <h1 className="text-2xl font-bold">領収書を撮る</h1>
-            <CameraCapture value={captured} onChange={setCaptured} />
-            {captured && (
-              <button className="btn btn-xl btn-primary w-full" style={{ minHeight: 96 }} disabled={busy} onClick={upload}>
-                {busy ? (progress !== null ? `送信中… ${Math.round(progress * 100)}%` : "送信中…") : "これでよい →"}
-              </button>
+            <h1 className="text-2xl font-bold">{captured ? "送っています…" : "レシートを撮る"}</h1>
+            <CameraCapture value={captured} onChange={(c) => (c ? begin(c) : retake())} retake={false} label="レシートを撮る" />
+            {captured && busy && (
+              <p className="badge badge-accent" style={{ fontSize: "1.1rem" }}>
+                {progress !== null ? `送信中… ${Math.round(progress * 100)}%` : "送信中…"}
+              </p>
+            )}
+            {captured && !busy && !polling && !receipt && (
+              <div className="grid grid-cols-2 gap-3">
+                <button className="btn btn-xl" onClick={retake}>
+                  撮り直す
+                </button>
+                <button className="btn btn-xl btn-primary" onClick={() => upload(captured)}>
+                  もう一度送る
+                </button>
+              </div>
             )}
           </div>
         )}
 
         {polling && receipt && (
           <PollingDialog<Receipt>
-            title="領収書を読み取っています"
+            title="レシートを読み取っています"
             path={`/api/expenses/receipts/${receipt.id}`}
             isDone={(r) => r.status !== "ocr_running"}
             onDone={(r) => {
@@ -144,7 +224,7 @@ export default function NewReceiptPage() {
               setPolling(false);
               setStep(1);
             }}
-            message="金額・日付・お店の名前を読み取っています。少しお待ちください…"
+            message="金額・日付・お店の名前を読み取り、勘定科目と税率に分けています。少しお待ちください…"
           />
         )}
 
@@ -170,7 +250,7 @@ export default function NewReceiptPage() {
                   </div>
                   {mismatch && (
                     <p className="text-sm mt-1" style={{ color: "var(--color-warn)" }}>
-                      8%・10% の内訳の合計（{yen(breakdownTotal)}）と違います。登録はできますが、承認のときに確認されます。
+                      8%・10% の内訳の合計（{yen(breakdownTotal)}）と違います。登録はできますが、オーナー・経理の確認待ちになります。
                     </p>
                   )}
                 </div>
@@ -196,15 +276,27 @@ export default function NewReceiptPage() {
                   <span className="label">お店の名前（支払先）</span>
                   <input className="input input-lg" style={{ textAlign: "left", borderColor: missing.has("vendor") && !vendor ? "var(--color-danger)" : undefined }} value={vendor} onChange={(e) => setVendor(e.target.value)} placeholder="読み取れなかったら入力" />
                 </div>
-                {receipt.tax_breakdown.length > 0 && (
-                  <div className="card-2">
-                    <div className="label">税率の内訳（読み取り）</div>
-                    {receipt.tax_breakdown.map((r, i) => (
-                      <div key={i} className="flex justify-between text-lg num">
-                        <span>{r.rate}% 対象</span>
-                        <span>{yen(r.taxable_incl)}</span>
+                {aiRead && (
+                  <div className="card-2" data-testid="ai-sorting">
+                    <div className="label">AI の仕分け</div>
+                    {aiAccount && (
+                      <div className="flex justify-between text-lg">
+                        <span>勘定科目</span>
+                        <strong>{aiAccount}</strong>
                       </div>
-                    ))}
+                    )}
+                    {receipt.tax_breakdown.length > 0 ? (
+                      receipt.tax_breakdown.map((r, i) => (
+                        <div key={i} className="flex justify-between text-lg num">
+                          <span>{Number(r.rate) === 0 ? "税の対象外" : `${r.rate}% 対象`}</span>
+                          <span>{yen(r.taxable_incl)}</span>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="text-sm" style={{ color: "var(--color-muted)" }}>
+                        税率の記載が読み取れませんでした（10% として扱います）。
+                      </div>
+                    )}
                   </div>
                 )}
                 {receipt.invoice_number && (
@@ -212,81 +304,75 @@ export default function NewReceiptPage() {
                     登録番号 {receipt.invoice_number}
                   </div>
                 )}
+                {/* 進むボタンは右の列に置く（iPad 横でスクロールせずに押せるように） */}
+                <div className="grid grid-cols-2 gap-3 pt-1">
+                  <button className="btn btn-xl" onClick={retake}>
+                    撮り直す
+                  </button>
+                  <button className="btn btn-xl btn-primary" disabled={!amount || Number(amount) <= 0 || !date} onClick={() => setStep(2)}>
+                    次へ →
+                  </button>
+                </div>
               </div>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <button className="btn btn-xl" onClick={() => { setStep(0); setCaptured(null); setReceipt(null); }}>
-                撮り直す
-              </button>
-              <button className="btn btn-xl btn-primary" disabled={!amount || Number(amount) <= 0 || !date} onClick={() => setStep(2)}>
-                次へ →
-              </button>
             </div>
           </div>
         )}
 
-        {step === 2 && (
+        {step === 2 && receipt && (
           <div className="space-y-4">
             <h1 className="text-2xl font-bold">何で払いましたか</h1>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {PAYMENT_METHODS.map((m) => (
-                <button key={m.key} className={`btn btn-xl ${method === m.key ? "btn-primary" : ""}`} style={{ minHeight: 96, flexDirection: "column", alignItems: "flex-start" }} onClick={() => setMethod(m.key)}>
-                  <span>{m.label}</span>
-                  <span className="text-sm font-normal" style={{ opacity: 0.8 }}>
-                    {m.hint}
-                  </span>
+            <div className="grid md:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 gap-2 content-start">
+                {PAYMENT_METHODS.map((m) => (
+                  <button key={m.key} className={`btn btn-lg ${method === m.key ? "btn-primary" : ""}`} style={{ minHeight: 68, flexDirection: "column", alignItems: "flex-start" }} onClick={() => setMethod(m.key)}>
+                    <span>{m.label}</span>
+                    <span className="text-sm font-normal" style={{ opacity: 0.8 }}>
+                      {m.hint}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <div className="space-y-3">
+                <div className="card-2 space-y-1 text-lg">
+                  <div className="flex justify-between">
+                    <span>金額</span>
+                    <strong className="num">{yen(amount)}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>日付</span>
+                    <span>{fmtDate(date)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>支払先</span>
+                    <span>{vendor || "—"}</span>
+                  </div>
+                  {method === "store_cash" && (
+                    <p className="text-sm" style={{ color: "var(--color-muted)" }} data-testid="store-cash-note">
+                      登録すると、いまのレジから出金します（レジ締めの現金・手残りから引かれます）。レジで先に同じ金額の出金を入れてあるときは、その出金に結び付きます。
+                    </p>
+                  )}
+                  {method === "other" && (
+                    <p className="text-sm" style={{ color: "var(--color-muted)" }}>
+                      「その他」は確認待ちになり、オーナー・経理がどこから払ったかを決めます。
+                    </p>
+                  )}
+                </div>
+                <details>
+                  <summary className="text-sm" style={{ color: "var(--color-muted)" }}>
+                    メモを付ける（任意）{memo ? `: ${memo}` : ""}
+                  </summary>
+                  <div className="mt-2">
+                    <ReasonPicker options={MEMO_OPTIONS} value={memo} onChange={setMemo} otherLabel="その他・入力する" />
+                  </div>
+                </details>
+                <button className="btn btn-xl btn-ok w-full" style={{ minHeight: 100, fontSize: "1.8rem" }} disabled={busy} onClick={finish}>
+                  {busy ? "登録中…" : "登録する"}
                 </button>
-              ))}
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <button className="btn btn-xl" onClick={() => setStep(1)}>
-                ← 戻る
-              </button>
-              <button className="btn btn-xl btn-primary" onClick={() => setStep(3)}>
-                次へ →
-              </button>
-            </div>
-          </div>
-        )}
-
-        {step === 3 && receipt && (
-          <div className="space-y-4">
-            <h1 className="text-2xl font-bold">メモ（任意）と登録</h1>
-            <ReasonPicker options={MEMO_OPTIONS} value={memo} onChange={setMemo} otherLabel="その他・入力する" />
-            <div className="card-2 space-y-1 text-lg">
-              <div className="flex justify-between">
-                <span>金額</span>
-                <strong className="num">{yen(amount)}</strong>
+                <button className="btn btn-lg w-full" onClick={() => setStep(1)} disabled={busy}>
+                  ← 戻る
+                </button>
               </div>
-              <div className="flex justify-between">
-                <span>日付</span>
-                <span>{fmtDate(date)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>支払先</span>
-                <span>{vendor || "—"}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>支払方法</span>
-                <span>{PAYMENT_METHODS.find((m) => m.key === method)?.label}</span>
-              </div>
-              {method === "store_cash" && (
-                <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-                  承認されるとレジの現金経費として扱われます（日締めの「現金経費」と同じ）。
-                </p>
-              )}
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <button className="btn btn-xl" onClick={() => setStep(2)} disabled={busy}>
-                ← 戻る
-              </button>
-              <button className="btn btn-xl btn-ok" style={{ minHeight: 100, fontSize: "1.8rem" }} disabled={busy} onClick={finish}>
-                {busy ? "登録中…" : "登録する"}
-              </button>
-            </div>
-            <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-              {errorMessage(err) !== "不明なエラーが発生しました。" && err ? null : "登録後はオーナー・経理が確認します。間違いがあれば差し戻されます。"}
-            </p>
           </div>
         )}
       </div>

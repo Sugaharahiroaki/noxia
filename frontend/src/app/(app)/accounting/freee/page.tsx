@@ -2,6 +2,7 @@
 
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState } from "react";
+import { FreeeVoidedNotice, ReceiptCsvExport } from "@/components/ReceiptCsvExport";
 import { Empty, ErrorBox, Field, PageHeader, Spinner } from "@/components/ui";
 import { useToast } from "@/components/Toast";
 import { api, downloadFile } from "@/lib/api";
@@ -9,9 +10,10 @@ import { monthRange, thisMonth } from "@/lib/accounting";
 import { fmtDate, fmtDateTime, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import type { FreeeStatus, Journal } from "@/lib/types";
+import type { FreeeCsvStatus } from "@/lib/types_expenses";
 import { useLoad } from "@/lib/useLoad";
 
-type CsvStatus = { from: string; to: string; total: number; new: number; changed: number; last_exported_at: string | null; can_mark: boolean };
+type CsvStatus = FreeeCsvStatus;
 
 type Mappings = {
   accounts: { key: string; default_name: string; account_name: string; freee_account_item_id: number | null }[];
@@ -152,6 +154,7 @@ function FreeeInner() {
         </div>
       )}
 
+      <ReceiptCsvExport showVoided={false} />
       <FreeeCsvExport />
 
       <Mapping />
@@ -409,7 +412,9 @@ function FreeeCsvExport() {
       <p className="text-sm" style={{ color: "var(--color-muted)" }}>
         この月の仕訳を、freee の「取引入力 → 振替伝票 → インポート → 他社会計ソフトインポート」で取り込める形で出します。金額は税込で、消費税額は freee 側で税区分から計算されます。
         出力した仕訳には印が付くので、次からは「未出力の仕訳だけ」を出せば二重に取り込みません（承認後に訂正した仕訳はもう一度「未出力」になります）。
+        上の「freee 用 CSV（レシート）」で出したレシートの仕訳も同じ印が付くので、ここの「未出力の仕訳だけ」には出ません。
       </p>
+      {d && <FreeeVoidedNotice voided={d.voided} onCleared={() => st.reload()} />}
       <ErrorBox error={st.error || err} onRetry={() => st.reload(false)} />
       {st.loading && <Spinner />}
       {d && (

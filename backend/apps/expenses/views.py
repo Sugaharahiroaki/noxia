@@ -63,9 +63,24 @@ def _paginate(request, qs, serializer_cls):
             page, size = max(1, int(p["page"])), min(200, max(1, int(p.get("page_size") or 50)))
         except ValueError:
             raise ApiError("validation_error", "page の指定が不正です。")
-        items = qs[(page - 1) * size: page * size]
-        return Response({"items": serializer_cls(items, many=True).data, "total": total, "page": page, "page_size": size})
-    return Response({"items": serializer_cls(qs[:500], many=True).data, "total": total, "page": 1, "page_size": min(total, 500)})
+        items = list(qs[(page - 1) * size: page * size])
+        return Response({"items": serializer_cls(items, many=True, context=_export_context(serializer_cls, items)).data, "total": total, "page": page,
+                         "page_size": size})
+    items = list(qs[:500])
+    return Response({"items": serializer_cls(items, many=True, context=_export_context(serializer_cls, items)).data, "total": total, "page": 1,
+                     "page_size": min(total, 500)})
+
+
+def _export_context(serializer_cls, items) -> dict:
+    """承認者向けの一覧に、仕訳の番号と freee 取込用 CSV の出力状況を 1 回の問い合わせで付ける。"""
+    if serializer_cls is ExpenseReceiptSerializer:
+        from apps.accounting.models import Account
+
+        keys = {r.ocr_suggested_account_key for r in items if r.ocr_suggested_account_key}
+        tps = {r.taxpayer_id for r in items if r.taxpayer_id}
+        names = {(t, k): n for t, k, n in Account.objects.filter(taxpayer_id__in=tps, key__in=keys).values_list("taxpayer_id", "key", "name")} if keys and tps else {}
+        return {"journal_export": services.journal_export_map(items), "account_names": names}
+    return {}
 
 
 # --- 領収書 ------------------------------------------------------------------------------------
@@ -161,7 +176,18 @@ class ReceiptActionView(APIView):
                 raise ApiError("forbidden", "この操作を行う権限がありません。", status=403)
             r = services.submit(r, request.user, version=data.get("version"))
         elif action == "void":
-            if CAP_EXPENSES_SUBMIT not in access.caps or (not _is_approver(request) and r.submitted_by_id != request.user.id and access.role != "manager"):
+            if r.status == ReceiptStatus.APPROVED:
+                # 帳簿に入った後の取消。人が承認したものは承認できる人だけ。AI の仕分けでそのまま入ったものは、登録した人も取り消せる
+                # （freee 取込用 CSV に出した後は、freee 側の仕訳も消す必要があるので承認できる人だけ）
+                if CAP_EXPENSES_APPROVE in access.caps:
+                    _require_approver(request, r)
+                elif not r.auto_approved:
+                    raise ApiError("forbidden", "承認済みの領収書は、承認できる人だけが取り消せます。", status=403)
+                elif CAP_EXPENSES_SUBMIT not in access.caps or (r.submitted_by_id != request.user.id and access.role != "manager"):
+                    raise ApiError("forbidden", "自分が登録した領収書だけ取り消せます。", status=403)
+                elif services.is_exported(r):
+                    raise ApiError("forbidden", "freee 取込用 CSV に出力済みの領収書です。オーナー・経理に取り消してもらってください。", status=403)
+            elif CAP_EXPENSES_SUBMIT not in access.caps or (not _is_approver(request) and r.submitted_by_id != request.user.id and access.role != "manager"):
                 raise ApiError("forbidden", "自分が登録した領収書だけ取り消せます。", status=403)
             r = services.void(r, request.user, reason=data.get("reason") or "")
         elif action == "approve":
@@ -367,13 +393,16 @@ class AiSettingsView(APIView):
             if v < 0:
                 raise ApiError("validation_error", "予算は0以上で入力してください。")
             cs.ai_monthly_budget_jpy = v
+        if "ai_auto_confirm" in request.data:
+            cs.ai_auto_confirm = bool(request.data["ai_auto_confirm"])
         if "ai_provider" in request.data:
             prov = (request.data["ai_provider"] or "").lower()
             if prov not in ("", "mock", "anthropic", "none"):
                 raise ApiError("validation_error", "AI の接続先が不正です。")
             cs.ai_provider = prov
         cs.save()
-        audit(request, "expenses.ai_settings", changes={"ai_enabled": cs.ai_enabled, "budget": str(cs.ai_monthly_budget_jpy), "provider": cs.ai_provider})
+        audit(request, "expenses.ai_settings", changes={"ai_enabled": cs.ai_enabled, "budget": str(cs.ai_monthly_budget_jpy), "provider": cs.ai_provider,
+                                                        "auto_confirm": cs.ai_auto_confirm})
         return Response(services.ai_availability(request.store.company))
 
 

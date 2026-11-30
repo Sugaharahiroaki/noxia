@@ -1,24 +1,27 @@
 "use client";
 
 /**
- * 領収書の撮影・選択（タブレット）。撮ったらすぐプレビュー、「撮り直す」か「これでよい」。
+ * 領収書の撮影・選択（タブレット）。撮ったらすぐプレビュー。
  * 送る前に長辺 2000px に縮小する（10MB 制限と通信量の対策。PDF はそのまま）。
  */
 import { useEffect, useRef, useState } from "react";
-import { downscaleImage, isPdf } from "@/lib/image";
+import { toCaptured, type CapturedFile } from "@/lib/pendingCapture";
 
-export type CapturedFile = { file: File | Blob; name: string; previewUrl: string | null; isPdf: boolean; originalSize: number };
+export type { CapturedFile };
 
 export function CameraCapture({
   value,
   onChange,
   allowPdf = true,
   label = "領収書を撮る",
+  retake = true,
 }: {
   value: CapturedFile | null;
   onChange: (f: CapturedFile | null) => void;
   allowPdf?: boolean;
   label?: string;
+  /** プレビューの下に「撮り直す」を出すか（送信中など、撮り直せない間は false） */
+  retake?: boolean;
 }) {
   const camRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -35,12 +38,7 @@ export function CameraCapture({
     if (!f) return;
     setBusy(true);
     try {
-      if (isPdf(f)) {
-        onChange({ file: f, name: f.name, previewUrl: URL.createObjectURL(f), isPdf: true, originalSize: f.size });
-        return;
-      }
-      const small = await downscaleImage(f);
-      onChange({ file: small, name: small instanceof File ? small.name : f.name, previewUrl: URL.createObjectURL(small), isPdf: false, originalSize: f.size });
+      onChange(await toCaptured(f));
     } finally {
       setBusy(false);
     }
@@ -57,21 +55,23 @@ export function CameraCapture({
             <img src={value.previewUrl ?? ""} alt="撮影した領収書" style={{ maxHeight: 420, maxWidth: "100%" }} />
           )}
         </div>
-        <div className="grid grid-cols-2 gap-3">
-          <button type="button" className="btn btn-xl" onClick={() => onChange(null)}>
-            撮り直す
-          </button>
-          <div className="text-sm self-center" style={{ color: "var(--color-muted)" }}>
-            {value.name}（{Math.round(((value.file as Blob).size ?? 0) / 1024)} KB）
+        {retake && (
+          <div className="grid grid-cols-2 gap-3">
+            <button type="button" className="btn btn-xl" onClick={() => onChange(null)}>
+              撮り直す
+            </button>
+            <div className="text-sm self-center" style={{ color: "var(--color-muted)" }}>
+              {value.name}（{Math.round(((value.file as Blob).size ?? 0) / 1024)} KB）
+            </div>
           </div>
-        </div>
+        )}
       </div>
     );
   }
   return (
     <div className="space-y-3">
       <input ref={camRef} type="file" accept="image/*" capture="environment" hidden onChange={(e) => pick(e.target.files?.[0])} />
-      <input ref={fileRef} type="file" accept={allowPdf ? "image/*,application/pdf" : "image/*"} hidden onChange={(e) => pick(e.target.files?.[0])} />
+      <input ref={fileRef} type="file" accept={allowPdf ? "image/*,application/pdf" : "image/*"} hidden data-testid="receipt-file-input" onChange={(e) => pick(e.target.files?.[0])} />
       <button type="button" className="btn btn-xl btn-primary w-full" style={{ minHeight: 120, fontSize: "1.8rem" }} disabled={busy} onClick={() => camRef.current?.click()}>
         📷 {busy ? "読み込み中…" : label}
       </button>

@@ -9,6 +9,7 @@ import { useTabletMenu } from "@/lib/tablet";
 import type { Employee, FloorState } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 import { useNow } from "@/lib/useServerClock";
+import { ReceiptCameraButton } from "./ReceiptCameraButton";
 import { isOnShift, SHIFT_LABEL } from "./ShiftGuard";
 import { Empty, ErrorBox, Modal, Spinner } from "./ui";
 
@@ -24,7 +25,7 @@ function fmtClock(now: number): { date: string; time: string } {
 }
 
 /**
- * POS の営業ヘッダー。左から メニュー｜未精算・精算済・売上合計｜日付時刻｜ホール状況・注文・待機キャスト・設定。
+ * POS の営業ヘッダー。左から メニュー｜未精算・精算済・売上合計｜日付時刻｜ホール状況・注文・待機キャスト・レシート・設定。
  * 金額は floor/state の値をそのまま出す（画面で計算しない）。「トップ」は行き先が決まっていないので出さない（UNIFIED_PLAN 6 章 Q15）。
  */
 export function PosHeader({
@@ -88,6 +89,14 @@ export function PosHeader({
               </span>
               待機キャスト
             </button>
+          )}
+          {can("expenses.submit") && tabletMenu.allows("/receipts") && (
+            <ReceiptCameraButton className="pos-bar-btn" title="レシートを撮る（カメラが開きます）">
+              <span className="pos-bar-icon" aria-hidden>
+                📷
+              </span>
+              レシート
+            </ReceiptCameraButton>
           )}
           {can("settings.view") && tabletMenu.allows(POS_SETTINGS_HREF) && (
             <Link href={POS_SETTINGS_HREF} className="pos-bar-btn" aria-current={pathname.startsWith("/settings") ? "page" : undefined}>

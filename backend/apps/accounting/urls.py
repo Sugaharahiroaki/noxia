@@ -58,6 +58,7 @@ urlpatterns = [
     path("accounting/freee", views.FreeeView.as_view()),
     path("accounting/freee.csv", views.FreeeCsvView.as_view()),
     path("accounting/freee/csv-status", views.FreeeCsvStatusView.as_view()),
+    path("accounting/freee/csv-voided-ack", views.FreeeCsvVoidedAckView.as_view()),
     path("accounting/freee/logs", views.FreeeLogsView.as_view()),
     path("accounting/freee/master/<str:kind>", views.FreeeMasterView.as_view()),
     path("accounting/freee/syncs/<int:sync_id>/resolve", views.FreeeSyncResolveView.as_view()),

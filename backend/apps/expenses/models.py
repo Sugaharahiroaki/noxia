@@ -2,7 +2,8 @@
 領収書・経費の登録ワークフローと買掛金。
 
 - 店舗タブレットで撮った領収書 1 枚＝ ExpenseReceipt 1 件。原本は accounting.Evidence（1 対 1）。
-- AI の読取結果（ocr_*）、スタッフの確認値（receipt_date など）、管理者の確定値（approved_*）を別に持ち、AI の値は自動確定しない。
+- AI の読取結果（ocr_*）、スタッフの確認値（receipt_date など）、確定値（approved_*）を別に持つ。
+- 会社設定 ai_auto_confirm がオンなら、AI が決めた科目・税率のまま登録と同時に確定する（auto_approved）。決められなかったものは確認待ちに残り、人が承認する。
 - 承認で会計へ反映する: 店舗現金 → cash.CashMovement（レジ締めと帳簿の両方で同じ 1 件）／それ以外 → accounting.Expense、後日払いは Payable。
 - すべての状態遷移は ExpenseReceiptEvent に追記する。
 """
@@ -156,8 +157,18 @@ class ExpenseReceipt(TimestampedModel):
     duplicate_override_reason = models.CharField(max_length=200, blank=True)
 
     cash_movement = models.OneToOneField("cash.CashMovement", null=True, blank=True, on_delete=models.SET_NULL, related_name="expense_receipt")
+    # 店舗現金の領収書は、登録した時点でいま開いているレジから出金する（承認の前でもレジ締めで引く）。
+    # True = その出金はこの領収書が作った（取消・支払方法の変更で一緒に取り消す）。False で cash_movement あり = レジで先に入れた出金に結び付けた
+    cash_reserved = models.BooleanField("登録時にレジ出金を作った", default=False)
     expense = models.OneToOneField("accounting.Expense", null=True, blank=True, on_delete=models.SET_NULL, related_name="receipt")
     payable = models.ForeignKey(Payable, null=True, blank=True, on_delete=models.SET_NULL, related_name="receipts")
+
+    # --- AI の仕分けでの自動確定 ---
+    auto_approved = models.BooleanField("AI の仕分けのまま帳簿に入れた（人の承認なし）", default=False)
+    auto_note = models.CharField("自動で仕分けできなかった理由", max_length=200, blank=True)
+    # レジ現金で払った領収書を、日次仕訳の中ではなく 1 枚 1 仕訳（税率ごとの行）で持つ。
+    # この項目を入れる前に承認した分は False のまま＝日次仕訳の中（前の仕訳は変えない）
+    own_journal = models.BooleanField("レジ現金の経費を独立した仕訳にする", default=False)
 
     reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     reviewed_at = models.DateTimeField(null=True, blank=True)
@@ -196,7 +207,7 @@ class ExpenseReceiptEvent(models.Model):
     """承認・差戻しなどの履歴（追記のみ）。"""
 
     receipt = models.ForeignKey(ExpenseReceipt, on_delete=models.CASCADE, related_name="events")
-    action = models.CharField(max_length=20)  # submit / ocr_done / ocr_failed / ocr_skipped / edit / approve / return / resubmit / reject / void / correct
+    action = models.CharField(max_length=20)  # submit / ocr_done / ocr_failed / ocr_skipped / edit / approve / auto_approve / auto_skip / return / resubmit / reject / void / correct
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
     at = models.DateTimeField(auto_now_add=True)
     before = models.JSONField(default=dict, blank=True)

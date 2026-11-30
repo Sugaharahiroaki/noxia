@@ -5,7 +5,7 @@ views は薄く、判断はここに置く。
 from __future__ import annotations
 
 import io
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from django.conf import settings
@@ -17,7 +17,7 @@ from django.utils.dateparse import parse_date
 from apps.accounting import books, journals
 from apps.accounting.books import TAX_CATEGORIES
 from apps.accounting.compensation import taxpayer_for
-from apps.accounting.models import Account, Evidence, Expense
+from apps.accounting.models import Account, Evidence, Expense, Journal
 from apps.accounting.serializers import validate_tax_breakdown
 from apps.core import jobs
 from apps.core.exceptions import ApiError
@@ -30,6 +30,11 @@ from .ocr.providers import PROMPT_VERSION, get_provider, server_provider_name
 from .ocr.schema import OcrResult, normalize_invoice_number
 
 EDITABLE_STATUSES = (ReceiptStatus.DRAFT, ReceiptStatus.PENDING, ReceiptStatus.RETURNED)
+# 税率の内訳が無いときに、税区分から決める税率（purchase_10 は内訳なし＝10%）
+NO_BREAKDOWN_RATE = {"purchase_8": "8", "non_taxable": "0", "out_of_scope": "0"}
+# AI に選ばせない科目（決算整理・人件費・現金過不足など、領収書 1 枚からは決まらないもの）
+AI_EXCLUDED_ACCOUNT_KEYS = {"opening_inventory", "closing_inventory", "salary", "cast_fee", "depreciation", "bad_debt", "cash_shortage", "opening_cost_amort",
+                            "card_fee", "interest"}
 APPROVABLE_STATUSES = (ReceiptStatus.PENDING,)
 EXPENSE_PAID_FROM = {"owner_personal": "owner_personal", "bank": "bank", "card": "card"}
 
@@ -42,6 +47,7 @@ def snapshot(r: ExpenseReceipt) -> dict:
         "summary": r.summary, "memo": r.memo, "approved_date": r.approved_date.isoformat() if r.approved_date else None, "approved_vendor": r.approved_vendor,
         "approved_amount": str(r.approved_amount) if r.approved_amount is not None else None, "account": r.account.key if r.account_id else None,
         "approved_tax_category": r.approved_tax_category, "approved_store": r.approved_store_id, "approved_payment_method": r.approved_payment_method,
+        "approved_tax_breakdown": r.approved_tax_breakdown, "auto_approved": r.auto_approved,
     }
 
 
@@ -60,9 +66,10 @@ def account_candidates(receipt: ExpenseReceipt) -> list[dict]:
     """AI に渡す勘定科目の候補（費用・売上原価の有効な科目。名前と key だけ。個人情報は含まない）。"""
     tp = receipt.taxpayer or taxpayer_for(receipt.store)
     if tp is None:
-        return [{"key": a[0], "name": a[2]} for a in books.STANDARD_ACCOUNTS if a[4] in ("expense", "cogs")]
+        return [{"key": a[0], "name": a[2]} for a in books.STANDARD_ACCOUNTS if a[4] in ("expense", "cogs") and a[0] not in AI_EXCLUDED_ACCOUNT_KEYS]
     accounts = books.ensure_accounts(tp)
-    return [{"key": a.key, "name": a.name} for a in accounts.values() if a.category in ("expense", "cogs") and a.is_active]
+    return [{"key": a.key, "name": a.name} for a in accounts.values()
+            if a.category in ("expense", "cogs") and a.is_active and a.key not in AI_EXCLUDED_ACCOUNT_KEYS]
 
 
 def image_for_ai(data: bytes, content_type: str) -> bytes:
@@ -114,7 +121,8 @@ def ai_availability(company) -> dict:
     elif budget and budget > 0 and spent >= budget:
         reason = "今月の AI の予算を使い切りました（手入力）"
     return {"enabled": enabled, "provider": provider, "server_provider": server, "available": enabled and not reason, "reason": reason,
-            "budget_jpy": str(budget), "spent_jpy": str(spent), "model": getattr(settings, "RECEIPT_AI_MODEL", "")}
+            "budget_jpy": str(budget), "spent_jpy": str(spent), "model": getattr(settings, "RECEIPT_AI_MODEL", ""),
+            "auto_confirm": bool(cs.ai_auto_confirm) if cs else True}
 
 
 # --- 登録 ---------------------------------------------------------------------------------
@@ -212,10 +220,15 @@ def apply_ocr_result(r: ExpenseReceipt, res: OcrResult) -> None:
     if r.status == ReceiptStatus.OCR_RUNNING:
         r.status = ReceiptStatus.PENDING if r.submitted_at else ReceiptStatus.DRAFT
     r.duplicate_candidates = duplicates.find_candidates(r)
+    # 読取の前に登録まで済んでいた店舗現金は、金額がわかったここでレジから引く
+    sync_register_cash(r, None)
     r.save()
     _sync_evidence(r)
     event(r, "ocr_done", None, after={"provider": res.provider, "model": res.model, "total": str(res.total) if res.total is not None else None,
                                       "warnings": res.warnings})
+    # 読取が終わる前に「登録」まで済んでいたものは、ここで AI の仕分けのまま確定する
+    if r.submitted_at:
+        auto_confirm(r)
 
 
 def retry_ocr(r: ExpenseReceipt, user) -> None:
@@ -300,6 +313,8 @@ def update_values(r: ExpenseReceipt, user, data: dict, *, version=None) -> Expen
         r.payment_method = data["payment_method"]
     r.version += 1
     r.duplicate_candidates = duplicates.find_candidates(r)
+    # 登録済みの店舗現金は、金額・支払方法の変更をレジの出金にも合わせる
+    sync_register_cash(r, user)
     r.save()
     _sync_evidence(r)
     b, a = _diff(before, snapshot(r))
@@ -324,21 +339,228 @@ def submit(r: ExpenseReceipt, user, *, version=None) -> ExpenseReceipt:
         r.status = ReceiptStatus.PENDING
     r.version += 1
     r.duplicate_candidates = duplicates.find_candidates(r)
+    # 店舗現金なら、ここでレジから引く（金額が未定＝AI 読取中なら、読み終わったとき）
+    sync_register_cash(r, user)
     r.save()
     _sync_evidence(r)
     event(r, "resubmit" if was_returned else "submit", user, after=snapshot(r))
+    # 差戻しからの再提出は、差し戻した人がもう一度見るので自動では確定しない
+    if not was_returned:
+        r = auto_confirm(r)
     return r
 
 
 @transaction.atomic
 def void(r: ExpenseReceipt, user, *, reason: str = "") -> ExpenseReceipt:
-    r = ExpenseReceipt.objects.select_for_update().get(pk=r.pk)
+    """取り消す。帳簿に入れた後（承認済み・AI の自動確定）は、レジ出金・経費・買掛金への反映も取り消す（理由必須）。"""
+    r = ExpenseReceipt.objects.select_for_update(of=("self",)).select_related("expense", "cash_movement", "payable").get(pk=r.pk)
+    if r.status == ReceiptStatus.APPROVED:
+        if not (reason or "").strip():
+            raise ApiError("validation_error", "取消の理由を入力してください。", details={"reason": "必須"})
+        tp = r.taxpayer
+        if r.approved_date and books.locked_year(tp, r.approved_date) is not None:
+            raise ApiError("year_locked", "締め済み年度の領収書は取り消せません。", status=409)
+        old_dates = _reverse_posting(r, user, f"領収書の取消: {reason}")
+        r.status = ReceiptStatus.VOIDED
+        r.own_journal = False
+        r.version += 1
+        r.save()
+        event(r, "void", user, reason=reason)
+        _rebuild_journals(tp, r.approved_date, *old_dates)
+        return r
     if r.status not in (*EDITABLE_STATUSES, ReceiptStatus.OCR_RUNNING):
-        raise ApiError("invalid_status", "承認済みの領収書は取り消せません（訂正を使ってください）。", status=409)
+        raise ApiError("invalid_status", "この状態では取り消せません。", status=409)
+    # 登録時にレジから引いた分も取り消す
+    _release_register_cash(r, user, f"領収書の取消: {reason}".strip(": "))
     r.status = ReceiptStatus.VOIDED
     r.version += 1
-    r.save(update_fields=["status", "version", "updated_at"])
+    r.save(update_fields=["status", "version", "cash_movement", "cash_reserved", "updated_at"])
     event(r, "void", user, reason=reason)
+    return r
+
+
+def _reverse_posting(r: ExpenseReceipt, user, reason: str) -> list:
+    """承認で作った会計への反映（レジ出金・経費・買掛金）を取り消し、結び付きを外す。仕訳を作り直す日付を返す。"""
+    old_dates = []
+    if r.cash_movement_id:
+        mv = r.cash_movement
+        if mv.business_day.status != "open":
+            raise ApiError("day_closed", "レジ締め済みの営業日の出金は取り消せません。営業日を再開してからやり直してください。", status=409)
+        mv.is_voided, mv.void_reason, mv.voided_by = True, reason[:200], user
+        mv.save()
+        old_dates.append(mv.business_day.date)
+        r.cash_movement = None
+        r.cash_reserved = False
+    if r.expense_id:
+        old_expense = r.expense
+        old_expense.is_voided, old_expense.void_reason = True, reason[:200]
+        old_expense.save(update_fields=["is_voided", "void_reason", "updated_at"])
+        old_dates.append(old_expense.date)
+        r.expense = None
+    if r.payable_id:
+        p = r.payable
+        if p.payments.filter(is_voided=False).exists():
+            raise ApiError("payable_paid", "支払い済みの買掛金に結び付いています。先に支払いを取り消してください。", status=409)
+        p.is_voided, p.void_reason = True, reason[:200]
+        p.refresh_status()
+        p.save()
+        old_dates.append(p.invoice_date)
+        r.payable = None
+    return old_dates
+
+
+# --- 店舗現金: 登録した時点でレジから引く ---------------------------------------------------------
+# 登録済みで、まだ帳簿に入れていない（承認前の）状態。この間もレジの出金は残す（差戻しでも、お金はレジから出ている）
+RESERVE_STATUSES = (ReceiptStatus.OCR_RUNNING, ReceiptStatus.PENDING, ReceiptStatus.RETURNED)
+
+
+def _wants_register_cash(r: ExpenseReceipt) -> bool:
+    return (bool(r.submitted_at) and r.status in RESERVE_STATUSES and r.payment_method == ReceiptPaymentMethod.STORE_CASH
+            and r.total_amount is not None and r.total_amount > 0 and r.receipt_date is not None)
+
+
+def _in_register_day(r: ExpenseReceipt, day) -> bool:
+    """レシートの日付が、開いている営業日のもの（深夜 0 時を過ぎたレシートは日付が翌日）か。古いレシートをいまのレジから引かない"""
+    return day.date <= r.receipt_date <= day.date + timedelta(days=1)
+
+
+def _register_cash_reason(r: ExpenseReceipt) -> str:
+    return " ".join(x for x in ("領収書", r.vendor, r.summary) if x)[:200]
+
+
+def _release_register_cash(r: ExpenseReceipt, user, reason: str) -> None:
+    """登録時に作ったレジ出金を取り消す（レジで先に入れた出金に結び付けただけなら外すだけ）。保存は呼び出し側。"""
+    mv = r.cash_movement
+    if mv is None:
+        return
+    if r.cash_reserved:
+        if mv.business_day.status != "open":
+            raise ApiError("day_closed", "レジ締め済みの営業日の出金は取り消せません。営業日を再開してからやり直してください。", status=409)
+        mv.is_voided, mv.void_reason, mv.voided_by = True, reason[:200], user if getattr(user, "is_authenticated", False) else None
+        mv.save(update_fields=["is_voided", "void_reason", "voided_by", "updated_at"])
+    r.cash_movement = None
+    r.cash_reserved = False
+
+
+def sync_register_cash(r: ExpenseReceipt, user) -> None:
+    """
+    店舗現金の領収書は、登録した時点（金額がわかった時点）で、いま開いているレジから出金する。
+    出金はレジ締めの理論現金と「手残り」から引かれる（承認の前でも）。承認ではこの出金をそのまま使う。
+    - 金額・支払方法を直したら出金も合わせる（店舗現金でなくなったら取り消す）。取消・却下では出金も取り消す。
+    - レジで先に同じ金額の出金（領収書なし）を入れてあれば、それに結び付ける（二重に引かない）。
+    - レジが開いていないとき（締めた後など）は何もしない。承認のときに、これまでどおり営業日を決める。
+    保存は呼び出し側（cash_movement・cash_reserved を変える）。
+    """
+    from apps.cash.models import CashMovement
+    from apps.cash.services import current_open_day
+
+    if r.status == ReceiptStatus.APPROVED:
+        return
+    if not _wants_register_cash(r):
+        if r.cash_movement_id:
+            _release_register_cash(r, user, "領収書の支払方法・状態の変更（店舗現金でなくなった）")
+        return
+    mv = r.cash_movement
+    if mv is not None:
+        if r.cash_reserved and mv.business_day.status == "open" and not _in_register_day(r, mv.business_day):
+            # 日付を直して、開いている営業日のレシートでなくなった → いまのレジからは引かない
+            _release_register_cash(r, user, "領収書の日付の変更（いまの営業日のものではなくなった）")
+        elif mv.amount != r.total_amount:
+            if r.cash_reserved and mv.business_day.status == "open":
+                mv.amount, mv.reason = r.total_amount, _register_cash_reason(r)
+                mv.save(update_fields=["amount", "reason", "updated_at"])
+            elif not r.cash_reserved:
+                # 結び付けた出金と金額が合わなくなったら外して、改めて出金を作る
+                _release_register_cash(r, user, "")
+                sync_register_cash(r, user)
+        return
+    day = current_open_day(r.store)
+    if day is None or not _in_register_day(r, day):
+        return
+    same = CashMovement.objects.filter(store=r.store, business_day=day, kind="expense", is_voided=False, amount=r.total_amount,
+                                       expense_receipt__isnull=True, payable_payment__isnull=True).order_by("occurred_at").first()
+    if same is not None:
+        r.cash_movement, r.cash_reserved = same, False
+        return
+    actor = user if getattr(user, "is_authenticated", False) else r.submitted_by
+    r.cash_movement = CashMovement.objects.create(store=r.store, business_day=day, kind="expense", amount=r.total_amount,
+                                                  reason=_register_cash_reason(r), occurred_at=timezone.now(), performed_by=actor)
+    r.cash_reserved = True
+
+
+# --- AI の仕分けでの自動確定 --------------------------------------------------------------------
+def auto_confirm_enabled(company) -> bool:
+    cs = CompanySettings.objects.filter(company=company).first()
+    return bool(cs and cs.ai_enabled and cs.ai_auto_confirm)
+
+
+def _auto_plan(r: ExpenseReceipt) -> tuple[dict | None, str]:
+    """AI の仕分けのまま確定するときの承認データ。決められないときは (None, 理由)。"""
+    conf = r.ocr_confidence or {}
+    if not conf.get("is_receipt", True):
+        return None, "領収書・レシートではない可能性があります。"
+    if int(conf.get("receipt_count") or 1) > 1:
+        return None, "1 枚の写真に複数の領収書が写っています。"
+    if r.payment_method == ReceiptPaymentMethod.OTHER:
+        return None, "支払方法が「その他」のため、どこから払ったかを決めてください。"
+    if r.total_amount is None or r.receipt_date is None:
+        return None, "金額か日付が読み取れていません。"
+    if not r.ocr_suggested_account_key:
+        return None, "AI が勘定科目を決められませんでした。"
+    tp = r.taxpayer or taxpayer_for(r.store)
+    if tp is None:
+        return None, "この店舗の事業者が未設定です。"
+    books.ensure_accounts(tp)
+    acc = Account.objects.filter(taxpayer=tp, key=r.ocr_suggested_account_key, is_active=True, category__in=("expense", "cogs")).first()
+    if acc is None:
+        return None, "AI が選んだ勘定科目が使えません。"
+    breakdown = list(r.tax_breakdown or [])
+    if breakdown and sum(D(x.get("taxable_incl") or 0) for x in breakdown) != r.total_amount:
+        return None, "税率ごとの内訳の合計が金額と合いません。"
+    data: dict = {"account": acc.id}
+    if r.payment_method == ReceiptPaymentMethod.STORE_CASH:
+        from apps.cash.models import CashMovement
+        from apps.cash.services import current_open_day
+
+        # 登録したときにレジから引いてあれば、その出金のまま
+        if r.cash_movement_id:
+            data["cash_movement_id"] = r.cash_movement_id
+            return data, ""
+        # レジで先に出金を入れてあれば、同じ金額の出金（領収書なし）に結び付ける
+        same = [c for c in duplicates.cash_movement_candidates(r) if c["amount_match"]]
+        if same:
+            data["cash_movement_id"] = same[0]["cash_movement_id"]
+            return data, ""
+        day = current_open_day(r.store)
+        # いま開いている営業日のレジから払ったものとして出金にする（深夜 0 時を過ぎたレシートは日付が翌日になる）
+        if day is None or not (day.date <= r.receipt_date <= day.date + timedelta(days=1)):
+            return None, "レシートの日付の営業日のレジが開いていないため、レジの出金にできません。"
+        mv = CashMovement.objects.filter(store=r.store, business_day=day, kind="expense", is_voided=False, amount=r.total_amount,
+                                         expense_receipt__isnull=True).order_by("occurred_at").first()
+        if mv is not None:
+            data["cash_movement_id"] = mv.id
+        else:
+            data["business_day_id"] = day.id
+    return data, ""
+
+
+def auto_confirm(r: ExpenseReceipt) -> ExpenseReceipt:
+    """
+    AI が決めた勘定科目・税率のまま帳簿に入れる（会社設定 ai_auto_confirm）。
+    登録済み・AI 読取済みの「確認待ち」だけが対象。重複の疑い・締め済みなどで入れられないものは確認待ちのまま理由（auto_note）を残し、人が承認する。
+    """
+    if r.status != ReceiptStatus.PENDING or not r.submitted_at or r.ocr_status != OcrStatus.DONE or not auto_confirm_enabled(r.company):
+        return r
+    data, reason = _auto_plan(r)
+    if data is not None:
+        try:
+            with transaction.atomic():
+                return approve(r, r.submitted_by, data, auto=True)
+        except ApiError as e:
+            reason = e.message
+    r.auto_note = (reason or "")[:200]
+    r.save(update_fields=["auto_note", "updated_at"])
+    event(r, "auto_skip", None, reason=reason)
     return r
 
 
@@ -386,7 +608,8 @@ def _main_rate(breakdown: list[dict], fallback: Decimal = Decimal(10)) -> Decima
 
 
 @transaction.atomic
-def approve(r: ExpenseReceipt, user, data: dict, *, request_store=None) -> ExpenseReceipt:
+def approve(r: ExpenseReceipt, user, data: dict, *, request_store=None, auto: bool = False) -> ExpenseReceipt:
+    """承認して帳簿に入れる。auto=True は AI の仕分けでの自動確定（user は登録した人。承認者は付けない）。"""
     r = ExpenseReceipt.objects.select_for_update().select_related("evidence", "store").get(pk=r.pk)
     if r.status not in APPROVABLE_STATUSES:
         raise ApiError("invalid_status", "確認待ちの領収書だけ承認できます。", status=409)
@@ -421,6 +644,9 @@ def approve(r: ExpenseReceipt, user, data: dict, *, request_store=None) -> Expen
         raise ApiError("validation_error", "税率内訳が正しくありません。", details={"tax_breakdown": e.detail})
     if breakdown and sum(D(x["taxable_incl"]) for x in breakdown) > amount:
         raise ApiError("validation_error", "税率内訳の合計が金額を超えています。", details={"tax_breakdown": "合計超過"})
+    if not breakdown and tax_category in NO_BREAKDOWN_RATE:
+        # 税率の内訳が無いときは、税区分（科目の既定。8%・非課税・対象外）を 1 行の内訳にして仕訳に反映する（無ければ 10% として計上される）
+        breakdown = [{"rate": NO_BREAKDOWN_RATE[tax_category], "taxable_incl": str(amount.quantize(Decimal(1))), "tax": None}]
     if books.locked_year(tp, d) is not None:
         raise ApiError("year_locked", f"{books.year_of(tp, d)}年度は締め済みです。再開してから承認してください。", status=409)
     # 重複候補があるときは理由なしに承認しない
@@ -432,6 +658,9 @@ def approve(r: ExpenseReceipt, user, data: dict, *, request_store=None) -> Expen
     invoice = normalize_invoice_number(data.get("invoice_number")) if data.get("invoice_number") is not None else r.invoice_number
     description = (data.get("summary") if data.get("summary") is not None else (r.summary or r.memo) or "")[:200]
 
+    if pm != ReceiptPaymentMethod.STORE_CASH and r.cash_movement_id:
+        # 登録時にレジから引いたが、承認で店舗現金以外に決めた → レジの出金は取り消す
+        _release_register_cash(r, user, "領収書の承認で支払方法を店舗現金以外にした")
     if pm == ReceiptPaymentMethod.STORE_CASH:
         _approve_store_cash(r, user, store=store, acc=acc, amount=amount, d=d, vendor=vendor, description=description, data=data, tp=tp,
                             breakdown=breakdown, tax_category=tax_category, invoice=invoice)
@@ -455,12 +684,15 @@ def approve(r: ExpenseReceipt, user, data: dict, *, request_store=None) -> Expen
     r.invoice_number = invoice
     r.taxpayer = tp
     r.status = ReceiptStatus.APPROVED
-    r.reviewed_by, r.reviewed_at = user, timezone.now()
+    r.reviewed_by, r.reviewed_at = (None if auto else user), timezone.now()
+    r.auto_approved, r.auto_note = auto, ""
+    # レジ現金の領収書は 1 枚 1 仕訳（税率ごとの行）にする。日次仕訳にはこの出金を入れない（build_hook と journals.daily_store_lines）
+    r.own_journal = bool(r.cash_movement_id)
     r.version += 1
     r.save()
     _sync_evidence(r)
     b, a = _diff(before, snapshot(r))
-    event(r, data.get("_event") or "approve", user, before=b, after=a, reason=override)
+    event(r, "auto_approve" if auto else (data.get("_event") or "approve"), None if auto else user, before=b, after=a, reason=override)
     _rebuild_journals(tp, d, r.cash_movement.business_day.date if r.cash_movement_id else None)
     return r
 
@@ -469,19 +701,42 @@ def _approve_store_cash(r, user, *, store, acc, amount, d, vendor, description, 
     from apps.cash.models import BusinessDay, CashMovement
 
     mv_id = data.get("cash_movement_id")
+    chosen_day = None
+    if data.get("business_day_id"):
+        # 営業日を指定（深夜 0 時を過ぎたレシートを、開いている営業日のレジ出金にするとき）。別店舗の営業日は受け付けない
+        chosen_day = BusinessDay.objects.filter(id=data["business_day_id"], store=store).first()
+        if chosen_day is None:
+            raise ApiError("validation_error", "レジの営業日が見つかりません。", details={"business_day_id": "見つからない"})
+    if r.cash_movement_id and mv_id and str(mv_id) != str(r.cash_movement_id):
+        # 承認する人が別のレジ出金（レジで先に入れたもの）を選んだ → 登録時に引いた分は取り消してそちらに結び付ける
+        _release_register_cash(r, user, "領収書を別のレジ出金に結び付けた")
+    elif r.cash_movement_id and r.cash_movement.store_id != store.id:
+        # 承認で店舗を変えた → 登録時に引いた（元の店舗の）出金は取り消し、承認する店舗で決め直す
+        _release_register_cash(r, user, "領収書の店舗を変えた")
+    elif r.cash_movement_id and not mv_id and chosen_day is not None and r.cash_movement.business_day_id != chosen_day.id:
+        # 承認する人が別の営業日を選んだ → 登録時に引いた分は取り消して、その営業日で出金する
+        _release_register_cash(r, user, "領収書の営業日を変えた")
+    mv_id = mv_id or r.cash_movement_id
     if mv_id:
         mv = CashMovement.objects.select_for_update().filter(id=mv_id, store=store, kind="expense", is_voided=False).first()
         if mv is None:
             raise ApiError("validation_error", "結び付けるレジ出金が見つかりません。", details={"cash_movement_id": "見つからない"})
         if getattr(mv, "expense_receipt", None) is not None and mv.expense_receipt.id != r.id:
             raise ApiError("validation_error", "そのレジ出金には別の領収書が結び付いています。", details={"cash_movement_id": "使用済み"})
+        if mv.amount != amount and r.cash_reserved and mv.id == r.cash_movement_id and mv.business_day.status == "open":
+            # 登録時に引いた出金は、承認の金額に合わせる（レジがまだ開いているあいだ）
+            mv.amount = amount
+            mv.save(update_fields=["amount", "updated_at"])
         if mv.amount != amount:
             raise ApiError("validation_error", f"レジ出金の金額 {mv.amount:,.0f}円 と承認金額が違います。", details={"amount": str(mv.amount)})
         mv.account = acc
         mv.save(update_fields=["account", "updated_at"])
         r.cash_movement = mv
         return
-    day = BusinessDay.objects.filter(store=store, date=d).first()
+    if chosen_day is not None:
+        day = chosen_day
+    else:
+        day = BusinessDay.objects.filter(store=store, date=d).first()
     if day is None or day.status != "open":
         mode = data.get("closed_day_mode")
         if mode == "office_cash":
@@ -531,6 +786,8 @@ def reject(r: ExpenseReceipt, user, *, reason: str, version=None) -> ExpenseRece
     _check_version(r, version)
     if not (reason or "").strip():
         raise ApiError("validation_error", "却下の理由を入力してください。", details={"reason": "必須"})
+    # 登録時にレジから引いた分も取り消す（経費にしないので。お金が実際に出ていたら、レジの出金として入れ直す）
+    _release_register_cash(r, user, f"領収書の却下: {reason}")
     r.status = ReceiptStatus.REJECTED
     r.reject_reason = reason[:200]
     r.reviewed_by, r.reviewed_at = user, timezone.now()
@@ -553,31 +810,8 @@ def correct(r: ExpenseReceipt, user, data: dict) -> ExpenseReceipt:
     tp = r.taxpayer
     if r.approved_date and books.locked_year(tp, r.approved_date) is not None:
         raise ApiError("year_locked", "締め済み年度の承認は訂正できません。", status=409)
-    old_expense = None
-    old_dates = []
-    if r.cash_movement_id:
-        mv = r.cash_movement
-        if mv.business_day.status != "open":
-            raise ApiError("day_closed", "レジ締め済みの営業日の出金は取り消せません。営業日を再開してから訂正してください。", status=409)
-        mv.is_voided, mv.void_reason, mv.voided_by = True, f"領収書の訂正: {reason}"[:200], user
-        mv.save()
-        old_dates.append(mv.business_day.date)
-        r.cash_movement = None
-    if r.expense_id:
-        old_expense = r.expense
-        old_expense.is_voided, old_expense.void_reason = True, f"領収書の訂正: {reason}"[:200]
-        old_expense.save(update_fields=["is_voided", "void_reason", "updated_at"])
-        old_dates.append(old_expense.date)
-        r.expense = None
-    if r.payable_id:
-        p = r.payable
-        if p.payments.filter(is_voided=False).exists():
-            raise ApiError("payable_paid", "支払い済みの買掛金に結び付いています。先に支払いを取り消してください。", status=409)
-        p.is_voided, p.void_reason = True, f"領収書の訂正: {reason}"[:200]
-        p.refresh_status()
-        p.save()
-        old_dates.append(p.invoice_date)
-        r.payable = None
+    old_expense = r.expense if r.expense_id else None
+    old_dates = _reverse_posting(r, user, f"領収書の訂正: {reason}")
     before = snapshot(r)
     r.status = ReceiptStatus.PENDING
     r.save()
@@ -744,13 +978,100 @@ def build_hook(taxpayer, start: date, end: date) -> int:
         journals.upsert(taxpayer, store=p.store, source_type="payable_payment", source_id=pay.id, issue_date=pay.date,
                         description=f"{p.counterparty} への支払い", lines=lines, void=pay.is_voided or p.is_voided)
         count += 1
+    count += _build_receipt_cash_journals(taxpayer, start, end)
     return count
+
+
+def _receipt_cash_lines(r: ExpenseReceipt, mv) -> list[dict]:
+    """レジ現金で払った領収書の仕訳行: 借方は科目を税率ごとに分け、貸方は現金。"""
+    key = r.account.key if r.account_id else "misc_expense"
+    vendor = r.approved_vendor
+    memo = f"{vendor} {r.summary or r.memo}".strip() or mv.reason
+    base_tax = r.approved_tax_category if r.approved_tax_category in TAX_CATEGORIES else "purchase_10"
+    lines, allocated = [], ZERO
+    for row in r.approved_tax_breakdown or []:
+        amt = D(row.get("taxable_incl") or 0)
+        if amt <= 0:
+            continue
+        rate = D(row.get("rate") or 0)
+        # 0% の行は、科目の税区分が非課税・対象外ならそれに合わせる
+        tax = (base_tax if base_tax in ("non_taxable", "out_of_scope") else "out_of_scope") if rate == 0 else journals._purchase_tax(rate)
+        lines.append(journals._line("debit", key, amt, tax, memo, counterparty=vendor))
+        allocated += amt
+    rest = mv.amount - allocated
+    if rest:
+        lines.append(journals._line("debit", key, rest, base_tax, memo, counterparty=vendor))
+    lines.append(journals._line("credit", "cash", mv.amount, memo=f"現金経費 {memo}".strip()))
+    return lines
+
+
+def _build_receipt_cash_journals(taxpayer, start: date, end: date) -> int:
+    """
+    レジ現金で払った領収書（own_journal）を 1 枚 1 仕訳にする。日次仕訳（journals.daily_store_lines）はこの出金を入れない。
+    訂正・取消で対象から外れた領収書の仕訳は取消にする。
+    """
+    built: set[str] = set()
+    qs = ExpenseReceipt.objects.filter(taxpayer=taxpayer, own_journal=True, cash_movement__isnull=False, cash_movement__business_day__date__gte=start,
+                                       cash_movement__business_day__date__lte=end).select_related("cash_movement__business_day", "cash_movement__store", "account")
+    for r in qs:
+        mv = r.cash_movement
+        journals.upsert(taxpayer, store=mv.store, source_type="receipt_cash", source_id=r.id, issue_date=mv.business_day.date,
+                        description=f"現金経費 {r.approved_vendor} {r.summary or r.memo}".strip(), lines=_receipt_cash_lines(r, mv),
+                        void=mv.is_voided or r.status != ReceiptStatus.APPROVED)
+        built.add(str(r.id))
+    for j in Journal.objects.filter(taxpayer=taxpayer, source_type="receipt_cash", is_void=False, issue_date__gte=start, issue_date__lte=end):
+        if j.source_id not in built:
+            journals.upsert(taxpayer, store=j.store, source_type="receipt_cash", source_id=j.source_id, issue_date=j.issue_date, description=j.description,
+                            lines=j.lines, void=True)
+    return len(built)
+
+
+# --- 領収書と仕訳（freee 取込用 CSV） -------------------------------------------------------------
+def receipt_journal_q(taxpayer):
+    """領収書から作った仕訳だけに絞る条件（freee 取込用 CSV の「レシート分だけ」）。訂正で取り消した古い経費の仕訳も含む。"""
+    from django.db.models import CharField, Q
+    from django.db.models.functions import Cast
+
+    exp = Expense.objects.filter(taxpayer=taxpayer, evidence__receipt__isnull=False).annotate(sid=Cast("id", CharField())).values("sid")
+    pay = Payable.objects.filter(taxpayer=taxpayer, source="receipt").annotate(sid=Cast("id", CharField())).values("sid")
+    return Q(source_type="receipt_cash") | Q(source_type="expense", source_id__in=exp) | Q(source_type="payable", source_id__in=pay)
+
+
+def journal_sync_key(r: ExpenseReceipt) -> str | None:
+    """帳簿に入れた領収書の仕訳（Journal.sync_key）。own_journal でないレジ現金の分は、その営業日の日次仕訳。"""
+    if r.status != ReceiptStatus.APPROVED or not r.taxpayer_id:
+        return None
+    if r.expense_id:
+        return f"{r.taxpayer_id}:expense:{r.expense_id}"
+    if r.payable_id:
+        return f"{r.taxpayer_id}:payable:{r.payable_id}"
+    if r.cash_movement_id:
+        return f"{r.taxpayer_id}:receipt_cash:{r.id}" if r.own_journal else f"{r.taxpayer_id}:daily:{r.cash_movement.business_day_id}"
+    return None
+
+
+def journal_export_map(receipts) -> dict[int, dict]:
+    """領収書 ID → 仕訳の番号と freee 取込用 CSV の出力状況（一覧に「出力済み」を出すため。1 回の問い合わせで引く）。"""
+    keys = {r.id: journal_sync_key(r) for r in receipts}
+    rows = {j["sync_key"]: j for j in Journal.objects.filter(sync_key__in=[k for k in keys.values() if k], is_void=False)
+            .values("id", "sync_key", "revision", "freee_csv_exported_at", "freee_csv_exported_revision")}
+    out = {}
+    for rid, k in keys.items():
+        j = rows.get(k) if k else None
+        if j is not None:
+            out[rid] = {"journal_id": j["id"], "exported_at": j["freee_csv_exported_at"],
+                        "changed": bool(j["freee_csv_exported_at"]) and j["freee_csv_exported_revision"] != j["revision"]}
+    return out
+
+
+def is_exported(r: ExpenseReceipt) -> bool:
+    return bool(journal_export_map([r]).get(r.id, {}).get("exported_at"))
 
 
 # --- 一覧の絞り込み ------------------------------------------------------------------------------
 def visible_receipts(request, *, approver: bool):
     """承認者・経理は事業者の店舗の全件、スタッフは自店舗（店長は店舗の全件、スタッフは自分の登録）。"""
-    qs = ExpenseReceipt.objects.select_related("evidence", "store", "account", "approved_store", "submitted_by", "reviewed_by")
+    qs = ExpenseReceipt.objects.select_related("evidence", "store", "account", "approved_store", "submitted_by", "reviewed_by", "cash_movement")
     if approver:
         tp = taxpayer_for(request.store)
         from django.db.models import Q

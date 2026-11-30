@@ -605,10 +605,10 @@ function AddAccountModal({ lines, taxes, onClose, onSaved }: { lines: Record<str
 function AiSettingsTab({ canEdit }: { canEdit: boolean }) {
   const toast = useToast();
   const q = useLoad<AiSettings>("/api/expenses/settings/ai");
-  const [f, setF] = useState<{ ai_enabled: boolean; ai_monthly_budget_jpy: string } | null>(null);
+  const [f, setF] = useState<{ ai_enabled: boolean; ai_auto_confirm: boolean; ai_monthly_budget_jpy: string } | null>(null);
   const [err, setErr] = useState<unknown>(null);
   useEffect(() => {
-    if (q.data && f === null) setF({ ai_enabled: !!q.data.enabled, ai_monthly_budget_jpy: String(Math.round(Number(q.data.budget_jpy ?? 3000))) });
+    if (q.data && f === null) setF({ ai_enabled: !!q.data.enabled, ai_auto_confirm: q.data.auto_confirm !== false, ai_monthly_budget_jpy: String(Math.round(Number(q.data.budget_jpy ?? 3000))) });
   }, [q.data, f]);
   if (q.loading) return <Spinner />;
   if (q.error instanceof ApiError && q.error.status === 404) {
@@ -627,7 +627,8 @@ function AiSettingsTab({ canEdit }: { canEdit: boolean }) {
     <div className="card space-y-3">
       <h2 className="text-lg font-bold">領収書の AI 読取</h2>
       <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-        オンにすると、店舗で撮った領収書の日付・金額・支払先を AI が読み取って入力を補助します。読み取った値は人が確認してから登録され、勘定科目や税額を AI が決めることはありません。
+        オンにすると、店舗で撮ったレシートの日付・金額・支払先を AI が読み取り、勘定科目と税率（8%／10%）に分けます。金額・日付は登録する人が画面で確かめます。
+        「AI の仕分けをそのまま帳簿に入れる」がオンなら、登録と同時に帳簿に入り、freee 用 CSV にもそのまま出せます（重複の疑い・科目を決められないものは確認待ちに残り、「経費・領収書管理」で承認します。入った後の訂正・取消もそこで行います）。
         送るのは縮小した画像だけで、店舗名・お客様・スタッフの名前は送りません。予算を超えた月は手入力になります。
       </p>
       {d && (
@@ -651,6 +652,7 @@ function AiSettingsTab({ canEdit }: { canEdit: boolean }) {
       {f && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
           <Toggle checked={f.ai_enabled} onChange={(v) => setF({ ...f, ai_enabled: v })} label="領収書の AI 読取を使う" />
+          <Toggle checked={f.ai_auto_confirm} onChange={(v) => setF({ ...f, ai_auto_confirm: v })} label="AI の仕分けをそのまま帳簿に入れる（オフにすると 1 件ずつ承認）" />
           <Field label="月の予算（円。0 なら上限なし）">
             <input className="input num" type="number" min={0} value={f.ai_monthly_budget_jpy} onChange={(e) => setF({ ...f, ai_monthly_budget_jpy: e.target.value })} disabled={!canEdit} />
           </Field>
@@ -663,7 +665,7 @@ function AiSettingsTab({ canEdit }: { canEdit: boolean }) {
           onClick={async () => {
             setErr(null);
             try {
-              await api("/api/expenses/settings/ai", { method: "PUT", body: { ai_enabled: f.ai_enabled, ai_monthly_budget_jpy: Number(f.ai_monthly_budget_jpy || 0) } });
+              await api("/api/expenses/settings/ai", { method: "PUT", body: { ai_enabled: f.ai_enabled, ai_auto_confirm: f.ai_auto_confirm, ai_monthly_budget_jpy: Number(f.ai_monthly_budget_jpy || 0) } });
               toast.show({ message: "AI 読取の設定を保存しました" });
               await q.reload();
             } catch (e) {

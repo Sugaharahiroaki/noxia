@@ -31,20 +31,35 @@ class ExpenseReceiptStaffSerializer(serializers.ModelSerializer):
     quality_flags = serializers.JSONField(source="evidence.quality_flags", read_only=True)
     ocr = serializers.SerializerMethodField()
     can_edit = serializers.SerializerMethodField()
+    can_void = serializers.SerializerMethodField()
     has_duplicate_warning = serializers.SerializerMethodField()
     submitted_by_name = serializers.SerializerMethodField()
+    register_cash = serializers.SerializerMethodField()
 
     class Meta:
         model = ExpenseReceipt
         fields = ["id", "status", "status_label", "payment_method", "payment_method_label", "store", "store_name", "file_name", "content_type", "quality_flags",
                   "receipt_date", "vendor", "total_amount", "tax_breakdown", "invoice_number", "summary", "memo", "ocr", "return_reason", "reject_reason",
-                  "submitted_at", "submitted_by_name", "reviewed_at", "version", "can_edit", "has_duplicate_warning", "created_at"]
+                  "submitted_at", "submitted_by_name", "reviewed_at", "version", "can_edit", "has_duplicate_warning", "created_at", "auto_approved", "can_void",
+                  "register_cash"]
+
+    def get_register_cash(self, r):
+        """店舗現金でレジから引いた出金（レジ締めで引かれる）。無ければ None。"""
+        mv = r.cash_movement if r.cash_movement_id else None
+        if mv is None or mv.is_voided:
+            return None
+        return {"amount": str(mv.amount), "business_date": mv.business_day.date.isoformat(), "day_open": mv.business_day.status == "open",
+                "reserved": r.cash_reserved}
 
     def get_ocr(self, r):
         return _ocr_payload(r, with_accounts=False)
 
     def get_can_edit(self, r):
         return r.status in ("draft", "pending", "returned")
+
+    def get_can_void(self, r):
+        """登録した人が自分で取り消せるか（確認待ちまで。AI の仕分けでそのまま帳簿に入ったものは、承認した人がいないので取り消せる）。"""
+        return r.status in ("draft", "pending", "returned", "ocr_running") or (r.status == "approved" and r.auto_approved)
 
     def get_has_duplicate_warning(self, r):
         return bool(r.duplicate_candidates)
@@ -64,16 +79,40 @@ class ExpenseReceiptSerializer(ExpenseReceiptStaffSerializer):
     taxpayer_id = serializers.IntegerField(read_only=True)
     sha256 = serializers.CharField(source="evidence.sha256", read_only=True)
     origin = serializers.CharField(source="evidence.origin", read_only=True)
+    journal = serializers.SerializerMethodField()
 
     class Meta(ExpenseReceiptStaffSerializer.Meta):
         fields = ExpenseReceiptStaffSerializer.Meta.fields + [
             "taxpayer_id", "evidence_id", "sha256", "origin", "approved_date", "approved_vendor", "approved_amount", "approved_tax_breakdown", "account",
             "account_key", "account_name", "approved_tax_category", "approved_store", "approved_store_name", "approved_payment_method", "approved_note",
             "duplicate_candidates", "duplicate_override_reason", "cash_movement", "expense", "payable", "reviewed_by_name", "corrected_from",
+            "auto_note", "own_journal", "journal",
         ]
 
     def get_ocr(self, r):
-        return _ocr_payload(r, with_accounts=True)
+        data = _ocr_payload(r, with_accounts=True)
+        # AI が選んだ科目の名前（一覧では view がまとめて引いたものを context から受け取る）
+        key = r.ocr_suggested_account_key
+        name = ""
+        if key and r.taxpayer_id:
+            names = self.context.get("account_names")
+            if names is not None:
+                name = names.get((r.taxpayer_id, key), "")
+            else:
+                from apps.accounting.models import Account
+
+                name = Account.objects.filter(taxpayer_id=r.taxpayer_id, key=key).values_list("name", flat=True).first() or ""
+        data["suggested_account_name"] = name
+        return data
+
+    def get_journal(self, r):
+        """帳簿に入れた仕訳の番号（freee 取込用 CSV の伝票番号）と出力状況。一覧では view がまとめて引いたものを context から受け取る。"""
+        m = self.context.get("journal_export")
+        if m is None:
+            from . import services
+
+            m = services.journal_export_map([r])
+        return m.get(r.id)
 
     def get_reviewed_by_name(self, r):
         return str(r.reviewed_by) if r.reviewed_by else ""
