@@ -5,7 +5,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { ConfirmDialog, Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Stat, Toggle, type SaveState } from "@/components/ui";
 import { api, newIdempotencyKey } from "@/lib/api";
-import { fmtDate, fmtDateTime, monthStart, ROLE_LABELS, todayJst, yen } from "@/lib/format";
+import { fmtDate, fmtDateTime, ROLE_LABELS, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import { useLoad } from "@/lib/useLoad";
 
@@ -80,11 +80,17 @@ export default function CompanyPage() {
 }
 
 function SummaryTab({ companyId }: { companyId: number }) {
-  const today = todayJst();
-  const [from, setFrom] = useState(monthStart(today));
-  const [to, setTo] = useState(today);
-  const [path, setPath] = useState<string>(`/api/companies/${companyId}/summary?from=${from}&to=${to}`);
+  // 最初の期間（今月 1 日〜いまの営業日）はサーバーが各店舗の営業日で決める。暦の日付だと、月初の 0 時〜営業日の切替時刻の
+  // あいだに前月末の営業日（まだ営業中の分）が外れて 0 円になるため。返ってきた期間を入力欄に入れる
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [path, setPath] = useState<string>(`/api/companies/${companyId}/summary`);
   const q = useLoadNoStore<Summary>(path);
+  useEffect(() => {
+    if (!q.data) return;
+    setFrom((v) => v || q.data!.from);
+    setTo((v) => v || q.data!.to);
+  }, [q.data]);
   return (
     <div className="space-y-3">
       <div className="card flex flex-wrap items-center gap-2">
