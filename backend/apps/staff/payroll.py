@@ -9,6 +9,8 @@
 時給・送り 1 件の額は勤務日（営業日）時点で有効な WageSetting を使う。締め後は PayStatement に固定する。
 ホステス報酬の源泉徴収は accounting.services（日払いの「お渡し」で計算・記録）。
 月払いの人（契約の支払方法が月払い）は日払いの対象にしない（お渡しの画面・レジ締めの「未渡し」に出さない）。
+店舗設定「日払いの額をその日に決める」（StoreSettings.daily_pay_custom）の店舗は、日払いをその日に決めた額で渡す
+（お渡し待ちにしない。月の残りの範囲で渡し、月末の残りは翌月に締め払い。計算は custom_pay.py）。
 """
 from __future__ import annotations
 
@@ -55,13 +57,27 @@ def shift_wage(shift: Shift, minutes: int) -> tuple[Decimal | None, Decimal]:
     return wage, round_yen(wage * Decimal(minutes) / Decimal(60), "floor")
 
 
-def shift_pay(shift: Shift, minutes: int) -> dict:
+_UNSET = object()
+
+
+def _wage_lookup(employee, store):
+    """
+    時給設定を 1 回だけ読んで、日付 → その日に有効な設定 を返す関数（_wage_setting と同じ決め方）。
+    1 か月分の勤務をまとめて計算するとき（compute_statement）に、勤務ごとに読み直さないために使う。
+    """
+    rows = list(WageSetting.objects.filter(employee=employee, store=store).order_by("-effective_from", "-id"))
+    return lambda on_date: next((w for w in rows if w.effective_from <= on_date), None)
+
+
+def shift_pay(shift: Shift, minutes: int, ws=_UNSET) -> dict:
     """
     1 回の勤務の報酬（バックを除く）。時給分と送りの分を分けて返す。
       wage: 時給（未設定なら None）、amount: 時給分、send_rate: 送り 1 件の額（0 = なし）、send_count: 送り件数、send_amount: 送りの分
     送り件数が入っていても、送り 1 件の額が 0 の人は 0 円（send_count はそのまま返す）。
+    ws: その営業日に有効な時給設定を呼び出し側が渡すとき（_wage_lookup）。渡さなければここで読む。
     """
-    ws = _wage_setting(shift.employee, shift.store, shift.business_date)
+    if ws is _UNSET:
+        ws = _wage_setting(shift.employee, shift.store, shift.business_date)
     wage = D(ws.hourly_wage) if ws is not None else None
     amount = round_yen(wage * Decimal(minutes) / Decimal(60), "floor") if wage is not None else ZERO
     rate = D(ws.per_send_amount) if ws is not None else ZERO
@@ -112,12 +128,31 @@ PAYMENT_METHOD_LABELS = {
 }
 
 
-def pay_plan(employee, on_date: date) -> dict:
+def _store_settings(store):
+    try:
+        return store.settings
+    except Exception:
+        return None
+
+
+def custom_daily_pay(store) -> bool:
+    """店舗設定「日払いの額をその日に決める」（既定はオフ = その日の全額を渡す）。"""
+    s = _store_settings(store)
+    return bool(s and s.daily_pay_custom)
+
+
+CUSTOM_PAY_LABEL = "日払い（その日に額を決める・残りは月末締め）"
+
+
+def pay_plan(employee, on_date: date, store=None) -> dict:
     """
     その日に有効な契約の支払方法。
       method: daily_cash / monthly_cash / monthly_bank / mixed / other / ""（契約なし）
       daily_fixed: 日払い＋締め払いの人の、1日に日払いで渡す額（手渡し額）。それ以外は None（その日の全額を渡す）
       monthly: 月払い（日払いでは渡さず、締めで渡す）
+      custom: 店舗設定「日払いの額をその日に決める」の対象（store を渡したときだけ見る）。その日は決めた額だけ渡し、
+              残りは月末に締めて翌月に渡す。契約で月払い・1日の日払いの額を決めている人は契約のまま（対象にしない）
+      kind: monthly / daily_settlement / daily_custom / daily
     """
     from apps.accounting.compensation import contract_for
 
@@ -127,7 +162,12 @@ def pay_plan(employee, on_date: date) -> dict:
     label = PAYMENT_METHOD_LABELS.get(method, "契約なし" if not method else method)
     if fixed is not None:
         label = f"{label}（1日 ¥{fixed:,.0f}）"
-    return {"method": method, "label": label, "daily_fixed": fixed, "monthly": method in MONTHLY_METHODS}
+    monthly = method in MONTHLY_METHODS
+    custom = store is not None and not monthly and fixed is None and custom_daily_pay(store)
+    if custom:
+        label = CUSTOM_PAY_LABEL
+    kind = "monthly" if monthly else "daily_settlement" if fixed is not None else "daily_custom" if custom else "daily"
+    return {"method": method, "label": label, "daily_fixed": fixed, "monthly": monthly, "custom": custom, "kind": kind}
 
 
 def is_monthly(employee, on_date: date) -> bool:
@@ -147,9 +187,10 @@ def compute_statement(store, employee, start: date, end: date, pay_period=None) 
     send_amount = ZERO
     missing_wage = False
     days = set()
+    wage_at = _wage_lookup(employee, store)
     for s in shifts:
         minutes = shift_minutes(s)
-        p = shift_pay(s, minutes)
+        p = shift_pay(s, minutes, wage_at(s.business_date))
         if p["wage"] is None:
             missing_wage = True
         total_minutes += minutes
@@ -169,15 +210,16 @@ def compute_statement(store, employee, start: date, end: date, pay_period=None) 
     withheld = agg["w"] or ZERO
     deducted = agg["d"] or ZERO
     gross = wage_amount + send_amount + backs
-    plan = pay_plan(employee, end)
+    plan = pay_plan(employee, end, store)
     return {
         "employee_id": employee.id,
         "employee_name": employee.display_name,
         "start_date": start.isoformat(),
         "end_date": end.isoformat(),
-        # 支払方法（期間の最終日に有効な契約）。日払い＋締め払い・月払いの人は、残額 = 締めで渡す額
+        # 支払方法（期間の最終日に有効な契約）。日払い＋締め払い・月払い・その日に額を決める日払いの人は、残額 = 締めで渡す額
         "payment_method": plan["method"],
         "payment_method_label": plan["label"],
+        "pay_plan": plan["kind"],
         "monthly": plan["monthly"],
         "daily_fixed_amount": str(plan["daily_fixed"]) if plan["daily_fixed"] is not None else None,
         "worked_minutes": total_minutes,
@@ -196,6 +238,60 @@ def compute_statement(store, employee, start: date, end: date, pay_period=None) 
         "notice": "勤務・送り・バックに基づく支払集計です。残額 = 支給対象額 − 渡した額（日払い・締め払いなど）− 源泉所得税 − その他控除。"
                   "ホステス報酬の源泉所得税は日払いのお渡し時に計算した額を表示します。給与の所得税・社会保険・割増賃金などの法定控除は含みません。",
     }
+
+
+def statement_days(store, employee, start: date, end: date) -> dict:
+    """
+    支払集計の日ごとの内訳（その日の報酬・渡した額と、期間の初日からの累計・残り）。合計は compute_statement と一致する。
+      報酬 = その営業日の時給分＋送り＋確定バック。渡した額 = その日に数える支払い（payment_counted_on。締め払いは対象期間の最終日）。
+      残り = 報酬の累計 − 精算済みの累計（渡した額＋源泉所得税＋その他控除）。
+    何もなかった日は出さない。
+    """
+    stmt = compute_statement(store, employee, start, end)
+    days: dict[date, dict] = {}
+
+    def row(d: date) -> dict:
+        return days.setdefault(d, {"minutes": 0, "wage": ZERO, "send_count": 0, "send": ZERO, "back": ZERO, "paid": ZERO, "withheld": ZERO,
+                                   "deducted": ZERO, "payments": []})
+
+    for s in stmt["shifts"]:
+        r = row(date.fromisoformat(s["business_date"]))
+        r["minutes"] += s["minutes"]
+        r["wage"] += D(s["amount"])
+        r["send_count"] += s["send_count"]
+        r["send"] += D(s["send_amount"])
+    backs = (
+        BackEntry.objects.filter(store=store, employee=employee, business_date__gte=start, business_date__lte=end, status=BackEntryStatus.CONFIRMED)
+        .values("business_date").annotate(s=Sum("amount"))
+    )
+    for b in backs:
+        row(b["business_date"])["back"] += b["s"] or ZERO
+    for p in _payments_qs(store, employee, start, end).order_by("paid_at"):
+        r = row(payment_counted_on(p))
+        r["paid"] += p.amount
+        r["withheld"] += p.withholding_amount
+        r["deducted"] += p.deduction_amount
+        r["payments"].append({
+            "id": p.id, "kind": p.kind, "kind_label": p.get_kind_display(), "method": p.method, "amount": str(p.amount),
+            "withholding_amount": str(p.withholding_amount), "deduction_amount": str(p.deduction_amount),
+            # 実際に渡した営業日（締め払いは対象期間の最終日に数えるので、数える日と違うことがある）
+            "paid_on": p.business_date.isoformat(), "paid_at": p.paid_at.isoformat(), "note": p.note,
+        })
+    out = []
+    cum_gross = ZERO
+    cum_settled = ZERO
+    for d in sorted(days):
+        r = days[d]
+        gross = r["wage"] + r["send"] + r["back"]
+        cum_gross += gross
+        cum_settled += r["paid"] + r["withheld"] + r["deducted"]
+        out.append({
+            "date": d.isoformat(), "worked_minutes": r["minutes"], "wage_amount": str(r["wage"]), "send_count": r["send_count"],
+            "send_amount": str(r["send"]), "back_amount": str(r["back"]), "gross_amount": str(gross), "cumulative_gross": str(cum_gross),
+            "paid_amount": str(r["paid"]), "withheld_amount": str(r["withheld"]), "deducted_amount": str(r["deducted"]),
+            "balance_amount": str(cum_gross - cum_settled), "payments": r["payments"],
+        })
+    return {"statement": stmt, "days": out}
 
 
 def accrued_for_month(store, employee, month_start: date, month_end: date) -> Decimal:
@@ -237,6 +333,9 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
       源泉所得税を差し引かない店舗では、締めに回す額 = その日の報酬 − 渡した額 − その他控除 とぴったり一致する。
     月払いの人（契約の支払方法が月払い）: 退勤後の status は monthly（今日渡す額 0・締めに回す額 = その日の報酬の未精算分）。
       お渡し待ちに数えず、レジ締めの「未渡し」にも出さない。
+    その日に額を決める日払いの人（店舗設定 daily_pay_custom）: 退勤後の status は custom（pay_plan = daily_custom）。
+      お渡し待ちに数えず、レジ締めの「未渡し」にも出さない。渡せる額は月の残り（custom_pay.state）で決まり、ここでは出さない
+      （tax は None）。paid_amount・payments はその営業日に渡した分（work_date = 渡した営業日で記録する）。
     """
     shifts = list(
         Shift.objects.filter(store=store, employee=employee, business_date=work_date).prefetch_related("breaks").order_by("clock_in")
@@ -281,8 +380,9 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
     settled = paid + withheld + deducted
     gross = wage_total + send_total + back_confirmed
     remaining_gross = gross - settled
-    plan = pay_plan(employee, work_date)
+    plan = pay_plan(employee, work_date, store)
     monthly = plan["monthly"]
+    custom = plan["custom"]
     if working:
         status = "working"
     elif not shifts and back_confirmed == 0 and paid == 0:
@@ -291,6 +391,8 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
         status = "monthly"  # 月払い: 日払いでは渡さない（締めで渡す）
     elif missing_wage:
         status = "missing_wage"
+    elif custom:
+        status = "custom"  # その日に額を決める日払い: 渡しても渡さなくてもよい（お渡し待ちにしない）
     elif remaining_gross <= 0:
         status = "paid" if paid > 0 else "nothing"
     elif paid > 0:
@@ -305,15 +407,17 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
         from apps.accounting.services import payout_tax_preview
 
         items = compensation.daily_items(store, employee, work_date, wage_total, send_amount=send_total)
-        tax = payout_tax_preview(store, employee, work_date, items=items, gross_day=gross, remaining_gross=remaining_gross,
-                                 deducted=compensation.deducted_by_code([{"deduction_items": p.deduction_items} for p in payments]),
-                                 selected=selected_deductions)
-        if remaining_gross > 0:
-            remaining = D(tax["net_amount"])
+        if not custom:
+            # その日に額を決める日払いは、その日の分ではなく月の残りで計算する（custom_pay）ので、ここでは源泉・控除を出さない
+            tax = payout_tax_preview(store, employee, work_date, items=items, gross_day=gross, remaining_gross=remaining_gross,
+                                     deducted=compensation.deducted_by_code([{"deduction_items": p.deduction_items} for p in payments]),
+                                     selected=selected_deductions)
+            if remaining_gross > 0:
+                remaining = D(tax["net_amount"])
     # 日払い＋締め払い: 今日渡すのは固定額まで。残りは締めに回す
     fixed = plan["daily_fixed"]
     fixed_left = max(fixed - paid, ZERO) if fixed is not None else None
-    if monthly:
+    if monthly or custom:
         daily_due = ZERO
     elif fixed is not None and remaining > 0:
         daily_due = min(fixed_left, remaining)
@@ -346,7 +450,7 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
         "settled_amount": str(settled),
         "remaining_gross": str(remaining_gross),
         "remaining_amount": str(remaining),
-        "pay_plan": "monthly" if monthly else "daily_settlement" if fixed is not None else "daily",
+        "pay_plan": plan["kind"],
         "payment_method_label": plan["label"],
         "daily_fixed_amount": str(fixed) if fixed is not None else None,
         "daily_fixed_remaining": str(fixed_left) if fixed_left is not None else None,

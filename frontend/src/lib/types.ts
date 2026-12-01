@@ -128,6 +128,8 @@ export type StoreSettings = {
   withholding_enabled: boolean;
   /** お渡しのときにチェックして差し引く控除（報酬総額の%） */
   payout_deductions: PayoutDeductionItem[];
+  /** 日払いの額をその日に決める（渡さない日があってもよい。月の残りは月末に締めて翌月に渡す）。既定はオフ = その日の全額を渡す */
+  daily_pay_custom: boolean;
   /** 会計取消の 4 桁の暗証番号が設定済みか（番号そのものは返らない） */
   void_pin_set?: boolean;
   /** タブレットからの会計の取消を履歴に残す会社か（見るだけ。NOXIA 側が会社ごとに決める） */
@@ -536,8 +538,8 @@ export type DailyPayout = {
   employee_id: number;
   employee_name: string;
   work_date: string;
-  /** monthly: 月払いの人（日払いでは渡さず、月末締めで渡す） */
-  status: "working" | "ready" | "partial" | "paid" | "nothing" | "missing_wage" | "absent" | "monthly";
+  /** monthly: 月払いの人（日払いでは渡さず、月末締めで渡す）。custom: その日に額を決める日払いの人（お渡し待ちにしない） */
+  status: "working" | "ready" | "partial" | "paid" | "nothing" | "missing_wage" | "absent" | "monthly" | "custom";
   working: boolean;
   on_break: boolean;
   open_shift_id: number | null;
@@ -560,8 +562,13 @@ export type DailyPayout = {
   remaining_gross: Money;
   /** いま全部渡すときの額（源泉所得税・その他控除を引いた後） */
   remaining_amount: Money;
-  /** daily_settlement: 日払い＋締め払い（1日の日払いは固定額まで、残りは締め）。daily: その日の全額を渡す。monthly: 月払い（日払いでは渡さない） */
-  pay_plan: "daily" | "daily_settlement" | "monthly";
+  /**
+   * daily_settlement: 日払い＋締め払い（1日の日払いは固定額まで、残りは締め）。daily: その日の全額を渡す。monthly: 月払い（日払いでは渡さない）。
+   * daily_custom: その日に額を決める日払い（店舗設定。月の残りの範囲で渡し、月末の残りは翌月に締め払い）
+   */
+  pay_plan: "daily" | "daily_settlement" | "daily_custom" | "monthly";
+  /** その日に額を決める日払いの人だけ: 今月の累計・渡した額・残り（いま渡せる上限） */
+  month?: CustomPayMonth;
   payment_method_label: string;
   /** 日払い＋締め払いの人の 1日の日払いの額 */
   daily_fixed_amount: Money | null;
@@ -620,9 +627,40 @@ export type PayoutTax = {
   net_without_options: Money;
 };
 
+/** その日に額を決める日払い: その月（1 日〜その営業日）の累計・渡した額・残り（サーバー計算） */
+export type CustomPayMonth = {
+  period_start: string;
+  period_end: string;
+  worked_days: number;
+  /** 今月の報酬の累計 */
+  gross_amount: Money;
+  /** 今月渡した額 */
+  paid_amount: Money;
+  withheld_amount: Money;
+  deducted_amount: Money;
+  /** 残り（控除・源泉所得税を引く前） */
+  balance_amount: Money;
+  missing_wage_setting: boolean;
+  /** いま全部渡すときに引く控除 */
+  deductions: PayoutDeductionRow[];
+  deduction_options: PayoutDeductionOption[];
+  other_deduction_amount: Money;
+  withholding_amount: Money;
+  withholding_status: string;
+  category: string;
+  /** いま渡せる上限（残りから控除・源泉所得税を引いた額） */
+  available_amount: Money;
+  /** 先月の残り（「支払集計・締め払い」で渡す分）。一覧のときだけ付く */
+  previous: { period_start: string; period_end: string; gross_amount: Money; balance_amount: Money } | null;
+};
+
 export type DailyPayoutList = {
   work_date: string;
   rows: DailyPayout[];
+  /** 店舗設定「日払いの額をその日に決める」 */
+  daily_pay_custom: boolean;
+  /** その日に額を決める日払いの人の合計（available: 今月の残り、previous_*: 先月の残りがある人数と合計） */
+  custom_totals: { count: number; available: Money; previous_count: number; previous_balance: Money };
   totals: { gross: Money; paid: Money; withheld: Money; deducted: Money; remaining: Money; carry: Money; unpaid_count: number; working_count: number; tax_review_count: number };
   withholding_enabled: boolean;
   notice: string;

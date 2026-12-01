@@ -309,6 +309,16 @@ function PayoutSection({ f, set, canEdit, canDecideTax }: { f: StoreSettings; se
       <p className="text-sm" style={{ color: "var(--color-muted)" }}>
         オフの間は、お渡しのときに源泉所得税を計算・差し引きせず、報酬をそのまま渡します（税務区分の確認待ちの表示も出ません）。オンにすると、それ以降のお渡しから「キャスト契約・税務区分」の設定に従って差し引きます。
       </p>
+      {canEdit ? (
+        <Toggle checked={f.daily_pay_custom} onChange={(v) => set({ daily_pay_custom: v })} label="日払いの額を、その日に決める（残りは月末に締めて翌月に渡す）" />
+      ) : (
+        <div className="card-2">日払いの額: {f.daily_pay_custom ? "その日に決める（残りは月末締め）" : "その日の全額を渡す"}</div>
+      )}
+      <p className="text-sm" style={{ color: "var(--color-muted)" }}>
+        オフ（これまでどおり）は、退勤した人にその日の報酬の全額を渡します。オンにすると、「給与・支払い」の「本日のお渡し」で、その日に渡す額を入れて渡します。
+        渡さない日があってもかまいません（お渡し待ち・レジ締めの「未渡し」に出ません）。渡せるのは今月の残り（報酬の累計 − 渡した額）までで、数日分をまとめて渡すこともできます。
+        月末の残りは、翌月に「支払集計・締め払い」で期間を「先月」にして渡します。キャスト契約で「月払い」「日払い＋締め払い（1日の額を決める）」にしている人は、契約のままです。
+      </p>
       <div className="flex items-center gap-2 pt-2">
         <h3 className="font-semibold">お渡しのときに引く控除</h3>
         {canEdit && items.length < 10 && (

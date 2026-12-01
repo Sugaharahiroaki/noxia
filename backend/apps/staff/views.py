@@ -23,7 +23,7 @@ from apps.core.permissions import (
     CAP_EMPLOYEES_VIEW, CAP_PAYROLL_PAY, CAP_PAYROLL_VIEW_ALL, CAP_PAYROLL_VIEW_SELF, CAP_WAGES_EDIT, CAP_WAGES_VIEW, StoreCaps,
 )
 
-from . import payroll
+from . import custom_pay, payroll
 from .models import (
     BackEntry, BackRule, Employee, EmployeePayment, EmployeeStoreAssignment, PayPeriod, Shift, ShiftBreak, ShiftCorrection, WageSetting,
 )
@@ -782,6 +782,28 @@ class StatementsView(APIView):
         return Response([payroll.compute_statement(request.store, emp, f, t) for emp in qs])
 
 
+class StatementDaysView(APIView):
+    """
+    支払集計の日ごとの内訳（GET ?employee=&from=&to=）: その日の報酬・渡した額と、累計・残り。
+    その日に額を決める日払いの店舗で「いつ・いくら渡して、いくら残っているか」を PC で確かめるために使う。
+    """
+
+    def get_permissions(self):
+        return [StoreCaps(CAP_PAYROLL_VIEW_ALL)]
+
+    def get(self, request):
+        emp = _get_employee(request, request.query_params.get("employee"))
+        f = parse_date(request.query_params.get("from") or "")
+        t = parse_date(request.query_params.get("to") or "")
+        if not f or not t:
+            raise ApiError("validation_error", "期間（from, to）を指定してください。")
+        if t < f:
+            raise ApiError("validation_error", "終了日は開始日以降にしてください。")
+        if (t - f).days > 92:
+            raise ApiError("validation_error", "日ごとの内訳は 3 か月以内の期間で指定してください。")
+        return Response(payroll.statement_days(request.store, emp, f, t))
+
+
 class PayPeriodsView(APIView):
     def get_permissions(self):
         return [StoreCaps(CAP_PAYROLL_VIEW_ALL, write_caps=(CAP_PAYROLL_PAY,))]
@@ -854,8 +876,14 @@ class DailyPayoutsView(APIView):
     def get(self, request):
         work_date = _payout_date(request)
         include_rate = CAP_WAGES_VIEW in request.store_access.caps
-        rows = [payroll.daily_payout(request.store, e, work_date, include_rate=include_rate) for e in payroll.daily_payout_employees(request.store, work_date)]
-        order = {"working": 0, "ready": 1, "partial": 1, "missing_wage": 2, "paid": 3, "nothing": 4, "monthly": 4, "absent": 5}
+        employees = payroll.daily_payout_employees(request.store, work_date)
+        rows = [payroll.daily_payout(request.store, e, work_date, include_rate=include_rate) for e in employees]
+        # その日に額を決める日払いの人: 月の累計・渡した額・残り（いま渡せる上限）と、先月の残りを付ける
+        by_id = {e.id: e for e in employees}
+        custom_rows = [r for r in rows if r["pay_plan"] == "daily_custom"]
+        for r in custom_rows:
+            r["month"] = custom_pay.state(request.store, by_id[r["employee_id"]], work_date)
+        order = {"working": 0, "ready": 1, "partial": 1, "custom": 1, "missing_wage": 2, "paid": 3, "nothing": 4, "monthly": 4, "absent": 5}
         rows.sort(key=lambda r: (order.get(r["status"], 9), r["employee_name"]))
         due = [r for r in rows if r["status"] in ("ready", "partial")]
         # お渡し合計・お渡し済みは日払いの人だけ（月払いの人は締めで渡すので、今日のお渡しに数えない）
@@ -863,9 +891,21 @@ class DailyPayoutsView(APIView):
         from apps.accounting.compensation import withholding_enabled
 
         withholding = withholding_enabled(request.store)
+        custom = payroll.custom_daily_pay(request.store)
+        previous = [D(r["month"]["previous"]["balance_amount"]) for r in custom_rows if D(r["month"]["previous"]["balance_amount"]) > 0]
         return Response({
             "work_date": work_date.isoformat(),
             "rows": rows,
+            # 店舗設定「日払いの額をその日に決める」
+            "daily_pay_custom": custom,
+            "custom_totals": {
+                "count": len(custom_rows),
+                # 今月の残り（いま渡せる上限）の合計
+                "available": str(sum((D(r["month"]["available_amount"]) for r in custom_rows), ZERO)),
+                # 先月の残り（締め払いで渡す分）がある人数と合計
+                "previous_count": len(previous),
+                "previous_balance": str(sum(previous, ZERO)),
+            },
             "totals": {
                 "gross": str(sum((D(r["gross_amount"]) for r in daily_rows), ZERO)),
                 "paid": str(sum((D(r["paid_amount"]) for r in daily_rows), ZERO)),
@@ -881,6 +921,9 @@ class DailyPayoutsView(APIView):
             },
             "withholding_enabled": withholding,
             "notice": "報酬は時給×勤務時間（休憩除く）＋その日の確定バックです。" + (
+                "日払いは、今月の残りの範囲でその日に決めた額を渡します（渡さない日があってもかまいません）。月末の残りは翌月に「支払集計・締め払い」で渡します。"
+                if custom else ""
+            ) + (
                 "ホステス報酬と確認済みの人は源泉所得税を差し引いて渡します（預り金として記録）。" if withholding else "源泉所得税は差し引いていません（店舗設定）。"
             ),
         })
@@ -917,6 +960,8 @@ class DailyPayoutPayView(APIView):
             raise ApiError("still_working", f"{emp.display_name}さんはまだ退勤していません。退勤してから渡してください。", status=409)
         if info["pay_plan"] == "monthly":
             raise ApiError("monthly_pay", f"{emp.display_name}さんは月払いです。日払いでは渡しません（月末締めで「支払集計・締め払い」から渡します）。", status=409)
+        if info["pay_plan"] == "daily_custom":
+            raise ApiError("custom_pay", f"{emp.display_name}さんの日払いは、その日に決めた額で渡します。「日払いを渡す」から金額を入れてください。", status=409)
         if info["missing_wage_setting"]:
             raise ApiError("missing_wage", f"{emp.display_name}さんの時給が未設定です。「従業員管理」で時給を設定してください。", status=409)
         remaining = D(info["remaining_amount"])
@@ -978,6 +1023,97 @@ class DailyPayoutPayView(APIView):
         }, status=201)
 
 
+def _yen_amount(value, label: str = "金額") -> "Decimal":
+    """円単位の金額（1 円以上の整数）。"""
+    try:
+        amount = D(str(value).strip())
+    except Exception:
+        raise ApiError("validation_error", f"{label}は数字で入力してください。")
+    if not amount.is_finite() or amount != amount.to_integral_value():
+        raise ApiError("validation_error", f"{label}は円単位で入力してください。")
+    if amount <= 0:
+        raise ApiError("validation_error", f"{label}は1円以上で入力してください。")
+    return amount
+
+
+class CustomPayoutView(APIView):
+    """
+    その日に額を決める日払い（店舗設定「日払いの額をその日に決める」の店舗）。
+      GET  ?employee=&deductions=code,code : その月の累計・渡した額・残り（いま渡せる上限）と、チェックした控除での計算
+      POST {employee_id, amount, deductions?, expected_available?, note?} : 月の残りから amount を、いま営業中の営業日のレジの現金で渡す
+    月 = いま営業中の営業日の月（1 日〜その営業日）。先月の残りは「支払集計・締め払い」で渡す（ここでは渡さない）。
+    expected_available（画面に出ていた「いま渡せる上限」）と今の額が違えば拒否し、古い画面での二重払いを防ぐ。
+    """
+
+    def get_permissions(self):
+        return [StoreCaps(CAP_PAYROLL_PAY)]
+
+    def get(self, request):
+        emp = _get_employee(request, request.query_params.get("employee"))
+        on_date = _payout_date(request)
+        if not payroll.pay_plan(emp, on_date, request.store)["custom"]:
+            raise ApiError("not_custom_pay", f"{emp.display_name}さんは「その日に額を決める日払い」の対象ではありません。", status=409)
+        return Response({
+            "employee_id": emp.id,
+            "employee_name": emp.display_name,
+            "work_date": on_date.isoformat(),
+            "month": custom_pay.state(request.store, emp, on_date, selected=_selected_deductions(request.query_params.get("deductions")),
+                                      with_previous=False),
+        })
+
+    @idempotent
+    @transaction.atomic
+    def post(self, request):
+        from apps.accounting import services as accounting
+        from apps.cash.models import CashMovement, CashMovementKind
+        from apps.cash.services import require_open_business_day
+
+        store = request.store
+        emp = Employee.objects.select_for_update().filter(id=request.data.get("employee_id"), company=store.company).first()
+        if emp is None:
+            raise ApiError("validation_error", "従業員が見つかりません。")
+        amount = _yen_amount(request.data.get("amount"))
+        selected = _selected_deductions(request.data.get("deductions"))
+        day = require_open_business_day(store)
+        on_date = day.date
+        if not payroll.pay_plan(emp, on_date, store)["custom"]:
+            raise ApiError("not_custom_pay", f"{emp.display_name}さんは「その日に額を決める日払い」の対象ではありません。", status=409)
+        if Shift.objects.filter(store=store, employee=emp, clock_out__isnull=True).exists():
+            raise ApiError("still_working", f"{emp.display_name}さんはまだ退勤していません。退勤してから渡してください。", status=409)
+        st, available = custom_pay.settle(store, emp, on_date, cash_amount=amount, selected=selected)
+        expected = request.data.get("expected_available")
+        if expected not in (None, "") and D(expected) != available:
+            raise ApiError("amount_changed", f"今月の残りが変わりました（いまは ¥{available:,.0f}）。画面を更新して確認してください。", status=409,
+                           details={"available_amount": str(available)})
+        now = timezone.now()
+        mv = CashMovement.objects.create(
+            store=store, business_day=day, kind=CashMovementKind.DAILY_PAY, amount=st.net, employee=emp,
+            reason=f"日払い {emp.display_name}（{on_date.month}月分・その日に決めた額）"[:200], occurred_at=now, performed_by=request.user,
+        )
+        ep = EmployeePayment.objects.create(
+            employee=emp, store=store, kind="daily", amount=st.net, withholding_amount=st.withholding, deduction_amount=st.other_deduction,
+            deduction_items=st.deduction_rows, method="cash", paid_at=now, business_date=on_date, work_date=on_date, cash_movement=mv,
+            recorded_by=request.user, note=(request.data.get("note") or "")[:200],
+        )
+        rec = accounting.record_withholding(ep, st, work_date=None, user=request.user)
+        audit(request, "payout.daily_custom", target=ep, changes={
+            "employee": emp.display_name, "date": on_date, "amount": st.net, "cash_movement_id": mv.id, "gross": st.gross,
+            "withholding": st.withholding, "other_deduction": st.other_deduction, "deductions": [f"{d['label']} {d['amount']}" for d in st.deduction_rows],
+            "available_before": available, "withholding_status": rec.status if rec else st.status,
+        })
+        return Response({
+            "payment_id": ep.id,
+            "cash_movement_id": mv.id,
+            "withholding_record_id": rec.id if rec else None,
+            "amount": str(st.net),
+            "gross_amount": str(st.gross),
+            "withholding_amount": str(st.withholding),
+            "other_deduction_amount": str(st.other_deduction),
+            "other_deductions": st.deduction_rows,
+            "month": custom_pay.state(store, emp, on_date, with_previous=False),
+        }, status=201)
+
+
 class MyStaffView(APIView):
     """キャスト等が自分の勤怠・成績・バックを確認する。"""
 
@@ -1007,5 +1143,9 @@ class MyStaffView(APIView):
             from apps.cash.services import current_open_day
 
             open_day = current_open_day(request.store)
-            data["today_payout"] = payroll.daily_payout(request.store, emp, open_day.date if open_day else today)
+            on_date = open_day.date if open_day else today
+            data["today_payout"] = payroll.daily_payout(request.store, emp, on_date)
+            if data["today_payout"]["pay_plan"] == "daily_custom":
+                # その日に額を決める日払い: 今月の累計・受け取った額・残り
+                data["today_payout"]["month"] = custom_pay.state(request.store, emp, on_date, with_previous=False)
         return Response(data)

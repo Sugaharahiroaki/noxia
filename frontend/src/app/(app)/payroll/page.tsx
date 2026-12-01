@@ -46,6 +46,8 @@ type Statement = {
   balance_amount: string;
   payment_method: string;
   payment_method_label: string;
+  /** daily_custom: その日に額を決める日払い（店舗設定）。残額がたまり、月末に締めて翌月に渡す */
+  pay_plan: "daily" | "daily_settlement" | "daily_custom" | "monthly";
   /** 月払い（月末締めで渡す人） */
   monthly: boolean;
   daily_fixed_amount: string | null;
@@ -55,6 +57,28 @@ type Statement = {
   send_amount: string;
   shifts: { shift_id: number; business_date: string; minutes: number; hourly_wage: string | null; amount: string; open: boolean; send_count: number; send_amount: string }[];
   notice: string;
+};
+/** 支払集計の日ごとの内訳（/api/staff/statements/days）。金額はサーバーの計算をそのまま出す */
+type StatementDays = {
+  statement: Statement;
+  days: {
+    date: string;
+    worked_minutes: number;
+    wage_amount: string;
+    send_count: number;
+    send_amount: string;
+    back_amount: string;
+    /** その日の報酬（時給分＋送り＋確定バック） */
+    gross_amount: string;
+    /** 期間の初日からの報酬の累計 */
+    cumulative_gross: string;
+    paid_amount: string;
+    withheld_amount: string;
+    deducted_amount: string;
+    /** その日までの残り（累計 − 渡した額 − 源泉 − 控除） */
+    balance_amount: string;
+    payments: { id: number; kind: string; kind_label: string; method: string; amount: string; withholding_amount: string; deduction_amount: string; paid_on: string; paid_at: string; note: string }[];
+  }[];
 };
 /** 締め払いのプレビュー（/api/staff/settlements） */
 type SettlementPreview = {
@@ -224,10 +248,17 @@ function MyTab({ setSave }: { setSave: (s: SaveState) => void }) {
         <DateRangeBar range={range} onChange={setRange} businessDate={bd} />
       </div>
       {d.today_payout && d.today_payout.status !== "absent" && (
-        <div className="card flex flex-wrap items-center gap-4" style={{ borderColor: d.today_payout.status === "paid" ? "var(--color-ok)" : "var(--color-warn)" }}>
+        <div
+          className="card flex flex-wrap items-center gap-4"
+          style={{ borderColor: d.today_payout.status === "paid" ? "var(--color-ok)" : d.today_payout.pay_plan === "daily_custom" ? "var(--color-accent)" : "var(--color-warn)" }}
+        >
           <div>
             <div className="text-lg">
-              {d.today_payout.pay_plan === "monthly" ? "本日の報酬（月払い・月末締めで受け取り）" : "本日のお渡し"}
+              {d.today_payout.pay_plan === "monthly"
+                ? "本日の報酬（月払い・月末締めで受け取り）"
+                : d.today_payout.pay_plan === "daily_custom"
+                  ? "本日の報酬（日払いは受け取るときに額を決めます・残りは月末締め）"
+                  : "本日のお渡し"}
               {d.today_payout.working && "（退勤したら確定）"}
             </div>
             <div className="text-sm num" style={{ color: "var(--color-muted)" }}>
@@ -246,8 +277,15 @@ function MyTab({ setSave }: { setSave: (s: SaveState) => void }) {
                     ? "勤務中"
                     : d.today_payout.status === "monthly"
                       ? "月末締めで受け取り"
-                      : "未受け取り"}
+                      : d.today_payout.pay_plan === "daily_custom"
+                        ? "本日は未受け取り"
+                        : "未受け取り"}
             </div>
+            {d.today_payout.month && (
+              <div className="text-base num" style={{ color: "var(--color-muted)" }}>
+                今月の累計 {yen(d.today_payout.month.gross_amount)} ・ 受け取った額 {yen(d.today_payout.month.paid_amount)} ・ 残り {yen(d.today_payout.month.available_amount)}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -458,6 +496,7 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [payFor, setPayFor] = useState<Statement | null>(null);
+  const [daysFor, setDaysFor] = useState<Statement | null>(null);
 
   // 期間を続けて切り替えたとき、前の期間の集計があとから届いて上書きしないよう、最後に頼んだ集計の結果だけを出す
   const loadSeq = useRef(0);
@@ -499,6 +538,10 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
           <li>
             <strong>月払いの人（月末締め）</strong>: 期間を「先月」にして、支払日に「締め払い」で渡します。店舗設定の控除（厚生費など）を差し引いた額を、レジの現金・振込などで渡せます。
             翌月に払っても先月の分として数えるので、今月の残額には入りません。
+          </li>
+          <li>
+            <strong>その日に額を決める日払いの人</strong>（店舗設定）: その日に決めた額だけ渡すので、渡していない分が「残額」にたまります。「日ごと」を押すと、
+            その日の報酬・累計・渡した額・残りが日付順に見られます。月が替わったら、期間を「先月」にして「締め払い」（レジの現金）で残額を渡してください。
           </li>
         </ul>
         <p className="text-sm" style={{ color: "var(--color-muted)" }}>
@@ -561,7 +604,10 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
                   <td className="font-bold" style={{ color: Number(s.balance_amount) < 0 ? "var(--color-danger)" : undefined }}>
                     {yen(s.balance_amount)}
                   </td>
-                  <td>
+                  <td className="whitespace-nowrap">
+                    <button className="btn btn-sm mr-1" onClick={() => setDaysFor(s)}>
+                      日ごと
+                    </button>
                     {can("payroll.pay") && (
                       <button className={`btn btn-sm ${toInt(s.balance_amount) > 0 ? "btn-primary" : ""}`} onClick={() => setPayFor(s)}>
                         締め払い
@@ -662,6 +708,7 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
           ))}
         </details>
       )}
+      {daysFor && <StatementDaysModal statement={daysFor} onClose={() => setDaysFor(null)} />}
       {payFor && (
         <PaymentModal
           statement={payFor}
@@ -675,6 +722,102 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
         />
       )}
     </div>
+  );
+}
+
+const PAY_METHOD_LABELS: Record<string, string> = { cash: "レジの現金", bank: "振込", other: "現金（レジ以外）" };
+
+/**
+ * 日ごとの内訳: その日の報酬・累計・渡した額・残りを日付順に出す（その日に額を決める日払いの人の「いつ・いくら渡したか」を確かめる）。
+ * 金額はサーバーの計算（/api/staff/statements/days）をそのまま出す。
+ */
+function StatementDaysModal({ statement, onClose }: { statement: Statement; onClose: () => void }) {
+  const q = useLoad<StatementDays>(`/api/staff/statements/days?employee=${statement.employee_id}&from=${statement.start_date}&to=${statement.end_date}`);
+  const st = q.data?.statement;
+  return (
+    <Modal
+      title={`${statement.employee_name} の日ごとの内訳（${fmtDate(statement.start_date)}〜${fmtDate(statement.end_date)}）`}
+      wide
+      onClose={onClose}
+      footer={
+        <button className="btn btn-lg" onClick={onClose}>
+          閉じる
+        </button>
+      }
+    >
+      <ErrorBox error={q.error} onRetry={() => q.reload(false)} />
+      {q.loading && <Spinner />}
+      {q.data && st && (
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+            <Stat label="報酬の累計" value={yen(st.gross_amount)} sub={`${st.worked_days}日・${fmtMinutes(st.worked_minutes)}`} />
+            <Stat label="渡した額" value={yen(st.paid_amount)} sub={toInt(st.withheld_amount) + toInt(st.deducted_amount) > 0 ? `源泉・控除 ${yen(toInt(st.withheld_amount) + toInt(st.deducted_amount))}` : undefined} />
+            <Stat label="残り" value={yen(st.balance_amount)} accent={toInt(st.balance_amount) > 0 ? "warn" : undefined} />
+            <Stat label="支払方法" value={<span className="text-base">{st.payment_method_label}</span>} />
+          </div>
+          {q.data.days.length === 0 ? (
+            <Empty>この期間の勤務・支払いはありません</Empty>
+          ) : (
+            <div className="scroll-x">
+              <table className="table num">
+                <thead>
+                  <tr>
+                    <th>営業日</th>
+                    <th>勤務</th>
+                    <th>その日の報酬</th>
+                    <th>累計</th>
+                    <th>渡した額</th>
+                    <th>残り</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {q.data.days.map((d) => (
+                    <tr key={d.date}>
+                      <td>{fmtDate(d.date)}</td>
+                      <td>{d.worked_minutes > 0 ? fmtMinutes(d.worked_minutes) : "—"}</td>
+                      <td>
+                        {yen(d.gross_amount)}
+                        {toInt(d.gross_amount) !== 0 && (
+                          <div className="text-xs" style={{ color: "var(--color-muted)" }}>
+                            時給分 {yen(d.wage_amount)}
+                            {toInt(d.send_amount) > 0 && ` ・ 送り ${d.send_count}件 ${yen(d.send_amount)}`}
+                            {toInt(d.back_amount) !== 0 && ` ・ バック ${yen(d.back_amount)}`}
+                          </div>
+                        )}
+                      </td>
+                      <td>{yen(d.cumulative_gross)}</td>
+                      <td>
+                        {d.payments.length === 0 ? (
+                          "—"
+                        ) : (
+                          <>
+                            <span className="font-semibold">{yen(d.paid_amount)}</span>
+                            {d.payments.map((p) => (
+                              <div key={p.id} className="text-xs" style={{ color: "var(--color-muted)" }}>
+                                {p.kind_label} {yen(p.amount)}（{PAY_METHOD_LABELS[p.method] ?? p.method}
+                                {p.paid_on !== d.date && `・${fmtDate(p.paid_on)} に渡した`}）
+                                {toInt(p.withholding_amount) > 0 && ` 源泉 ${yen(p.withholding_amount)}`}
+                                {toInt(p.deduction_amount) > 0 && ` 控除 ${yen(p.deduction_amount)}`}
+                              </div>
+                            ))}
+                          </>
+                        )}
+                      </td>
+                      <td className="font-bold" style={{ color: Number(d.balance_amount) < 0 ? "var(--color-danger)" : undefined }}>
+                        {yen(d.balance_amount)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <p className="text-sm" style={{ color: "var(--color-muted)" }}>
+            残り = 報酬の累計 − 渡した額 − 源泉所得税 − その他控除。締め払いは、払った日ではなく対象期間の最終日の行に入ります。
+          </p>
+        </div>
+      )}
+    </Modal>
   );
 }
 

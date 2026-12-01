@@ -24,7 +24,10 @@ urlpatterns = [
     path("staff/payments", views.EmployeePaymentsView.as_view()),
     path("staff/daily-payouts", views.DailyPayoutsView.as_view()),
     path("staff/daily-payouts/pay", views.DailyPayoutPayView.as_view()),
+    # その日に額を決める日払い（店舗設定 daily_pay_custom）
+    path("staff/daily-payouts/custom", views.CustomPayoutView.as_view()),
     path("staff/statements", views.StatementsView.as_view()),
+    path("staff/statements/days", views.StatementDaysView.as_view()),
     path("staff/settlements", views.SettlementView.as_view()),
     path("staff/settlements/pay", views.SettlementPayView.as_view()),
     path("staff/pay-periods", views.PayPeriodsView.as_view()),

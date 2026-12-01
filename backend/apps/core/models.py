@@ -215,6 +215,10 @@ class StoreSettings(TimestampedModel):
     withholding_enabled = models.BooleanField("日払いで源泉所得税を差し引く", default=False)
     # お渡しのときにチェックして差し引く控除（備品代など）。[{"code","label","percent","default_on"}]、報酬総額の%
     payout_deductions = models.JSONField("日払いの控除項目", default=list, blank=True)
+    # True の店舗は、日払いをその日の全額ではなく「その日に決めた額」で渡す（渡さない日があってもよい）。
+    # その月の報酬の累計 − 渡した額 = 残り。月末の残りは翌月に締め払いで渡す（apps/staff/custom_pay.py）。
+    # 契約で月払い・1 日の日払いの額を決めている人は契約のまま
+    daily_pay_custom = models.BooleanField("日払いの額をその日に決める（残りは月末締め・翌月払い）", default=False)
 
     # 領収書・経費登録（店舗タブレット）
     receipt_capture_enabled = models.BooleanField("店舗タブレットで領収書を登録できる", default=True)
