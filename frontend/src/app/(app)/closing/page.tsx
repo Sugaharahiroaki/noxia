@@ -436,7 +436,7 @@ function DayPanel({ day, onMovement, onClose, onReload, onDeposit, onRevise, onR
   );
 }
 
-/** 精算伝票の印刷（プリンターで精算伝票を出す設定のときだけ）。締め前に出すと「締め前」と印字される */
+/** レジ締め伝票（営業日の集計）の印刷（プリンターで出す設定のときだけ）。締め前に出すと「締め前」と印字される */
 function ClosingPrint({ day }: { day: BusinessDay }) {
   const printer = usePrinter();
   const [open, setOpen] = useState(false);
@@ -444,9 +444,9 @@ function ClosingPrint({ day }: { day: BusinessDay }) {
   return (
     <>
       <button className="btn btn-lg ml-auto" onClick={() => setOpen(true)} data-testid="print-closing">
-        🖨 精算伝票{day.status === "closed" ? "" : "（締め前）"}
+        🖨 レジ締め伝票{day.status === "closed" ? "" : "（締め前）"}
       </button>
-      {open && <PrintDialog title={day.status === "closed" ? "精算伝票" : "精算伝票（締め前）"} path={`/api/cash/days/${day.id}/print/closing`} onClose={() => setOpen(false)} />}
+      {open && <PrintDialog title={day.status === "closed" ? "レジ締め伝票" : "レジ締め伝票（締め前）"} path={`/api/cash/days/${day.id}/print/closing`} onClose={() => setOpen(false)} />}
     </>
   );
 }

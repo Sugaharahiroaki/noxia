@@ -231,7 +231,7 @@ class RyoshushoPrintView(APIView):
 
 
 class ClosingPrintView(APIView):
-    """精算伝票（営業日の集計。締め前に出すと「締め前」と印字）。"""
+    """レジ締め伝票（営業日の集計。締め前に出すと「締め前」と印字）。"""
 
     def get_permissions(self):
         return [StoreCaps(CAP_CLOSING)]

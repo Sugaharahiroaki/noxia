@@ -27,13 +27,13 @@ class PrinterConfig(TimestampedModel):
     connection = models.CharField(max_length=30, choices=PrinterConnection.choices, default=PrinterConnection.TM_PRINT_ASSISTANT)
     paper_width = models.PositiveSmallIntegerField("用紙の幅(mm)", default=80)  # 80 / 58
 
-    # このプリンターから出すもの（会計の前: 会計伝票・精算伝票・概算伝票 ／ 会計のあと: レシート・領収書 ／ レジ締め: 精算伝票（締め））
+    # このプリンターから出すもの（会計の前: 会計伝票・精算伝票・概算伝票 ／ 会計のあと: 精算伝票（入金内訳つき）・領収書 ／ レジ締め: レジ締め伝票）
     print_bill = models.BooleanField("会計伝票（会計の前・合計だけ）", default=True)
     print_statement = models.BooleanField("精算伝票（会計の前・明細つき）", default=True)
     print_estimate = models.BooleanField("概算伝票（いま／延長したら）", default=True)
-    print_receipt = models.BooleanField("レシート（会計のあと）", default=True)
+    print_receipt = models.BooleanField("精算伝票（会計のあと・入金内訳つき）", default=True)
     print_ryoshusho = models.BooleanField("領収書", default=True)
-    print_closing = models.BooleanField("精算伝票（締め）", default=True)
+    print_closing = models.BooleanField("レジ締め伝票", default=True)
 
     # レシート・領収書に載せる店の情報（空の店名は店舗名を使う）
     shop_name = models.CharField("印字する店名", max_length=60, blank=True)

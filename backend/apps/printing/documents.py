@@ -2,7 +2,7 @@
 伝票の中身。
 - 会計の前（営業中の伝票）: 会計伝票（かんたん）・精算伝票（明細つき）・概算伝票（いま／延長したら）
 - 会計のあと: 精算伝票（入金内訳つき。これまでの「レシート」）・領収書
-- レジ締め: 精算伝票（締め）
+- レジ締め: レジ締め伝票（営業日の集計。2026-12-01 までは「精算伝票（締め）」と呼んでいた）
 - テスト印刷
 
 金額はここで計算しない。見積（sales.services.quote / estimate_tiers / per_person_amount）、会計の確定値（Checkout の
@@ -518,11 +518,11 @@ def ryoshusho_slip(cfg: PrinterConfig, checkout, *, addressee: str, proviso: str
     return Slip(kind="ryoshusho", title="領収書", columns=cfg.columns(), canvas=c)
 
 
-# --- 精算伝票（締め） ---------------------------------------------------------------
+# --- レジ締め伝票（営業日の集計） ----------------------------------------------------------
 def closing_slip(cfg: PrinterConfig, day, summary: dict) -> Slip:
     closed = day.status == "closed"
-    s = Slip(kind="closing", title="精算伝票", columns=cfg.columns())
-    s.text("精算伝票" if closed else "精算伝票（締め前）", align="center", size=2, bold=True)
+    s = Slip(kind="closing", title="レジ締め伝票", columns=cfg.columns())
+    s.text("レジ締め伝票" if closed else "レジ締め伝票（締め前）", align="center", size=2 if cfg.columns() >= 44 else 1, bold=True)
     s.text(cfg.display_shop_name(), align="center")
     s.text(f"営業日 {_d(day.date)}")
     if closed and day.closed_at:

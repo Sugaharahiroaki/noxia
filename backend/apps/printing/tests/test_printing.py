@@ -1,4 +1,4 @@
-"""レシートプリンター: 会計の前の 3 種類（会計伝票・精算伝票・概算伝票）・レシート・領収書・精算伝票（締め）・設定・別店舗の拒否・印刷データ。"""
+"""レシートプリンター: 会計の前の 3 種類（会計伝票・精算伝票・概算伝票）・会計のあとの精算伝票・領収書・レジ締め伝票・設定・別店舗の拒否・印刷データ。"""
 from __future__ import annotations
 
 import uuid
@@ -494,7 +494,10 @@ class ClosingTests(PrintBase):
         r = self.c.get(f"/api/cash/days/{day.id}/print/closing")
         self.assertEqual(r.status_code, 200, r.content)
         body = texts(r.json()["slip"])
-        self.assertIn("精算伝票（締め前）", body)
+        self.assertIn("レジ締め伝票（締め前）", body)
+        # お客様に出す「精算伝票」とは別の名前にしてある
+        self.assertNotIn("精算伝票", body)
+        self.assertEqual(r.json()["slip"]["title"], "レジ締め伝票")
         self.assertIn("売上合計 ¥5,800", body)
         self.assertIn("会計件数 1件", body)
 

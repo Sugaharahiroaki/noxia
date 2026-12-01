@@ -2,7 +2,7 @@
 
 /**
  * 伝票のプレビューと印刷。
- * 会計の前: 会計伝票（かんたん）・精算伝票（明細つき）・概算伝票（いま／延長したら）。会計のあと: 精算伝票（入金内訳つき）・領収書。レジ締め: 精算伝票（締め）。
+ * 会計の前: 会計伝票（かんたん）・精算伝票（明細つき）・概算伝票（いま／延長したら）。会計のあと: 精算伝票（入金内訳つき）・領収書。レジ締め: レジ締め伝票。
  * 中身と金額はサーバーが作る（画面では計算しない）。印刷はエプソンのアプリ（TM Print Assistant）に渡す。
  * プリンターを使わない店でも、伝票は画面で見せられる。
  * 領収書は横型（紙を横に使う）。サーバーが決めた配置どおりに絵として描き、プリンターへは 90 度回した画像で渡す（lib/slipCanvas）。
@@ -159,7 +159,7 @@ export function PrintButton({ resp, label = "印刷する", className = "btn btn
   );
 }
 
-/** 伝票を読み込んでプレビューと印刷（会計のあとの精算伝票・精算伝票（締め）・テスト印刷） */
+/** 伝票を読み込んでプレビューと印刷（会計のあとの精算伝票・レジ締め伝票・テスト印刷） */
 export function PrintDialog({ title, path, onClose }: { title: string; path: string; onClose: () => void }) {
   const q = useLoad<PrintResponse>(path, [], { refetchOnFocus: false });
   return (

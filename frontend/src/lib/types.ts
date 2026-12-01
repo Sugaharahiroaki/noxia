@@ -861,7 +861,7 @@ export type PrinterConfig = {
   updated_at: string;
 };
 
-/** bill = 会計伝票・statement = 精算伝票・estimate = 概算伝票（この 3 つは会計の前）、receipt = 会計のあとの精算伝票（入金内訳つき。これまでのレシート）、closing = 精算伝票（締め） */
+/** bill = 会計伝票・statement = 精算伝票・estimate = 概算伝票（この 3 つは会計の前）、receipt = 会計のあとの精算伝票（入金内訳つき。これまでのレシート）、closing = レジ締め伝票（営業日の集計） */
 export type SlipKind = "bill" | "statement" | "estimate" | "receipt" | "ryoshusho" | "closing" | "test";
 
 /** 桁をそろえた列の 1 セル。width は等倍の半角の桁数、w / h は横・縦の倍率、underline は文字の下の線 */

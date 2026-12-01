@@ -116,7 +116,7 @@ export function PrinterSettingsTab() {
             <Toggle checked={form.print_estimate} onChange={(v) => !ro && set({ print_estimate: v })} label="概算伝票（いま／延長したら）" />
             <Toggle checked={form.print_receipt} onChange={(v) => !ro && set({ print_receipt: v })} label="精算伝票（会計のあと・入金内訳つき）" />
             <Toggle checked={form.print_ryoshusho} onChange={(v) => !ro && set({ print_ryoshusho: v })} label="領収書" />
-            <Toggle checked={form.print_closing} onChange={(v) => !ro && set({ print_closing: v })} label="精算伝票（締め）" />
+            <Toggle checked={form.print_closing} onChange={(v) => !ro && set({ print_closing: v })} label="レジ締め伝票（営業日の集計）" />
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
