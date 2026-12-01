@@ -842,6 +842,8 @@ export type PrinterConfig = {
   model_name: string;
   connection: "tm_print_assistant";
   paper_width: 80 | 58;
+  print_bill: boolean;
+  print_statement: boolean;
   print_estimate: boolean;
   print_receipt: boolean;
   print_ryoshusho: boolean;
@@ -859,14 +861,39 @@ export type PrinterConfig = {
   updated_at: string;
 };
 
-export type SlipKind = "estimate" | "receipt" | "ryoshusho" | "closing" | "test";
+/** bill = 会計伝票・statement = 精算伝票・estimate = 概算伝票（この 3 つは会計の前）、receipt = レシート（会計のあと）、closing = 精算伝票（締め） */
+export type SlipKind = "bill" | "statement" | "estimate" | "receipt" | "ryoshusho" | "closing" | "test";
 
-export type SlipRow = { kind: "text" | "pair" | "rule" | "feed" | "stamp"; left: string; right: string; align: "left" | "center" | "right"; size: 1 | 2; bold: boolean };
+/** 桁をそろえた列の 1 セル。width は等倍の半角の桁数、w / h は横・縦の倍率、underline は文字の下の線 */
+export type SlipCell = { text: string; width: number; align: "left" | "center" | "right"; w: 1 | 2; h: 1 | 2; bold: boolean; underline: "" | "dashed" | "double" };
 
-export type PrintSlip = { kind: SlipKind; title: string; columns: number; rows: SlipRow[] };
+export type SlipRow = {
+  kind: "text" | "pair" | "cols" | "section" | "rule" | "feed";
+  left: string;
+  right: string;
+  align: "left" | "center" | "right";
+  size: 1 | 2;
+  bold: boolean;
+  /** rule の線: "" = 破線 / solid = 実線 / double = 二重線 */
+  style: "" | "solid" | "double";
+  cells: SlipCell[];
+};
 
-/** 概算伝票の 1 段（minutes = 0 は「いまお会計の場合」）。金額はサーバーの計算そのまま */
-export type EstimateTier = { minutes: number; planned_end_at: string | null; extended_entries: string[]; total: Money; by_method: Partial<Record<RateMethod, Money>> };
+/** 絵として印字する伝票（横型の領収書）の描く命令。座標は 80mm の紙の印字ドット（左上が原点。text の y は文字の下端） */
+export type SlipCanvasOp =
+  | { op: "text"; x: number; y: number; text: string; size: number; weight: number; align: "left" | "center" | "right"; max: number | null }
+  | { op: "line"; x1: number; y1: number; x2: number; y2: number; width: number; dash: number[] }
+  | { op: "rect"; x: number; y: number; w: number; h: number; width: number; dash: number[]; fill: "" | "black" | "white" }
+  | { op: "poly"; points: [number, number][]; fill: "black" | "white" };
+
+/** height = 紙の印字幅（576 ドット）、width = 紙を送る向きの長さ。プリンターへは 90 度回した画像で渡す */
+export type SlipCanvas = { width: number; height: number; ops: SlipCanvasOp[] };
+
+/** canvas があるのは絵の伝票（横型の領収書）。そのときは rows が空で、印刷データ（画像の XML）はブラウザが作る */
+export type PrintSlip = { kind: SlipKind; title: string; columns: number; rows: SlipRow[]; canvas: SlipCanvas | null };
+
+/** 概算伝票の 1 段（minutes = 0 は「現在のお会計」）。金額はサーバーの計算そのまま（per_person = 在席の人数で割ったお一人様の目安） */
+export type EstimateTier = { minutes: number; planned_end_at: string | null; extended_entries: string[]; total: Money; per_person: Money; by_method: Partial<Record<RateMethod, Money>> };
 
 export type PrintResponse = {
   slip: PrintSlip;

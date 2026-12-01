@@ -2,6 +2,8 @@
 
 import { Tx } from "@/lib/terms";
 import { useParams, useRouter } from "next/navigation";
+import { useState } from "react";
+import { VisitSlipsDialog } from "@/components/Printing";
 import { ErrorBox, Spinner } from "@/components/ui";
 import { fmtId } from "@/components/ReportKit";
 import { yen } from "@/lib/format";
@@ -14,13 +16,14 @@ const SET = new Set(["course_set", "extension", "course_change", "charge"]);
 
 /**
  * 明細。「同伴／指名」「セット」「注文」を横に並べる。小計・サービス料・税・合計は API の quote をそのまま出す（画面で計算しない）。
- * 見るだけの画面で、開いても何も変わらない。操作は「戻る」と「会計」。
+ * 見るだけの画面で、開いても何も変わらない。操作は「戻る」「伝票」（会計伝票・精算伝票・概算伝票のプレビューと印刷）「会計」。
  */
 export default function BillPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
   const visitQ = useLoad<Visit>(`/api/visits/${id}`);
   const visit = visitQ.data;
+  const [slipsOpen, setSlipsOpen] = useState(false);
 
   if (visitQ.loading || !visit) return visitQ.error ? <ErrorBox error={visitQ.error} onRetry={() => visitQ.reload(false)} /> : <Spinner label="明細を読み込み中…" />;
 
@@ -78,13 +81,18 @@ export default function BillPage() {
             </div>
           )}
         </div>
-        <button className="btn btn-xl" style={{ minWidth: 130 }} onClick={() => router.replace(`/visits/${visit.id}`)}>
+        <button className="btn btn-xl" style={{ minWidth: 110 }} onClick={() => router.replace(`/visits/${visit.id}`)}>
           戻る
         </button>
-        <button className="btn btn-xl btn-ok" style={{ minWidth: 170 }} disabled={!open || lines.length === 0} onClick={() => router.push(`/visits/${visit.id}/checkout`)}>
+        {/* 明細を見ている場面なので、最初は明細つきの精算伝票を出す */}
+        <button className="btn btn-xl" style={{ minWidth: 110 }} disabled={!open} onClick={() => setSlipsOpen(true)} data-testid="open-slips">
+          伝票
+        </button>
+        <button className="btn btn-xl btn-ok" style={{ minWidth: 150 }} disabled={!open || lines.length === 0} onClick={() => router.push(`/visits/${visit.id}/checkout`)}>
           会計
         </button>
       </div>
+      {slipsOpen && <VisitSlipsDialog visitId={visit.id} tableName={visit.table_name} initial="statement" onClose={() => setSlipsOpen(false)} />}
     </div>
   );
 }

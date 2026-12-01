@@ -5,7 +5,7 @@ iPad の Safari（Web アプリ）は Bluetooth の機器に直接つなげな�
 「Epson TM Print Assistant」に任せる。NOXIA は伝票の中身（ePOS-Print XML）を作り、URL でそのアプリに渡す。
 どのプリンターに出すか（Bluetooth のペアリング・機器の選択）は iPad の設定とそのアプリで行う。
 
-金額はここでは計算しない。会計で確定した値（Checkout）、見積（sales.services.estimate_tiers / quote）、
+金額はここでは計算しない。会計で確定した値（Checkout）、見積（sales.services.estimate_tiers / quote / per_person_amount）、
 締めの集計（cash.services.day_summary）をそのまま印字する。
 """
 from __future__ import annotations
@@ -27,9 +27,11 @@ class PrinterConfig(TimestampedModel):
     connection = models.CharField(max_length=30, choices=PrinterConnection.choices, default=PrinterConnection.TM_PRINT_ASSISTANT)
     paper_width = models.PositiveSmallIntegerField("用紙の幅(mm)", default=80)  # 80 / 58
 
-    # このプリンターから出すもの
+    # このプリンターから出すもの（会計の前: 会計伝票・精算伝票・概算伝票 ／ 会計のあと: レシート・領収書 ／ レジ締め: 精算伝票（締め））
+    print_bill = models.BooleanField("会計伝票（会計の前・合計だけ）", default=True)
+    print_statement = models.BooleanField("精算伝票（会計の前・明細つき）", default=True)
     print_estimate = models.BooleanField("概算伝票（いま／延長したら）", default=True)
-    print_receipt = models.BooleanField("会計伝票（レシート）", default=True)
+    print_receipt = models.BooleanField("レシート（会計のあと）", default=True)
     print_ryoshusho = models.BooleanField("領収書", default=True)
     print_closing = models.BooleanField("精算伝票（締め）", default=True)
 
@@ -44,6 +46,7 @@ class PrinterConfig(TimestampedModel):
 
     # 領収書
     ryoshusho_proviso = models.CharField("但し書きの初期値", max_length=40, default="お飲食代として")
+    # stamp_box_from はいまは使っていない（横型の領収書は、収入印紙を貼る枠をいつも出す。2026-12-01）。値は残してある
     stamp_box_from = models.DecimalField(
         "現金の領収額がこの金額以上なら収入印紙の枠を出す（空 = 出さない）", max_digits=12, decimal_places=0, null=True, blank=True,
     )

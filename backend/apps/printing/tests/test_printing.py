@@ -1,4 +1,4 @@
-"""レシートプリンター: 概算伝票（いま／延長したら）・会計伝票・領収書・精算伝票・設定・別店舗の拒否・印刷データ。"""
+"""レシートプリンター: 会計の前の 3 種類（会計伝票・精算伝票・概算伝票）・レシート・領収書・精算伝票（締め）・設定・別店舗の拒否・印刷データ。"""
 from __future__ import annotations
 
 import uuid
@@ -12,8 +12,9 @@ from apps.cash.models import BusinessDay
 from apps.core.models import AuditLog
 from apps.core.testing import client_for, make_store, standard_fixture
 from apps.printing.models import PrinterConfig
-from apps.printing.slip import Slip, pair_lines, plain_lines, to_epos_xml, width
+from apps.printing.slip import Cell, Slip, pair_lines, plain_lines, to_epos_xml, width
 from apps.sales.models import Checkout, ReceiptIssue
+from apps.sales.services import per_person_amount
 
 
 def key():
@@ -21,7 +22,22 @@ def key():
 
 
 def texts(slip: dict) -> str:
-    return "\n".join(f"{r['left']} {r['right']}".strip() for r in slip["rows"])
+    """伝票の文字（1 行ずつ。列の行はセルの文字を空白でつなぐ。絵の伝票は描く文字を 1 つずつ）。"""
+    out = [op["text"] for op in (slip.get("canvas") or {}).get("ops", []) if op["op"] == "text"]
+    for r in slip["rows"]:
+        if r["kind"] == "cols":
+            out.append(" ".join(c["text"] for c in r["cells"] if c["text"]))
+        else:
+            out.append(f"{r['left']} {r['right']}".strip())
+    return "\n".join(out)
+
+
+def to_slip(d: dict) -> Slip:
+    """API が返した伝票（dict）を Slip に戻す（桁数の確認用）。"""
+    from apps.printing.slip import Row
+
+    rows = [Row(**{**r, "cells": [Cell(**c) for c in r["cells"]]}) for r in d["rows"]]
+    return Slip(kind=d["kind"], title=d["title"], columns=d["columns"], rows=rows)
 
 
 class PrintBase(APITestCase):
@@ -60,12 +76,29 @@ class EstimateTests(PrintBase):
         self.assertEqual(datetime.fromisoformat(tiers[1]["planned_end_at"]) - end0, timedelta(minutes=30))
         self.assertEqual(datetime.fromisoformat(tiers[2]["planned_end_at"]) - end0, timedelta(minutes=60))
         body = texts(r.json()["slip"])
-        self.assertIn("いまお会計の場合", body)
-        self.assertIn("30分 延長した場合", body)
-        self.assertIn("60分 延長した場合", body)
-        self.assertIn("¥9,800", body)
+        for s in ("概算伝票", "現在のお会計", "30分延長", "60分延長", "請求金額 ¥9,800", "入店時刻:", "終了時刻:", "人数: 2名"):
+            self.assertIn(s, body)
+        # お一人様 = 合計 ÷ 在席の人数（サーバーが計算して返す）
+        self.assertEqual([Decimal(t["per_person"]) for t in tiers], [Decimal(2900), Decimal(4900), Decimal(6400)])
+        self.assertIn("お一人様: ¥2,900", body)
         # 見積は何も記録しない
         self.assertEqual(Checkout.objects.count(), 0)
+
+    def test_estimate_slip_shows_designations_and_tags(self):
+        """伝票の下に、指名・同伴などを付けたキャストとタグを出す（[同伴] cast1）。"""
+        from apps.sales.models import Tag
+
+        v = self.open_visit()
+        cast1, cast2 = self.fx.employees["cast1"], self.fx.employees["cast2"]
+        for kind, emp in (("douhan", cast1), ("nomination", cast2)):
+            r = self.c.post(f"/api/visits/{v['id']}/lines", {"kind": kind, "employee_id": emp.id}, format="json", **key())
+            self.assertEqual(r.status_code, 201, r.content)
+        tag = Tag.objects.create(store=self.store, name="ご新規")
+        self.assertEqual(self.c.put(f"/api/visits/{v['id']}/tags", {"tag_ids": [tag.id]}, format="json").status_code, 200)
+        body = texts(self.c.get(f"/api/visits/{v['id']}/print/estimate").json()["slip"])
+        self.assertIn("[同伴] cast1", body)
+        self.assertIn("[本指名] cast2", body)
+        self.assertIn("[ご新規]", body)
 
     def test_extension_tier_equals_total_after_real_extension(self):
         """サービス料・税の計算は会計と同じ（延長したあとの見積と一致する）。"""
@@ -134,6 +167,168 @@ class EstimateTests(PrintBase):
         self.assertEqual(self.c.get(f"/api/visits/{v['id']}/print/estimate").status_code, 409)
 
 
+class BillTests(PrintBase):
+    """会計伝票（会計の前。区切りごとの合計だけ）。"""
+
+    def service(self, rate="20"):
+        st = self.fx.settings
+        st.service_charge_enabled = True
+        st.service_charge_rate = Decimal(rate)
+        st.save()
+
+    def test_bill_shows_section_totals_and_per_person(self):
+        self.service()
+        PrinterConfig.objects.create(store=self.store, enabled=True, shop_name="NOXIA 本店", address1="大阪府テスト市 1-2-3")
+        v = self.open_visit(guests=3, beers=2)  # セット 2,500×3 + ビール 800×2 = 9,100、サービス料 20% = 1,820、合計 10,920
+        r = self.c.get(f"/api/visits/{v['id']}/print/bill")
+        self.assertEqual(r.status_code, 200, r.content)
+        d = r.json()
+        self.assertEqual((d["slip"]["kind"], d["slip"]["title"], d["printable"]), ("bill", "会計伝票", True))
+        body = texts(d["slip"])
+        for s in ("NOXIA 本店", "大阪府テスト市 1-2-3", "会計伝票", "印字 :", "テーブル : 1卓 人数: 3名", "来店 :",
+                  "x  3 ¥7,500", "x  2 ¥1,600", "小計 ¥9,100", "サービス料（20%） ¥1,820", "合計 ¥10,920", "お一人様 ¥3,640"):
+            self.assertIn(s, body)
+        self.assertEqual([r_["left"] for r_ in d["slip"]["rows"] if r_["kind"] == "section"], ["セット", "注文"])
+        # かんたんな伝票なので、明細の名前は出さない
+        self.assertNotIn("ビール", body)
+        # 合計は卓詳細・明細の画面（見積）と同じ金額。見るだけで何も記録しない
+        self.assertEqual(Decimal(self.c.get(f"/api/visits/{v['id']}").json()["quote"]["total"]), Decimal(10920))
+        self.assertEqual(Checkout.objects.count(), 0)
+        self.assertIn("\\10,920", d["epos_xml"])
+
+    def test_per_person_rounds_up_and_uses_present_guests(self):
+        self.assertEqual(per_person_amount(Decimal(10000), 3), Decimal(3334))
+        self.assertEqual(per_person_amount(Decimal(24600), 3), Decimal(8200))
+        self.assertEqual(per_person_amount(Decimal(9000), 0), Decimal(9000))
+        # 途中で 1 人帰った伝票: 在席の人数で割り、来店の人数も出す
+        r = self.c.post("/api/visits", {"table_id": self.fx.tables[1].id, "entries": [{"guest_count": 3, "course_id": self.fx.hourly.id}],
+                                        "guests": [{"entry_index": 0}, {"entry_index": 0}, {"entry_index": 0}]}, format="json", **key())
+        self.assertEqual(r.status_code, 201, r.content)
+        v = r.json()
+        self.assertEqual(self.c.post(f"/api/visits/{v['id']}/guests/{v['guests'][0]['id']}/leave", {}, format="json", **key()).status_code, 200)
+        body = texts(self.c.get(f"/api/visits/{v['id']}/print/bill").json()["slip"])
+        self.assertIn("人数: 2名（来店 3名）", body)
+        self.assertIn("合計 ¥7,500", body)
+        self.assertIn("お一人様 ¥3,750", body)
+
+    def test_discount_tax_excluded_and_method_rates(self):
+        """値引き・税抜の店の消費税・支払方法で金額が変わる店の現金／カードは、見積の値をそのまま並べる。"""
+        st = self.fx.settings
+        st.prices_include_tax = False
+        st.service_charge_enabled = True
+        st.service_charge_rate = Decimal("20")
+        st.service_charge_rate_card = Decimal("25")
+        st.card_fee_rate = Decimal("10")
+        st.save()
+        v = self.open_visit()
+        self.c.post(f"/api/visits/{v['id']}/lines/batch", {"items": [{"kind": "discount", "amount": "800", "reason": "常連"}]}, format="json", **key())
+        q = self.c.get(f"/api/visits/{v['id']}").json()["quote"]
+        for kind in ("bill", "statement"):
+            body = texts(self.c.get(f"/api/visits/{v['id']}/print/{kind}").json()["slip"])
+            for s in (f"小計 ¥{int(Decimal(q['subtotal'])):,}", "値引き -¥800", f"サービス料（標準 20%） ¥{int(Decimal(q['service_charge'])):,}",
+                      f"消費税 ¥{int(Decimal(q['tax_total'])):,}", f"合計 ¥{int(Decimal(q['total'])):,}",
+                      f"現金でのお支払い ¥{int(Decimal(q['by_method']['cash']['total'])):,}",
+                      f"カードでのお支払い ¥{int(Decimal(q['by_method']['card']['total'])):,}", "カード手数料 10% を含みます"):
+                self.assertIn(s, body, kind)
+
+    def test_partial_checkout_lines_are_left_out(self):
+        v = self.open_visit(beers=2)
+        beer = next(ln for ln in self.c.get(f"/api/visits/{v['id']}").json()["lines"] if ln["line_type"] == "product")
+        r = self.c.post(f"/api/visits/{v['id']}/checkouts", {"line_ids": [beer["id"]], "payments": [{"method": "cash", "amount": "1600", "tendered": "2000"}]}, format="json", **key())
+        self.assertEqual(r.status_code, 201, r.content)
+        body = texts(self.c.get(f"/api/visits/{v['id']}/print/bill").json()["slip"])
+        self.assertIn("合計 ¥5,000", body)
+        self.assertIn("会計済みの明細は含みません", body)
+
+    def test_closed_visit_and_printer_flags(self):
+        v = self.open_visit()
+        PrinterConfig.objects.create(store=self.store, enabled=True, print_bill=False)
+        self.assertFalse(self.c.get(f"/api/visits/{v['id']}/print/bill").json()["printable"])
+        self.assertTrue(self.c.get(f"/api/visits/{v['id']}/print/statement").json()["printable"])
+        PrinterConfig.objects.filter(store=self.store).update(print_bill=True, print_statement=False)
+        self.assertTrue(self.c.get(f"/api/visits/{v['id']}/print/bill").json()["printable"])
+        self.assertFalse(self.c.get(f"/api/visits/{v['id']}/print/statement").json()["printable"])
+        # キャスト（ホールの操作の権限なし）には出さない
+        cast = client_for(self.fx.users["cast"], self.store)
+        self.assertEqual(cast.get(f"/api/visits/{v['id']}/print/bill").status_code, 403)
+        self.assertEqual(cast.get(f"/api/visits/{v['id']}/print/statement").status_code, 403)
+        self.checkout(v["id"], [{"method": "cash", "amount": "5800", "tendered": "10000"}])
+        self.assertEqual(self.c.get(f"/api/visits/{v['id']}/print/bill").status_code, 409)
+        self.assertEqual(self.c.get(f"/api/visits/{v['id']}/print/statement").status_code, 409)
+
+
+class StatementTests(PrintBase):
+    """精算伝票（会計の前。誰に何がいくつ付いたかまで出す）。"""
+
+    def add(self, visit_id, **item):
+        r = self.c.post(f"/api/visits/{visit_id}/lines", item, format="json", **key())
+        self.assertEqual(r.status_code, 201, r.content)
+
+    def test_statement_groups_lines_and_shows_casts(self):
+        st = self.fx.settings
+        st.service_charge_enabled = True
+        st.service_charge_rate = Decimal("20")
+        st.save()
+        v = self.open_visit(guests=3, beers=0)  # セット 2,500×3 = 7,500
+        cast1, cast2 = self.fx.employees["cast1"], self.fx.employees["cast2"]
+        drink = self.fx.products["cast_drink"].id  # 1,500
+        self.add(v["id"], kind="product", product_id=drink, quantity=2, back_targets=[{"employee_id": cast1.id}])
+        self.add(v["id"], kind="product", product_id=drink, quantity=3, back_targets=[{"employee_id": cast1.id}])
+        self.add(v["id"], kind="product", product_id=drink, quantity=5, back_targets=[{"employee_id": cast2.id}])
+        self.add(v["id"], kind="product", product_id=drink, quantity=1,
+                 back_targets=[{"employee_id": cast1.id, "share_value": 50}, {"employee_id": cast2.id, "share_value": 50}])
+        self.add(v["id"], kind="product", product_id=self.fx.products["beer"].id, quantity=2)
+        self.add(v["id"], kind="nomination", employee_id=cast1.id)
+        r = self.c.get(f"/api/visits/{v['id']}/print/statement")
+        self.assertEqual(r.status_code, 200, r.content)
+        d = r.json()
+        self.assertEqual((d["slip"]["kind"], d["slip"]["title"]), ("statement", "精算伝票"))
+        self.assertEqual([r_["left"] for r_ in d["slip"]["rows"] if r_["kind"] == "section"], ["セット", "指名・同伴", "注文"])
+        body = texts(d["slip"])
+        # 注文 16,500 + ビール 1,600 + セット 7,500 + 指名 1,000 = 26,600、サービス料 20% = 5,320
+        for s in (
+            f"店舗名 : {self.store.name}", "テーブル : 1卓 人数: 3名",
+            "飲み放題・1時間 @2,500 x  3 ¥7,500",        # セットは 1 人 1 行の明細を 1 行にまとめる
+            "指名料（cast1） @1,000 x  1 ¥1,000",
+            "キャストドリンク @1,500", "cast1 x  5 ¥7,500", "cast2 x  5 ¥7,500", "cast1・cast2 x  1 ¥1,500",  # 誰にいくつ・いくら
+            "ビール @800 x  2 ¥1,600",                   # キャストを付けていない商品は 1 行
+            "x 13 ¥18,100",                              # 注文の合計
+            "小計 ¥26,600", "サービス料（20%） ¥5,320", "合計 ¥31,920", "(10%対象 ¥31,920)", "(内消費税 ¥2,901)",
+        ):
+            self.assertIn(s, body)
+        self.assertNotIn("お一人様", body)
+        self.assertEqual(Decimal(self.c.get(f"/api/visits/{v['id']}").json()["quote"]["total"]), Decimal(31920))
+        self.assertEqual(Checkout.objects.count(), 0)
+
+    def test_cast_and_no_cast_in_same_product(self):
+        v = self.open_visit(beers=1)
+        self.add(v["id"], kind="product", product_id=self.fx.products["beer"].id, quantity=2, back_targets=[{"employee_id": self.fx.employees["cast1"].id}])
+        body = texts(self.c.get(f"/api/visits/{v['id']}/print/statement").json()["slip"])
+        self.assertIn("ビール @800", body)
+        self.assertIn("（指定なし） x  1 ¥800", body)
+        self.assertIn("cast1 x  2 ¥1,600", body)
+
+    def test_all_three_fit_both_paper_widths(self):
+        """80mm（48 桁）・58mm（35 桁）のどちらでも、どの行も紙の幅からはみ出さない。"""
+        v = self.open_visit(guests=3, beers=2)
+        cast1 = self.fx.employees["cast1"]
+        self.add(v["id"], kind="product", product_id=self.fx.products["champagne"].id, quantity=12, back_targets=[{"employee_id": cast1.id}])
+        self.add(v["id"], kind="douhan", employee_id=cast1.id)
+        for paper, columns in ((80, 48), (58, 35)):
+            PrinterConfig.objects.update_or_create(store=self.store, defaults={"enabled": True, "paper_width": paper})
+            for kind in ("bill", "statement", "estimate"):
+                d = self.c.get(f"/api/visits/{v['id']}/print/{kind}").json()
+                self.assertEqual(d["slip"]["columns"], columns)
+                slip = to_slip(d["slip"])
+                # 倍角の行（題・合計）は半分の桁で数える
+                for row, lines in ((r_, plain_lines(Slip(kind="t", title="t", columns=columns, rows=[r_]))) for r_ in slip.rows):
+                    limit = columns // (2 if row.size == 2 else 1)
+                    self.assertTrue(all(width(ln) <= limit for ln in lines), (kind, paper, lines))
+                for row in slip.rows:
+                    if row.kind == "cols":
+                        self.assertLessEqual(sum(c.width for c in row.cells), columns, (kind, paper, row))
+
+
 class ReceiptTests(PrintBase):
     def test_receipt_prints_confirmed_amounts(self):
         PrinterConfig.objects.create(store=self.store, enabled=True, shop_name="NOXIA 本店", phone="06-0000-0000", invoice_number="T1234567890123", receipt_message="またのお越しを")
@@ -170,10 +365,24 @@ class RyoshushoTests(PrintBase):
         self.assertEqual(r.status_code, 200, r.content)
         d = r.json()
         self.assertFalse(d["issued_before"])
-        body = texts(d["slip"])
-        for s in ("領 収 書", "株式会社テスト 様", "¥5,800-", "但し お飲食代として", "現金 ¥5,800"):
-            self.assertIn(s, body)
-        self.assertNotIn("再発行", body)
+        # 横型の領収書は絵で持つ（文字の行は無い。プリンターへ渡す画像はブラウザが作るので、サーバーの XML は空）
+        self.assertEqual((d["slip"]["rows"], d["epos_xml"]), ([], ""))
+        canvas = d["slip"]["canvas"]
+        self.assertEqual((canvas["width"], canvas["height"]), (1200, 576))
+        body = texts(d["slip"]).split("\n")
+        co_id = Checkout.objects.get(id=co["id"]).public_id
+        for s in ("領収書", "株式会社テスト", "様", "No.", f"{co_id[:4]}-{co_id[4:]}", "¥ 5,800.-", "但", "お飲食代として", "上記正に領収いたしました",
+                  "収 入", "印 紙", "10%対象", "¥5,800", "内消費税", "(¥527)", "現金", "カード", "¥0", self.store.name):
+            self.assertTrue(any(s in t for t in body), (s, body))
+        self.assertNotIn("（再発行）", body)
+        # 収入印紙を貼る枠（破線の四角）と、二重線の枠がある。描く位置はすべて紙の中
+        self.assertTrue(any(op["op"] == "rect" and op["dash"] and not op["fill"] for op in canvas["ops"]))
+        self.assertEqual(sum(1 for op in canvas["ops"] if op["op"] == "rect" and not op["dash"] and not op["fill"]), 2)
+        for op in canvas["ops"]:
+            xs = [op.get("x"), op.get("x1"), op.get("x2")] + [p[0] for p in op.get("points", [])] + ([op["x"] + op["w"]] if op["op"] == "rect" else [])
+            ys = [op.get("y"), op.get("y1"), op.get("y2")] + [p[1] for p in op.get("points", [])] + ([op["y"] + op["h"]] if op["op"] == "rect" else [])
+            self.assertTrue(all(0 <= v <= 1200 for v in xs if v is not None), op)
+            self.assertTrue(all(0 <= v <= 576 for v in ys if v is not None), op)
         self.assertEqual(AuditLog.objects.filter(action="print.ryoshusho", target_id=str(co["id"])).count(), 1)
         # 発行すると、売上・会計履歴の「発行済」と同じ記録（印刷）が付く
         issue = ReceiptIssue.objects.get(checkout_id=co["id"])
@@ -181,7 +390,7 @@ class RyoshushoTests(PrintBase):
         r2 = self.c.post(f"/api/checkouts/{co['id']}/print/ryoshusho", {"addressee": "株式会社テスト", "proviso": "ご宴会代として"}, format="json", **key())
         self.assertTrue(r2.json()["issued_before"])
         self.assertIn("（再発行）", texts(r2.json()["slip"]))
-        self.assertIn("但し ご宴会代として", texts(r2.json()["slip"]))
+        self.assertIn("ご宴会代として", texts(r2.json()["slip"]))
         self.assertEqual(list(ReceiptIssue.objects.filter(checkout_id=co["id"]).values_list("reissue", flat=True)), [False, True])
         row = next(c for c in self.c.get("/api/sales/history").json()["checkouts"] if c["id"] == co["id"])
         self.assertEqual([(x["method_label"], x["reissue"]) for x in row["receipt_issues"]], [("印刷", False), ("印刷", True)])
@@ -203,15 +412,28 @@ class RyoshushoTests(PrintBase):
             self.assertEqual(self.c.post(f"/api/receipt-issues/{i.id}/cancel", {}, format="json", **key()).status_code, 200)
         self.assertFalse(self.c.get(f"/api/checkouts/{co['id']}/print/ryoshusho").json()["issued_before"])
 
-    def test_receivable_is_excluded_and_stamp_box(self):
-        PrinterConfig.objects.create(store=self.store, enabled=True, stamp_box_from=Decimal(3000))
+    def test_receivable_is_excluded_and_stamp_box_is_always_there(self):
+        """領収額に未収は入れない。収入印紙を貼る枠は、金額にかかわらずいつも出す（以前の「○円以上のとき」の設定は使わない）。"""
+        PrinterConfig.objects.create(store=self.store, enabled=True, stamp_box_from=Decimal(50000), address1="大阪府テスト市 1-2-3", phone="06-0000-0000", invoice_number="T1234567890123")
         v = self.open_visit()
         co = self.checkout(v["id"], [{"method": "cash", "amount": "3800", "tendered": "3800"}, {"method": "receivable", "amount": "2000", "debtor_name": "山田"}])
         body = texts(self.c.get(f"/api/checkouts/{co['id']}/print/ryoshusho").json()["slip"])
-        self.assertIn("¥3,800-", body)
-        self.assertIn("後日のお支払い（未収）¥2,000 は含みません", body)
-        r = self.c.get(f"/api/checkouts/{co['id']}/print/ryoshusho").json()
-        self.assertIn("stamp", [row["kind"] for row in r["slip"]["rows"]])
+        for s in ("¥ 3,800.-", "後日のお支払い（未収）¥2,000 は含みません", "収 入", "印 紙", "大阪府テスト市 1-2-3", "TEL 06-0000-0000", "登録番号 T1234567890123"):
+            self.assertIn(s, body)
+
+    def test_blank_addressee_and_card_split(self):
+        """宛名が空なら手書き用に線だけ（「様」は出す）。現金＋カードはそれぞれの金額を出す。"""
+        v = self.open_visit()
+        co = self.checkout(v["id"], [{"method": "cash", "amount": "800", "tendered": "1000"}, {"method": "card", "amount": "5000"}])
+        d = self.c.get(f"/api/checkouts/{co['id']}/print/ryoshusho").json()
+        ops = [op for op in d["slip"]["canvas"]["ops"] if op["op"] == "text"]
+        body = [op["text"] for op in ops]
+        self.assertIn("様", body)
+        self.assertIn("¥ 5,800.-", body)
+        by_label = {ops[i]["text"]: ops[i + 1]["text"] for i in range(len(ops) - 1)}
+        self.assertEqual((by_label["現金"], by_label["カード"]), ("¥800", "¥5,000"))
+        # 宛名の文字は描かない（「領収書」の次が「様」）
+        self.assertEqual(body[body.index("領収書") + 1], "様")
 
     def test_refused_for_voided_or_receivable_only(self):
         v = self.open_visit()
@@ -282,6 +504,11 @@ class OtherStoreTests(PrintBase):
         # 自店舗（X-Store-Id = s1）の権限で、別店舗の伝票・会計・営業日を指定する
         ov2 = oc.post("/api/visits", {"table_id": other.tables[1].id, "entries": [{"guest_count": 1, "course_id": other.hourly.id}]}, format="json", **key()).json()
         self.assertEqual(self.c.get(f"/api/visits/{ov2['id']}/print/estimate").status_code, 404)
+        self.assertEqual(self.c.get(f"/api/visits/{ov2['id']}/print/bill").status_code, 404)
+        self.assertEqual(self.c.get(f"/api/visits/{ov2['id']}/print/statement").status_code, 404)
+        # その店舗の権限なら出せる（ID が正しいことの確認）
+        self.assertEqual(oc.get(f"/api/visits/{ov2['id']}/print/bill").status_code, 200)
+        self.assertEqual(oc.get(f"/api/visits/{ov2['id']}/print/statement").status_code, 200)
         self.assertEqual(self.c.get(f"/api/checkouts/{oco['id']}/print/receipt").status_code, 404)
         self.assertEqual(self.c.post(f"/api/checkouts/{oco['id']}/print/ryoshusho", {}, format="json", **key()).status_code, 404)
         self.assertEqual(self.c.get(f"/api/cash/days/{oday.id}/print/closing").status_code, 404)
@@ -309,6 +536,31 @@ class SlipLayoutTests(APITestCase):
         xml = to_epos_xml(Slip(kind="test", title="t", columns=48).pair("合計", "¥5,800"))
         self.assertIn("\\5,800", xml)
         self.assertNotIn("¥", xml)
+
+    def test_cols_align_cells_and_scale_inside_a_line(self):
+        s = Slip(kind="test", title="t", columns=30)
+        s.cols(Cell("品名", 10), Cell("@1,000", 8, "right"), Cell("x  2", 5, "right"), Cell("¥2,000", 7, "right"))
+        s.cols(Cell("請求金額", 10, h=2, bold=True), Cell("¥9,000", 20, "right", w=2, h=2, bold=True))
+        s.cols(Cell("入店: 23:30", 15, underline="dashed"), Cell("終了: 00:30", 15, "right", underline="dashed"))
+        s.section("セット").rule("solid").rule("double").rule()
+        lines = plain_lines(s)
+        self.assertEqual(lines[0], "品名        @1,000 x  2 ¥2,000")
+        self.assertEqual(width(lines[0]), 30)
+        # 横 2 倍の金額は、倍の桁を使って右端にそろう
+        self.assertEqual(lines[1], "請求金額" + " " * 10 + "¥9,000")
+        self.assertEqual(lines[2], "入店: 23:30" + " " * 8 + "終了: 00:30")
+        self.assertEqual(lines[3], "-" * 11 + " " * 8 + "-" * 11)
+        self.assertEqual(lines[4], "---■ セット ■" + "-" * 15)
+        self.assertEqual(lines[5:], ["─" * 15, "=" * 30, "-" * 30])
+        xml = to_epos_xml(s)
+        # 行の途中で倍率を切り替える（項目名は縦だけ 2 倍、金額は縦横 2 倍）。¥ は「\」で送る
+        self.assertIn('<text width="1" height="2"/><text em="true"/><text>請求金額</text>', xml)
+        self.assertIn('<text width="2" height="2"/><text em="true"/><text>\\9,000&#10;</text>', xml)
+        self.assertNotIn("¥", xml)
+
+    def test_long_cell_text_is_cut_to_its_width(self):
+        s = Slip(kind="test", title="t", columns=20).cols(Cell("あいうえおかきくけこ", 8), Cell("¥1,000", 12, "right"))
+        self.assertEqual(plain_lines(s), ["あいうえ" + " " * 6 + "¥1,000"])
 
     def test_58mm_paper_has_35_columns(self):
         self.assertEqual(PrinterConfig(paper_width=58).columns(), 35)

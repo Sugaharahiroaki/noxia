@@ -1,16 +1,19 @@
 "use client";
 
 /**
- * 伝票のプレビューと印刷（概算伝票・会計伝票・領収書・精算伝票）。
+ * 伝票のプレビューと印刷。
+ * 会計の前: 会計伝票（かんたん）・精算伝票（明細つき）・概算伝票（いま／延長したら）。会計のあと: レシート・領収書。レジ締め: 精算伝票（締め）。
  * 中身と金額はサーバーが作る（画面では計算しない）。印刷はエプソンのアプリ（TM Print Assistant）に渡す。
- * プリンターを使わない店でも、概算は画面で見せられる。
+ * プリンターを使わない店でも、伝票は画面で見せられる。
+ * 領収書は横型（紙を横に使う）。サーバーが決めた配置どおりに絵として描き、プリンターへは 90 度回した画像で渡す（lib/slipCanvas）。
  */
 import { useEffect, useRef, useState } from "react";
 import { ErrorBox, Field, Modal, Spinner } from "@/components/ui";
 import { api, ApiError, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtTime, yen } from "@/lib/format";
 import { sendToPrinter } from "@/lib/printing";
-import type { EstimateTier, PrintResponse, PrintSlip, PrinterConfig } from "@/lib/types";
+import { drawSlipCanvas, slipCanvasEposXml } from "@/lib/slipCanvas";
+import type { EstimateTier, PrintResponse, PrintSlip, PrinterConfig, SlipCanvas, SlipCell } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
 /** 店舗のプリンター設定（印刷ボタンを出すかどうか） */
@@ -19,13 +22,72 @@ export function usePrinter() {
   const cfg = q.data;
   return {
     config: cfg,
-    can: (kind: "estimate" | "receipt" | "ryoshusho" | "closing") =>
-      !!cfg?.enabled && !!{ estimate: cfg.print_estimate, receipt: cfg.print_receipt, ryoshusho: cfg.print_ryoshusho, closing: cfg.print_closing }[kind],
+    can: (kind: "bill" | "statement" | "estimate" | "receipt" | "ryoshusho" | "closing") =>
+      !!cfg?.enabled &&
+      !!{ bill: cfg.print_bill, statement: cfg.print_statement, estimate: cfg.print_estimate, receipt: cfg.print_receipt, ryoshusho: cfg.print_ryoshusho, closing: cfg.print_closing }[kind],
   };
+}
+
+/** 桁をそろえた列の 1 行（品名・単価・数量・金額、伝票の頭の項目、請求金額 など）。列の幅はセルの桁数の比 */
+function SlipCols({ cells }: { cells: SlipCell[] }) {
+  // 縦だけ 2 倍の文字（入店時刻・請求金額）は縦に伸ばして見せる。大きい文字のない行は、その分だけ上を空ける
+  const tallOnly = cells.some((c) => c.h === 2 && c.w === 1) && !cells.some((c) => c.w === 2);
+  return (
+    <div className="flex items-baseline" style={{ paddingTop: tallOnly ? 12 : 0 }}>
+      {cells.map((c, j) => (
+        <span key={j} className="num" style={{ flex: `${c.width} 1 0`, minWidth: 0, textAlign: c.align, whiteSpace: "pre", fontSize: c.w === 2 ? 24 : 14, fontWeight: c.bold ? 700 : 400 }}>
+          <span
+            style={{
+              display: "inline-block",
+              borderBottom: c.underline === "double" ? "3px double #111" : c.underline === "dashed" ? "1px dashed #111" : undefined,
+              paddingBottom: c.underline ? 2 : 0,
+            }}
+          >
+            <span style={c.h === 2 && c.w === 1 ? { display: "inline-block", transform: "scaleY(1.7)", transformOrigin: "50% 100%" } : undefined}>{c.text}</span>
+          </span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** プリンターに渡すデータ。ふつうの伝票はサーバーが作った XML、絵の伝票（横型の領収書）はここで画像の XML にする */
+function printXml(resp: PrintResponse): string {
+  return resp.slip.canvas ? slipCanvasEposXml(resp.slip.canvas, resp.paper_width) : resp.epos_xml;
+}
+
+/** 絵の伝票（横型の領収書）のプレビュー。印字と同じ絵を、横向きのまま見せる */
+function SlipCanvasPreview({ slip, canvas }: { slip: PrintSlip; canvas: SlipCanvas }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const cv = ref.current;
+    const ctx = cv?.getContext("2d");
+    if (!cv || !ctx) return;
+    // 画面では 2 倍の細かさで描く（文字がにじまないように）
+    ctx.setTransform(2, 0, 0, 2, 0, 0);
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    drawSlipCanvas(ctx, canvas);
+  }, [canvas]);
+  return (
+    <canvas
+      ref={ref}
+      width={canvas.width * 2}
+      height={canvas.height * 2}
+      className="mx-auto block rounded-md shadow-sm"
+      style={{ width: "100%", maxWidth: 720, background: "#fff", border: "1px solid #ddd" }}
+      role="img"
+      data-testid={`slip-${slip.kind}`}
+      aria-label={`${slip.title}のプレビュー`}
+    >
+      {canvas.ops.map((op) => (op.op === "text" ? op.text : "")).filter(Boolean).join(" ")}
+    </canvas>
+  );
 }
 
 /** 紙の見た目のプレビュー（行の中身はサーバーの slip そのまま） */
 export function SlipPreview({ slip }: { slip: PrintSlip }) {
+  if (slip.canvas) return <SlipCanvasPreview slip={slip} canvas={slip.canvas} />;
   return (
     <div
       className="mx-auto rounded-md shadow-sm"
@@ -35,14 +97,18 @@ export function SlipPreview({ slip }: { slip: PrintSlip }) {
     >
       {slip.rows.map((r, i) => {
         const style = { fontSize: r.size === 2 ? 24 : 14, fontWeight: r.bold ? 700 : 400 } as const;
-        if (r.kind === "rule") return <div key={i} style={{ borderTop: "1px dashed #888", margin: "6px 0" }} />;
-        if (r.kind === "feed") return <div key={i} style={{ height: 10 }} />;
-        if (r.kind === "stamp")
+        if (r.kind === "rule")
+          return <div key={i} style={{ borderTop: r.style === "solid" ? "1px solid #333" : r.style === "double" ? "3px double #333" : "1px dashed #888", margin: "6px 0" }} />;
+        if (r.kind === "section")
           return (
-            <div key={i} className="my-2 flex items-center justify-center" style={{ width: 64, height: 64, border: "1px dashed #555", fontSize: 11 }}>
-              収入印紙
+            <div key={i} className="flex items-center gap-1" style={{ marginTop: 4 }}>
+              <span style={{ borderTop: "1px dashed #888", width: 18 }} />
+              <span>■ {r.left} ■</span>
+              <span style={{ borderTop: "1px dashed #888", flex: 1 }} />
             </div>
           );
+        if (r.kind === "cols") return <SlipCols key={i} cells={r.cells} />;
+        if (r.kind === "feed") return <div key={i} style={{ height: 10 }} />;
         if (r.kind === "pair")
           return (
             <div key={i} className="flex justify-between gap-3" style={style}>
@@ -82,7 +148,7 @@ export function PrintButton({ resp, label = "印刷する", className = "btn btn
         className={className}
         onClick={() => {
           setSent(true);
-          sendToPrinter(resp.epos_xml);
+          sendToPrinter(printXml(resp));
           onPrinted?.();
         }}
         data-testid="print-button"
@@ -93,7 +159,7 @@ export function PrintButton({ resp, label = "印刷する", className = "btn btn
   );
 }
 
-/** 伝票を読み込んでプレビューと印刷（会計伝票・精算伝票・テスト印刷） */
+/** 伝票を読み込んでプレビューと印刷（レシート・精算伝票（締め）・テスト印刷） */
 export function PrintDialog({ title, path, onClose }: { title: string; path: string; onClose: () => void }) {
   const q = useLoad<PrintResponse>(path, [], { refetchOnFocus: false });
   return (
@@ -116,39 +182,70 @@ export function PrintDialog({ title, path, onClose }: { title: string; path: str
   );
 }
 
-/** 概算（いまお会計なら／延長したら）。お客様に画面で見せ、必要なら印刷して渡す */
-export function EstimateDialog({ visitId, tableName, onClose }: { visitId: number; tableName: string; onClose: () => void }) {
-  const q = useLoad<PrintResponse>(`/api/visits/${visitId}/print/estimate`, [], { refetchOnFocus: false });
+export type VisitSlipKind = "bill" | "statement" | "estimate";
+
+const VISIT_SLIPS: { kind: VisitSlipKind; label: string; hint: string }[] = [
+  { kind: "bill", label: "会計伝票", hint: "合計だけ（かんたん）" },
+  { kind: "statement", label: "精算伝票", hint: "明細つき（誰に何がいくつ）" },
+  { kind: "estimate", label: "概算伝票", hint: "いま／延長したら" },
+];
+
+/**
+ * 会計の前に出す 3 種類の伝票（会計伝票・精算伝票・概算伝票）。上のボタンで選び、紙の見た目を確かめて印刷する。
+ * 開いても何も記録しない。概算伝票は、お客様に画面で金額を見せる大きな表示にも切り替えられる（最初はその表示）。
+ */
+export function VisitSlipsDialog({ visitId, tableName, initial = "estimate", onClose }: { visitId: number; tableName: string; initial?: VisitSlipKind; onClose: () => void }) {
+  const [kind, setKind] = useState<VisitSlipKind>(initial);
   const [showSlip, setShowSlip] = useState(false);
+  const q = useLoad<PrintResponse>(`/api/visits/${visitId}/print/${kind}`, [], { refetchOnFocus: false });
   const tiers = q.data?.tiers ?? [];
+  const label = VISIT_SLIPS.find((s) => s.kind === kind)?.label ?? "";
+  // 概算伝票だけ、金額を大きく並べる表示がある（ほかの 2 つは紙の見た目だけ）
+  const amounts = kind === "estimate" && !showSlip;
   return (
     <Modal
-      title={`${tableName} のお会計の目安`}
+      title={`${tableName} の伝票`}
       wide
       onClose={onClose}
       footer={
         <>
-          <button className="btn btn-xl" onClick={() => setShowSlip((v) => !v)} disabled={!q.data}>
-            {showSlip ? "金額だけ表示" : "伝票の見た目"}
-          </button>
+          {kind === "estimate" && (
+            <button className="btn btn-xl" onClick={() => setShowSlip((v) => !v)} disabled={!q.data}>
+              {showSlip ? "金額だけ表示" : "伝票の見た目"}
+            </button>
+          )}
           <button className="btn btn-xl" onClick={onClose}>
             閉じる
           </button>
-          <PrintButton resp={q.data} label="概算伝票を印刷" />
+          <PrintButton key={kind} resp={q.data} label={`${label}を印刷`} />
         </>
       }
     >
+      <div className="grid grid-cols-3 gap-2 mb-3" role="group" aria-label="伝票の種類">
+        {VISIT_SLIPS.map((s) => (
+          <button
+            key={s.kind}
+            className={`btn btn-lg flex-col !gap-0 ${kind === s.kind ? "btn-primary" : ""}`}
+            aria-pressed={kind === s.kind}
+            onClick={() => setKind(s.kind)}
+            data-testid={`slip-tab-${s.kind}`}
+          >
+            <span className="text-xl font-bold leading-tight">{s.label}</span>
+            <span className="text-sm font-normal leading-tight">{s.hint}</span>
+          </button>
+        ))}
+      </div>
       <ErrorBox error={q.error} onRetry={() => q.reload(false)} />
-      {q.loading && <Spinner label="金額を計算しています…" />}
-      {q.data && showSlip && <SlipPreview slip={q.data.slip} />}
-      {q.data && !showSlip && (
+      {q.loading && <Spinner label="伝票を作っています…" />}
+      {q.data && !amounts && <SlipPreview slip={q.data.slip} />}
+      {q.data && amounts && (
         <div className={`grid gap-3 ${tiers.length >= 3 ? "grid-cols-3" : tiers.length === 2 ? "grid-cols-2" : "grid-cols-1"}`} data-testid="estimate-tiers">
           {tiers.map((t) => (
             <TierCard key={t.minutes} tier={t} />
           ))}
         </div>
       )}
-      {q.data && !showSlip && (
+      {q.data && amounts && (
         <p className="text-sm mt-3" style={{ color: "var(--color-muted)" }}>
           税・サービス料を含む金額です。ご注文を追加すると変わります。延長の分数と料金は「POS 設定 → セット構成」の延長の候補です。
         </p>
@@ -169,6 +266,12 @@ function TierCard({ tier }: { tier: EstimateTier }) {
       <div className="font-bold num" style={{ fontSize: "2.6rem", lineHeight: 1.1, color: now ? undefined : "var(--color-orange)" }}>
         {yen(tier.total)}
       </div>
+      {Number(tier.per_person) !== Number(tier.total) && (
+        // お一人様の金額（サーバーが在席の人数で割った値。1 人の伝票では合計と同じなので出さない）
+        <div className="text-base num" data-testid={`per-person-${tier.minutes}`}>
+          お一人様 {yen(tier.per_person)}
+        </div>
+      )}
       {bm.cash && bm.card && (
         <div className="text-sm num" style={{ color: "var(--color-muted)" }}>
           現金 {yen(bm.cash)} ・ カード {yen(bm.card)}
@@ -183,7 +286,7 @@ function TierCard({ tier }: { tier: EstimateTier }) {
   );
 }
 
-/** 領収書（宛名・但し書きを入れて発行。2 回目からは「再発行」と印字） */
+/** 領収書（横型・収入印紙を貼る枠つき。宛名・但し書きを入れて発行。2 回目からは「再発行」と印字） */
 export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; onClose: () => void }) {
   const [addressee, setAddressee] = useState("");
   const [proviso, setProviso] = useState<string | null>(null);
@@ -234,7 +337,7 @@ export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; o
       });
       setPreview(r);
       setDone(true);
-      sendToPrinter(r.epos_xml);
+      sendToPrinter(printXml(r));
     } catch (e) {
       setError(errorMessage(e));
       if (!(e instanceof ApiError && (e.code === "network" || e.code === "in_progress"))) idem.current = newIdempotencyKey();
@@ -263,14 +366,17 @@ export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; o
         </>
       }
     >
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="space-y-3">
-          <Field label="宛名（空欄なら手書き用に空けます）">
-            <input className="input" value={addressee} onChange={(e) => setAddressee(e.target.value)} maxLength={40} placeholder="例: 株式会社〇〇" />
-          </Field>
-          <Field label="但し書き">
-            <input className="input" value={proviso ?? ""} onChange={(e) => setProviso(e.target.value)} maxLength={40} />
-          </Field>
+      {/* 上に宛名と但し書き、下に横型の領収書のプレビュー */}
+      <div className="space-y-3">
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="宛名（空欄なら手書き用に空けます）">
+              <input className="input" value={addressee} onChange={(e) => setAddressee(e.target.value)} maxLength={40} placeholder="例: 株式会社〇〇" />
+            </Field>
+            <Field label="但し書き">
+              <input className="input" value={proviso ?? ""} onChange={(e) => setProviso(e.target.value)} maxLength={40} />
+            </Field>
+          </div>
           {preview?.issued_before && !done && (
             <p className="text-base font-bold" style={{ color: "var(--color-warn)" }}>
               この会計の領収書は発行済みです。もう一度出すと「再発行」と印字されます。
@@ -313,7 +419,7 @@ export function CheckoutPrintButtons({ checkoutId, className = "btn btn-xl" }: {
           🖨 領収書
         </button>
       )}
-      {open === "receipt" && <PrintDialog title="会計伝票（レシート）" path={`/api/checkouts/${checkoutId}/print/receipt`} onClose={() => setOpen(null)} />}
+      {open === "receipt" && <PrintDialog title="レシート" path={`/api/checkouts/${checkoutId}/print/receipt`} onClose={() => setOpen(null)} />}
       {open === "ryoshusho" && <RyoshushoDialog checkoutId={checkoutId} onClose={() => setOpen(null)} />}
     </>
   );

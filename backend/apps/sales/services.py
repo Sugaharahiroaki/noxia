@@ -13,7 +13,7 @@ from apps.cash.services import require_open_business_day
 from apps.core.exceptions import ApiError
 from apps.core.ids import format_public_id
 from apps.core.models import Store
-from apps.core.money import D, ZERO
+from apps.core.money import D, ZERO, round_yen
 from apps.inventory.services import record_sale, reverse_sale
 from apps.staff import backs as backs_svc
 from apps.staff.models import BackEntry, BackEntryStatus, Employee
@@ -855,13 +855,21 @@ def quote(visit: Visit, line_ids=None, method: str | None = None, *, card_base=N
     return totals, lines
 
 
+def per_person_amount(total, count: int) -> Decimal:
+    """
+    お一人様あたりの金額（会計伝票・概算伝票に出す目安。記録も会計の計算にも使わない）。
+    合計 ÷ 人数。割り切れないときは 1 円未満を切り上げる（人数ぶん集めれば合計に足りる）。人数 0 は 1 人として扱う。
+    """
+    return round_yen(D(total) / max(int(count or 0), 1), "ceil", 1)
+
+
 def estimate_tiers(visit: Visit) -> list[dict]:
     """
     概算伝票の「いま会計したら／延長したら」の金額（会計前に見せる用。何も記録しない）。
     延長の段は、延長できるセット（時間制・在席あり）の延長候補の分数ごと（コースに登録した候補。30分・60分などは店舗の設定）。
     ある分数の段では、その分数の候補を持つセットをすべてその分だけ延長したとして、未会計の明細に延長の明細を足して
     compute_totals で計算する（画面・伝票で税やサービス料を計算しない）。候補の分数を持たないセットはその段では延長しない。
-    戻り値: [{minutes(0=いま), planned_end_at, extended_entries, total, by_method}]
+    戻り値: [{minutes(0=いま), planned_end_at, extended_entries, total, per_person, by_method}]（per_person は在席の人数で割った目安）
     """
     from .pricing import LineInput
 
@@ -869,6 +877,7 @@ def estimate_tiers(visit: Visit) -> list[dict]:
     lines = list(visit.lines.filter(status=LineStatus.ACTIVE, checkout__isnull=True))
     base = line_inputs_from_orderlines(lines)
     method_rates = has_method_rates(st)
+    present = visit_present_count(visit)
 
     def totals_for(inputs) -> dict:
         t = compute_totals(inputs, st, None)
@@ -876,7 +885,7 @@ def estimate_tiers(visit: Visit) -> list[dict]:
         if method_rates:
             for m in RATE_METHODS:
                 by_method[m] = str(compute_totals(inputs, st, m).total)
-        return {"total": str(t.total), "by_method": by_method}
+        return {"total": str(t.total), "per_person": str(per_person_amount(t.total, present)), "by_method": by_method}
 
     entries = [
         e for e in visit.course_entries.filter(is_active=True).select_related("course").prefetch_related("guests", "course__extension_options")

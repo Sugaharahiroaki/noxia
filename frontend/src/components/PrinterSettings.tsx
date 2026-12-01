@@ -38,6 +38,8 @@ export function PrinterSettingsTab() {
         printer_name: form.printer_name,
         model_name: form.model_name,
         paper_width: form.paper_width,
+        print_bill: form.print_bill,
+        print_statement: form.print_statement,
         print_estimate: form.print_estimate,
         print_receipt: form.print_receipt,
         print_ryoshusho: form.print_ryoshusho,
@@ -50,7 +52,6 @@ export function PrinterSettingsTab() {
         invoice_number: form.invoice_number,
         receipt_message: form.receipt_message,
         ryoshusho_proviso: form.ryoshusho_proviso,
-        stamp_box_from: form.stamp_box_from === "" ? null : form.stamp_box_from,
       };
       const d = await api<PrinterConfig>("/api/printing/config", { method: "PUT", body });
       setForm(d);
@@ -110,8 +111,10 @@ export function PrinterSettingsTab() {
         <div>
           <div className="label">このプリンターから出すもの</div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            <Toggle checked={form.print_bill} onChange={(v) => !ro && set({ print_bill: v })} label="会計伝票（会計の前・合計だけ）" />
+            <Toggle checked={form.print_statement} onChange={(v) => !ro && set({ print_statement: v })} label="精算伝票（会計の前・明細つき）" />
             <Toggle checked={form.print_estimate} onChange={(v) => !ro && set({ print_estimate: v })} label="概算伝票（いま／延長したら）" />
-            <Toggle checked={form.print_receipt} onChange={(v) => !ro && set({ print_receipt: v })} label="会計伝票（レシート）" />
+            <Toggle checked={form.print_receipt} onChange={(v) => !ro && set({ print_receipt: v })} label="レシート（会計のあと）" />
             <Toggle checked={form.print_ryoshusho} onChange={(v) => !ro && set({ print_ryoshusho: v })} label="領収書" />
             <Toggle checked={form.print_closing} onChange={(v) => !ro && set({ print_closing: v })} label="精算伝票（締め）" />
           </div>
@@ -129,7 +132,7 @@ export function PrinterSettingsTab() {
       </section>
 
       <section className="card space-y-3">
-        <h2 className="text-lg font-bold">レシート・領収書に印字する店の情報</h2>
+        <h2 className="text-lg font-bold">伝票・レシート・領収書に印字する店の情報</h2>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <Field label="店名" hint={`空欄なら「${form.shop_name_default}」`}>
             <input className="input" value={form.shop_name} disabled={ro} onChange={(e) => set({ shop_name: e.target.value })} maxLength={60} placeholder={form.shop_name_default} />
@@ -161,16 +164,11 @@ export function PrinterSettingsTab() {
           <Field label="但し書きの初期値" hint="発行するときに変えられます。">
             <input className="input" value={form.ryoshusho_proviso} disabled={ro} onChange={(e) => set({ ryoshusho_proviso: e.target.value })} maxLength={40} />
           </Field>
-          <Field label="収入印紙の枠を出す金額（現金の領収額がこれ以上のとき・空欄 = 出さない）" hint="印紙が必要な金額は税務署・税理士に確認して入れてください。カード払いの分は数えません。">
-            <input
-              className="input num"
-              inputMode="numeric"
-              value={form.stamp_box_from ?? ""}
-              disabled={ro}
-              onChange={(e) => set({ stamp_box_from: e.target.value.replace(/[^0-9]/g, "") || null })}
-            />
-          </Field>
         </div>
+        <p className="text-sm" style={{ color: "var(--color-muted)" }}>
+          領収書は横型（紙を横に使う形）で出ます。右に収入印紙を貼る枠がいつも付きます（印紙が要る金額かどうかは、税務署・税理士に確認してください）。
+          店名・住所・電話番号・登録番号は、上の「店の情報」が入ります。
+        </p>
       </section>
 
       {test && <PrintDialog title="テスト印刷" path="/api/printing/test" onClose={() => setTest(false)} />}

@@ -16,7 +16,7 @@ class PrinterConfigSerializer(serializers.ModelSerializer):
         model = PrinterConfig
         fields = [
             "enabled", "printer_name", "model_name", "connection", "paper_width",
-            "print_estimate", "print_receipt", "print_ryoshusho", "print_closing",
+            "print_bill", "print_statement", "print_estimate", "print_receipt", "print_ryoshusho", "print_closing",
             "shop_name", "shop_name_default", "address1", "address2", "address3", "phone", "invoice_number", "receipt_message",
             "ryoshusho_proviso", "stamp_box_from", "updated_at",
         ]
