@@ -157,22 +157,29 @@ class EstimatePrintView(APIView):
 def _get_checkout(request, checkout_id):
     from apps.sales.models import Checkout
 
+    from apps.sales.models import OrderLine
+
+    lines = OrderLine.objects.select_related("course_entry").prefetch_related("back_targets__employee")
     c = (Checkout.objects.filter(id=checkout_id, store=request.store).select_related("visit__table")
-         .prefetch_related("lines", "payments").first())
+         .prefetch_related(Prefetch("lines", queryset=lines), "payments", "visit__guests").first())
     if c is None:
         raise ApiError("not_found", "会計が見つかりません。", status=404)
     return c
 
 
 class ReceiptPrintView(APIView):
-    """レシート（会計のあと）。会計で確定した金額をそのまま印字する。"""
+    """会計のあとの精算伝票（これまでの「レシート」）。会計の前の精算伝票の形に入金内訳を足し、会計で確定した金額をそのまま印字する。"""
 
     def get_permissions(self):
         return [StoreCaps(CAP_FLOOR)]
 
     def get(self, request, checkout_id):
+        from apps.sales import services as sales_services
+
+        checkout = _get_checkout(request, checkout_id)
         cfg = config_for(request.store)
-        return slip_response(cfg, documents.receipt_slip(cfg, _get_checkout(request, checkout_id)))
+        slip = documents.receipt_slip(cfg, checkout, sales_services.visit_present_count(checkout.visit), labels=terms.term_labels(request.store))
+        return slip_response(cfg, slip)
 
 
 def _ryoshusho_issued(store, checkout) -> bool:

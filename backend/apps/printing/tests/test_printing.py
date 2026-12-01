@@ -330,16 +330,59 @@ class StatementTests(PrintBase):
 
 
 class ReceiptTests(PrintBase):
+    """会計のあとの精算伝票（これまでの「レシート」）。会計の前の精算伝票の形に、入金内訳が付く。"""
+
     def test_receipt_prints_confirmed_amounts(self):
-        PrinterConfig.objects.create(store=self.store, enabled=True, shop_name="NOXIA 本店", phone="06-0000-0000", invoice_number="T1234567890123", receipt_message="またのお越しを")
+        PrinterConfig.objects.create(store=self.store, enabled=True, shop_name="NOXIA 本店", address1="大阪府テスト市 1-2-3", phone="06-0000-0000",
+                                     invoice_number="T1234567890123", receipt_message="またのお越しを")
         v = self.open_visit()
         co = self.checkout(v["id"], [{"method": "cash", "amount": "5800", "tendered": "10000"}])
         r = self.c.get(f"/api/checkouts/{co['id']}/print/receipt")
         self.assertEqual(r.status_code, 200, r.content)
-        body = texts(r.json()["slip"])
-        for s in ("NOXIA 本店", "登録番号 T1234567890123", "ビール", "合計 ¥5,800", "10%対象 ¥5,800（内消費税 ¥527）", "お預かり ¥10,000", "お釣り ¥4,200", "またのお越しを"):
+        d = r.json()
+        self.assertEqual((d["slip"]["kind"], d["slip"]["title"], d["printable"]), ("receipt", "精算伝票", True))
+        self.assertEqual([r_["left"] for r_ in d["slip"]["rows"] if r_["kind"] == "section"], ["セット", "注文", "入金内訳"])
+        body = texts(d["slip"])
+        for s in ("精算伝票", "店舗名 : NOXIA 本店", "テーブル : 1卓 人数: 2名", "来店 :", "会計 :",
+                  "飲み放題・1時間 @2,500 x  2 ¥5,000", "ビール @800 x  1 ¥800", "小計 ¥5,800", "合計 ¥5,800", "(10%対象 ¥5,800)", "(内消費税 ¥527)",
+                  "現金 ¥5,800", "お預かり ¥10,000", "お釣り ¥4,200", "大阪府テスト市 1-2-3", "TEL 06-0000-0000", "登録番号 T1234567890123", "またのお越しを"):
             self.assertIn(s, body)
-        self.assertTrue(r.json()["printable"])
+        # 入金内訳は合計のあと。伝票 ID と会計 ID を最後に出す
+        self.assertLess(body.index("合計 ¥5,800"), body.index("入金内訳"))
+        pub = Checkout.objects.get(id=co["id"])
+        self.assertIn(f"伝票 {pub.visit.public_id[:4]}-{pub.visit.public_id[4:]}  会計 {pub.public_id[:4]}-{pub.public_id[4:]}", body)
+
+    def test_receipt_shows_casts_like_the_statement(self):
+        """会計の前の精算伝票と同じく、商品は付けたキャストごとの数量・金額を出す。取消済みの会計にはその印が付く。"""
+        v = self.open_visit(guests=3, beers=0)
+        cast1, cast2 = self.fx.employees["cast1"], self.fx.employees["cast2"]
+        drink = self.fx.products["cast_drink"].id
+        for emp, qty in ((cast1, 5), (cast2, 3)):
+            r = self.c.post(f"/api/visits/{v['id']}/lines", {"kind": "product", "product_id": drink, "quantity": qty, "back_targets": [{"employee_id": emp.id}]}, format="json", **key())
+            self.assertEqual(r.status_code, 201, r.content)
+        before = texts(self.c.get(f"/api/visits/{v['id']}/print/statement").json()["slip"])
+        co = self.checkout(v["id"], [{"method": "card", "amount": "19500"}])
+        body = texts(self.c.get(f"/api/checkouts/{co['id']}/print/receipt").json()["slip"])
+        for s in ("飲み放題・1時間 @2,500 x  3 ¥7,500", "キャストドリンク @1,500", "cast1 x  5 ¥7,500", "cast2 x  3 ¥4,500", "x  8 ¥12,000", "合計 ¥19,500", "カード ¥19,500"):
+            self.assertIn(s, body)
+            if not s.startswith("カード"):
+                self.assertIn(s, before)  # 会計の前の精算伝票と同じ行
+        self.assertNotIn("取消済み", body)
+        Checkout.objects.filter(id=co["id"]).update(status="voided")
+        self.assertIn("＊＊ 取消済みの会計 ＊＊", texts(self.c.get(f"/api/checkouts/{co['id']}/print/receipt").json()["slip"]))
+
+    def test_receipt_fits_both_paper_widths(self):
+        v = self.open_visit(guests=3, beers=2)
+        self.c.post(f"/api/visits/{v['id']}/lines", {"kind": "product", "product_id": self.fx.products["champagne"].id, "quantity": 12,
+                                                      "back_targets": [{"employee_id": self.fx.employees["cast1"].id}]}, format="json", **key())
+        q = self.c.get(f"/api/visits/{v['id']}").json()["quote"]
+        co = self.checkout(v["id"], [{"method": "cash", "amount": q["total"], "tendered": q["total"]}])
+        for paper, columns in ((80, 48), (58, 35)):
+            PrinterConfig.objects.update_or_create(store=self.store, defaults={"enabled": True, "paper_width": paper})
+            slip = to_slip(self.c.get(f"/api/checkouts/{co['id']}/print/receipt").json()["slip"])
+            for row in slip.rows:
+                limit = columns // (2 if row.size == 2 else 1)
+                self.assertTrue(all(width(ln) <= limit for ln in plain_lines(Slip(kind="t", title="t", columns=columns, rows=[row]))), (paper, row))
 
     def test_receipt_shows_discount_service_and_card(self):
         st = self.fx.settings

@@ -1,7 +1,7 @@
 """
 伝票の中身。
 - 会計の前（営業中の伝票）: 会計伝票（かんたん）・精算伝票（明細つき）・概算伝票（いま／延長したら）
-- 会計のあと: レシート・領収書
+- 会計のあと: 精算伝票（入金内訳つき。これまでの「レシート」）・領収書
 - レジ締め: 精算伝票（締め）
 - テスト印刷
 
@@ -73,14 +73,6 @@ def _shop_header(s: Slip, cfg: PrinterConfig, *, big: bool = True) -> None:
         s.text(f"TEL {cfg.phone}", align="center")
     if cfg.invoice_number:
         s.text(f"登録番号 {cfg.invoice_number}", align="center")
-
-
-def _tax_lines(s: Slip, tax_breakdown: list, prices_include_tax: bool, prefix: str = "") -> None:
-    for tb in tax_breakdown or []:
-        if D(tb.get("rate", 0)) == 0:
-            continue
-        label = "内消費税" if prices_include_tax else "消費税"
-        s.text(f"{prefix}{_rate(tb['rate'])}%対象 {yen(tb['total_incl'])}（{label} {yen(tb['tax'])}）")
 
 
 # --- 会計の前に出す伝票（会計伝票・精算伝票・概算伝票）で共通の部品 ----------------------------
@@ -181,6 +173,23 @@ def _section_total(s: Slip, lines) -> None:
     _item(s, "", "", sum((D(ln.quantity) for ln in lines), ZERO), sum((D(ln.amount) for ln in lines), ZERO))
 
 
+def _detail_sections(s: Slip, lines, labels: dict) -> None:
+    """精算伝票の明細: 区切りごとに 1 行ずつ（商品は付けたキャストごとの数量・金額まで）出し、区切りの最後にその合計。"""
+    for label, part in _sections(lines, labels):
+        s.section(label)
+        for g in _groups(part):
+            unit = f"@{_num(g['unit'])}"
+            if set(g["casts"]) == {""}:
+                _item(s, g["name"], unit, g["qty"], g["amount"])
+                continue
+            # キャストに付けた商品: 品名と単価の下に、キャストごとの数量・金額
+            _item(s, g["name"], unit, None, None)
+            for who, (qty, amount) in g["casts"].items():
+                _item(s, who or "（指定なし）", "", qty, amount, indent=1)
+        s.rule()
+        _section_total(s, part)
+
+
 def _service_label(totals) -> str:
     """サービス料の行の名前。支払方法で料率が変わる店は、会計の前は標準の料率で出しているのでそう書く。"""
     rate = _rate(totals.service_charge_rate)
@@ -205,12 +214,11 @@ def _totals(s: Slip, totals) -> None:
     s.pair("合計", yen(totals.total), size=2, bold=True)
 
 
-def _tax_block(s: Slip, totals) -> None:
+def _tax_block(s: Slip, tax_breakdown, incl: bool) -> None:
     """合計の下の（10%対象 ¥…）（内消費税 ¥…）。右に寄せて 2 行で出す。"""
-    incl = bool((totals.settings_snapshot or {}).get("prices_include_tax", True))
     margin = s.columns // 4
     value_w = AMT_W + 1
-    for tb in totals.tax_breakdown or []:
+    for tb in tax_breakdown or []:
         if D(tb.get("rate", 0)) == 0:
             continue
         for label, value in ((f"({_rate(tb['rate'])}%対象", tb["total_incl"]), ("(内消費税" if incl else "(消費税", tb["tax"])):
@@ -298,21 +306,9 @@ def statement_slip(cfg: PrinterConfig, visit, totals, lines, present_count: int,
     _info(s, "テーブル", visit.table.name, _people(present_count, visit.guest_count))
     _info(s, "来店", _ts(_arrived(visit)))
     s.feed()
-    for label, part in _sections(lines, labels):
-        s.section(label)
-        for g in _groups(part):
-            unit = f"@{_num(g['unit'])}"
-            if set(g["casts"]) == {""}:
-                _item(s, g["name"], unit, g["qty"], g["amount"])
-                continue
-            # キャストに付けた商品: 品名と単価の下に、キャストごとの数量・金額
-            _item(s, g["name"], unit, None, None)
-            for who, (qty, amount) in g["casts"].items():
-                _item(s, who or "（指定なし）", "", qty, amount, indent=1)
-        s.rule()
-        _section_total(s, part)
+    _detail_sections(s, lines, labels)
     _totals(s, totals)
-    _tax_block(s, totals)
+    _tax_block(s, totals.tax_breakdown, bool((totals.settings_snapshot or {}).get("prices_include_tax", True)))
     bm = totals.by_method or {}
     _method_rows(s, (bm.get("cash") or {}).get("total"), (bm.get("card") or {}).get("total"))
     _notes(s, visit, has_paid=has_paid)
@@ -358,30 +354,36 @@ def estimate_slip(cfg: PrinterConfig, visit, tiers: list[dict], present_count: i
     return s
 
 
-# --- レシート（会計のあと） ---------------------------------------------------------------
+# --- 精算伝票（会計のあと。これまでの「レシート」。入金内訳つき） ------------------------------------
 def _valid_payments(checkout) -> list:
     return [p for p in checkout.payments.all() if p.status == "valid"]
 
 
-def receipt_slip(cfg: PrinterConfig, checkout) -> Slip:
-    s = Slip(kind="receipt", title="レシート", columns=cfg.columns())
-    _shop_header(s, cfg)
-    s.rule()
+def receipt_slip(cfg: PrinterConfig, checkout, present_count: int | None = None, *, labels: dict | None = None) -> Slip:
+    """
+    会計のあとの精算伝票（これまでの「レシート」）。会計の前の精算伝票と同じ形（明細・付けたキャストごとの数量）に、入金内訳を足す。
+    金額は会計で確定した値（Checkout のスナップショット）をそのまま並べる。店名・登録番号・会計の日時・税率ごとの金額を入れる。
+    """
+    labels = labels or {}
+    visit = checkout.visit
+    lines = [ln for ln in checkout.lines.all() if ln.status == "active"]
+    s = Slip(kind="receipt", title="精算伝票", columns=cfg.columns())
+    _title(s, "精算伝票", ORN_FRAME)
     if checkout.status == "voided":
         s.text("＊＊ 取消済みの会計 ＊＊", align="center", bold=True)
-    s.text(_dt(checkout.confirmed_at))
-    s.text(f"{checkout.visit.table.name}  伝票 {format_public_id(checkout.visit.public_id)}")
-    s.text(f"会計 {format_public_id(checkout.public_id)}")
-    s.rule()
-    for ln in checkout.lines.all():
-        if ln.status != "active":
-            continue
-        qty = D(ln.quantity)
-        name = ln.name + (f" ×{qty.normalize():f}" if qty != 1 else "")
-        s.pair(name, yen(ln.amount))
-    s.rule()
+    s.feed()
+    _info(s, "印字", _ts(timezone.now()))
+    _info(s, "店舗名", cfg.display_shop_name())
+    _info(s, "テーブル", visit.table.name, _people(visit.guest_count if present_count is None else present_count, visit.guest_count))
+    # 来店 = この会計に入っているセットのいちばん早い開始（セットの明細が無ければ伝票を開いた時刻）
+    starts = [ln.course_entry.started_at for ln in lines if ln.course_entry_id and ln.course_entry]
+    _info(s, "来店", _ts(min(starts, default=visit.opened_at)))
+    _info(s, "会計", _ts(checkout.confirmed_at))
+    s.feed()
+    _detail_sections(s, lines, labels)
     snap = checkout.settings_snapshot or {}
     incl = bool(snap.get("prices_include_tax", True))
+    s.rule("solid")
     s.pair("小計", yen(checkout.subtotal))
     if D(checkout.discount_total) > 0:
         s.pair("値引き", yen(checkout.discount_total, minus=True))
@@ -395,22 +397,27 @@ def receipt_slip(cfg: PrinterConfig, checkout) -> Slip:
     if D(getattr(checkout, "card_fee", 0)) > 0:
         fee_rate = snap.get("card_fee_rate")
         s.pair(f"カード手数料（{_rate(fee_rate)}%）" if fee_rate else "カード手数料", yen(checkout.card_fee))
+    s.rule("solid")
     s.pair("合計", yen(checkout.total), size=2, bold=True)
-    _tax_lines(s, checkout.tax_breakdown, incl)
-    s.rule()
+    _tax_block(s, checkout.tax_breakdown, incl)
+    s.section("入金内訳")
     for p in _valid_payments(checkout):
         if p.method == "cash":
             s.pair("現金", yen(p.amount))
             if p.tendered is not None:
-                s.pair("お預かり", yen(p.tendered))
-                s.pair("お釣り", yen(p.change_amount))
+                s.pair("　お預かり", yen(p.tendered))
+                s.pair("　お釣り", yen(p.change_amount))
         elif p.method == "card":
             s.pair("カード", yen(p.amount))
         elif p.method == "receivable":
             s.pair("後日のお支払い（未収）", yen(p.amount))
+    s.rule()
+    for a in (cfg.address1, cfg.address2, cfg.address3, f"TEL {cfg.phone}" if cfg.phone else "", f"登録番号 {cfg.invoice_number}" if cfg.invoice_number else ""):
+        if a:
+            s.text(a, align="center")
     if cfg.receipt_message:
-        s.rule()
         s.text(cfg.receipt_message, align="center")
+    s.text(f"伝票 {format_public_id(visit.public_id)}  会計 {format_public_id(checkout.public_id)}", align="right")
     return s
 
 

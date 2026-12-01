@@ -68,7 +68,7 @@ function ResultView({ r, loggedIn }: { r: Result; loggedIn: boolean }) {
         {loggedIn && (
           <div className="grid grid-cols-2 gap-3">
             <Link href={`/visits/${r.visit}`} className="btn btn-xl btn-primary">
-              レシート・領収書
+              精算伝票・領収書
             </Link>
             <Link href="/floor" className="btn btn-xl">
               卓一覧へ
