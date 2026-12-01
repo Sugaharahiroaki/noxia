@@ -293,6 +293,31 @@ class EmployeeDesignationBacksView(APIView):
         return Response(designation_backs.employee_payload(request.store, emp))
 
 
+class ProductBacksView(APIView):
+    """
+    商品ごとのバック（この商品が入ったら、付けたキャストに 1 つにつき ○円／売値の ○%）を読み書きする（商品マスターの編集画面）。
+    中身は BackRule の店舗共通ルール（対象「商品」。product_backs）。読む: backs.rules.view。変える: backs.rules.edit。
+    この店舗の商品だけ（別の店舗の商品の ID は拒否）。キャスト個人別のルールには触らない。
+    """
+
+    def get_permissions(self):
+        return [StoreCaps(CAP_BACK_RULES_VIEW, write_caps=(CAP_BACK_RULES_EDIT,))]
+
+    def get(self, request):
+        from . import product_backs
+
+        return Response(product_backs.payload(request.store))
+
+    @transaction.atomic
+    def put(self, request):
+        from . import product_backs
+
+        changes = product_backs.save(request.store, request.user, request.data.get("backs"))
+        if changes:
+            audit(request, "back_rule.product_update", changes=changes)
+        return Response(product_backs.payload(request.store))
+
+
 class BackEntriesView(APIView):
     def get_permissions(self):
         return [StoreCaps(CAP_BACKS_VIEW_ALL)]

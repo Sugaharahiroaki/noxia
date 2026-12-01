@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { PRODUCT_BACKS_URL, ProductBackField, backDraftChanged, backDraftOf, backDraftReady, productBackLabel, saveProductBack, type ProductBackDraft, type ProductBacksPayload } from "@/components/ProductBack";
 import { ConfirmDialog, Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Toggle, type SaveState } from "@/components/ui";
 import { api, downloadFile, newIdempotencyKey } from "@/lib/api";
 import { fmtDateTime, num, todayJst, yen } from "@/lib/format";
@@ -550,9 +551,20 @@ function toForm(p: Product): ProductForm {
 }
 
 function ProductsTab({ canEdit, setSave }: { canEdit: boolean; setSave: (s: SaveState) => void }) {
+  const { can } = useSession();
+  // 商品ごとのバック（この商品が入ったらキャストにいくら）。見るのは backs.rules.view、変えるのは backs.rules.edit
+  const canBackView = can("backs.rules.view");
+  const canBackEdit = can("backs.rules.edit");
   const products = useLoad<Product[]>("/api/store/products");
   const categories = useLoad<Category[]>("/api/store/categories");
-  const [editing, setEditing] = useState<{ id: number | null; form: ProductForm } | null>(null);
+  const backs = useLoad<ProductBacksPayload>(canBackView ? PRODUCT_BACKS_URL : null);
+  const backOf = useMemo(() => new Map((backs.data?.backs ?? []).map((b) => [b.product_id, b])), [backs.data]);
+  // back = null: バックをまだ読み込めていない（欄を出さず、保存でも触らない。読み込み前の「決めない」で設定を消さないため）
+  const [editing, setEditing] = useState<{ id: number | null; form: ProductForm; back: ProductBackDraft | null } | null>(null);
+  const backDraft = (id: number | null) => (backs.data ? backDraftOf(id === null ? null : backOf.get(id)) : null);
+  useEffect(() => {
+    if (backs.data) setEditing((e) => (e && e.back === null ? { ...e, back: backDraftOf(e.id === null ? null : backOf.get(e.id)) } : e));
+  }, [backs.data, backOf]);
   const [catEditing, setCatEditing] = useState<{ id: number | null; name: string; kind: string; sort_order: string; is_active: boolean } | null>(null);
   const [showInactive, setShowInactive] = useState(false);
 
@@ -582,8 +594,14 @@ function ProductsTab({ canEdit, setSave }: { canEdit: boolean; setSave: (s: Save
     };
     setSave({ kind: "saving" });
     try {
-      if (editing.id === null) await api("/api/store/products", { method: "POST", body, idempotencyKey: newIdempotencyKey() });
-      else await api(`/api/store/products/${editing.id}`, { method: "PATCH", body });
+      let id = editing.id;
+      if (id === null) {
+        id = (await api<Product>("/api/store/products", { method: "POST", body, idempotencyKey: newIdempotencyKey() })).id;
+        // バックの保存で失敗しても、もう一度「保存」で同じ商品を二重に作らない
+        setEditing({ ...editing, id });
+        products.reload();
+      } else await api(`/api/store/products/${id}`, { method: "PATCH", body });
+      if (canBackEdit && editing.back && backDraftChanged(editing.back, backOf.get(id))) backs.setData(await saveProductBack(id, editing.back));
       setSave({ kind: "saved" });
       setEditing(null);
       await products.reload();
@@ -615,7 +633,7 @@ function ProductsTab({ canEdit, setSave }: { canEdit: boolean; setSave: (s: Save
       <div className="flex flex-wrap gap-2 items-center">
         {canEdit && (
           <>
-            <button className="btn btn-primary" onClick={() => setEditing({ id: null, form: { ...emptyProduct, category: categories.data?.[0]?.id ?? null } })} disabled={!categories.data?.length}>
+            <button className="btn btn-primary" onClick={() => setEditing({ id: null, form: { ...emptyProduct, category: categories.data?.[0]?.id ?? null }, back: backDraft(null) })} disabled={!categories.data?.length}>
               ＋ 商品を追加
             </button>
             <button className="btn" onClick={() => setCatEditing({ id: null, name: "", kind: "drink", sort_order: "0", is_active: true })}>
@@ -628,7 +646,7 @@ function ProductsTab({ canEdit, setSave }: { canEdit: boolean; setSave: (s: Save
           販売停止も表示
         </label>
       </div>
-      <ErrorBox error={products.error || categories.error} onRetry={() => products.reload(false)} />
+      <ErrorBox error={products.error || categories.error || backs.error} onRetry={() => products.reload(false)} />
       {(products.loading || categories.loading) && <Spinner />}
       {categories.data?.length === 0 && <Empty>カテゴリがありません。先にカテゴリを追加してください。</Empty>}
       {grouped.map(({ cat, items }) => (
@@ -657,10 +675,11 @@ function ProductsTab({ canEdit, setSave }: { canEdit: boolean; setSave: (s: Save
                     {p.stock_mode === "shot" && ` ${num(p.volume_ml)}ml / ${num(p.shot_ml)}ml`}
                     {p.is_bottle_keepable && " ・ キープ可"}
                     {p.cost_price && ` ・ 原価 ${yen(p.cost_price)}`}
+                    {productBackLabel(backOf.get(p.id)) && ` ・ ${productBackLabel(backOf.get(p.id))}`}
                   </div>
                 </div>
                 {canEdit && (
-                  <button className="btn btn-sm" onClick={() => setEditing({ id: p.id, form: toForm(p) })}>
+                  <button className="btn btn-sm" onClick={() => setEditing({ id: p.id, form: toForm(p), back: backDraft(p.id) })}>
                     編集
                   </button>
                 )}
@@ -690,13 +709,18 @@ function ProductsTab({ canEdit, setSave }: { canEdit: boolean; setSave: (s: Save
               <button className="btn" onClick={() => setEditing(null)}>
                 キャンセル
               </button>
-              <button className="btn btn-primary" onClick={saveProduct} disabled={!editing.form.name.trim() || !editing.form.category}>
+              <button className="btn btn-primary" onClick={saveProduct} disabled={!editing.form.name.trim() || !editing.form.category || (!!editing.back && !backDraftReady(editing.back))}>
                 保存
               </button>
             </>
           }
         >
           <ProductFormFields form={editing.form} categories={categories.data ?? []} onChange={(f) => setEditing({ ...editing, form: f })} />
+          {canBackView && editing.back && (
+            <div className="mt-3 pt-3 border-t" style={{ borderColor: "var(--color-border)" }}>
+              <ProductBackField draft={editing.back} onChange={(back) => setEditing({ ...editing, back })} row={editing.id === null ? null : backOf.get(editing.id)} canEdit={canBackEdit} />
+            </div>
+          )}
         </Modal>
       )}
 

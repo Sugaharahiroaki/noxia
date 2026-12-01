@@ -213,11 +213,13 @@ def _end(rule: BackRule, on_date) -> None:
         rule.save(update_fields=["is_active", "updated_at"])
 
 
-def _apply(store, user, target: str, rules: list[BackRule], fields: dict, on_date, *, employee=None, note: str, template: BackRule | None = None) -> BackRule | None:
+def _apply(store, user, target: str, rules: list[BackRule], fields: dict, on_date, *, employee=None, note: str, template: BackRule | None = None,
+           name: str | None = None, extra: dict | None = None) -> BackRule | None:
     """
     効いているルール（rules。先頭が使われている）を fields にする。変わらなければ None。
     いまの営業日に始めたルールはそのまま書き換え、それより前からのルールは前の営業日で終わらせて新しいルールを作る。
     新しいルールの細かい条件は、いまのルール（無ければ template）から引き継ぐ。
+    name・extra は、指名・同伴以外の対象（商品ごとのバック。product_backs）で新しいルールを作るときの名前と、対象を決める項目（product など）。
     """
     cur = rules[0] if rules else None
     if cur is not None and _same(cur, fields):
@@ -232,8 +234,8 @@ def _apply(store, user, target: str, rules: list[BackRule], fields: dict, on_dat
     src = cur or template
     base = {k: getattr(src, k) for k in ("calc_type", "value", *DETAIL_KEYS)} if src is not None else {}
     return BackRule.objects.create(
-        store=store, employee=employee, name=_rule_name(store, target, employee), target_type=target, effective_from=on_date,
-        note=note, created_by=user, **{**base, **fields},
+        store=store, employee=employee, name=name or _rule_name(store, target, employee), target_type=target, effective_from=on_date,
+        note=note, created_by=user, **{**base, **fields, **(extra or {})},
     )
 
 

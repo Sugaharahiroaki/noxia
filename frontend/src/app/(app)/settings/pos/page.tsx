@@ -1,10 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { RequireCaps } from "@/components/common";
 import { DesignationSettings } from "@/components/DesignationSettings";
 import { PrinterSettingsTab } from "@/components/PrinterSettings";
+import { PRODUCT_BACKS_URL, ProductBackField, backDraftChanged, backDraftOf, backDraftReady, productBackLabel, saveProductBack, type ProductBackDraft, type ProductBacksPayload } from "@/components/ProductBack";
 import { useToast } from "@/components/Toast";
 import { Empty, ErrorBox, Spinner } from "@/components/ui";
 import { api, errorMessage, newIdempotencyKey } from "@/lib/api";
@@ -18,6 +19,8 @@ import { useLoad } from "@/lib/useLoad";
  * 項目が 1 つだけの設定（料金・会計アラート・料金計算）は、中央と右を合わせた広いフォームにする。
  * すべて既存の API（store/tables・courses・categories・products・tags、store/settings）につなぐ。
  * 読むのは settings.view、書くのは catalog.edit（マスタ）／settings.edit（店舗設定）。
+ * 商品には「キャストへのバック」（この商品が入ったら 1 つにつき ○円／売値の ○%）の欄も出す。バックの中身は staff/product-backs で、
+ * 見るのは backs.rules.view、変えるのは backs.rules.edit（タブレットでは PC の権限の表の「バック設定の変更」）。
  * プリンター（レシートプリンター 1 台・Bluetooth はエプソンのアプリ経由）は 2026-11-17 に追加（UNIFIED_PLAN 6 章 Q11 を変更）。
  * キッチン印刷・注文チャイム・名称変更は出さない。
  */
@@ -338,6 +341,15 @@ function MasterEditor({ section, ctx, onCategoriesChanged, pane }: { section: Ma
   const [form, setForm] = useState<Row | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // 商品ごとのバック（商品だけ）。back = null: まだ読み込めていない（欄を出さず、保存でも触らない）
+  const hasBack = section.key === "products" && can("backs.rules.view");
+  const canBackEdit = can("backs.rules.edit");
+  const backs = useLoad<ProductBacksPayload>(hasBack ? PRODUCT_BACKS_URL : null);
+  const backOf = useMemo(() => new Map((backs.data?.backs ?? []).map((b) => [b.product_id, b])), [backs.data]);
+  const [back, setBack] = useState<ProductBackDraft | null>(null);
+  useEffect(() => {
+    if (backs.data && selected !== null) setBack((b) => b ?? backDraftOf(typeof selected === "number" ? backOf.get(selected) : null));
+  }, [backs.data, backOf, selected]);
 
   const rows = useMemo(() => (list.data ?? []).filter((r) => q.trim() === "" || section.title(r).includes(q.trim()) || section.sub(r, ctx).includes(q.trim())), [list.data, q, section, ctx]);
 
@@ -350,6 +362,7 @@ function MasterEditor({ section, ctx, onCategoriesChanged, pane }: { section: Ma
       setSelected(r.id!);
       setForm({ ...r });
     }
+    setBack(backs.data ? backDraftOf(r === "new" ? null : backOf.get(r.id!)) : null);
   }
 
   async function save() {
@@ -367,10 +380,16 @@ function MasterEditor({ section, ctx, onCategoriesChanged, pane }: { section: Ma
         body[f.key] = v;
       }
       const saved = selected === "new" ? await api<Row>(section.endpoint, { method: "POST", body }) : await api<Row>(`${section.endpoint}/${selected}`, { method: "PATCH", body });
-      await list.reload();
-      if (section.key === "categories") onCategoriesChanged();
+      // 先に選び直す（このあとのバックの保存で失敗しても、もう一度「決定」で同じものを二重に作らない）
       setSelected(saved.id!);
       setForm({ ...saved });
+      if (hasBack && canBackEdit && back && backDraftChanged(back, backOf.get(saved.id!))) {
+        const d = await saveProductBack(saved.id!, back);
+        backs.setData(d);
+        setBack(backDraftOf(d.backs.find((b) => b.product_id === saved.id)));
+      }
+      await list.reload();
+      if (section.key === "categories") onCategoriesChanged();
       toast.show({ message: `${section.itemLabel}「${section.title(saved)}」を保存しました` });
     } catch (e) {
       setError(errorMessage(e));
@@ -388,6 +407,7 @@ function MasterEditor({ section, ctx, onCategoriesChanged, pane }: { section: Ma
       await list.reload();
       setSelected(dup.id!);
       setForm({ ...dup });
+      setBack(null);
       toast.show({ message: `「${dup.name}」を作りました。名称や料金を直して「決定」を押してください。` });
     } catch (e) {
       setError(errorMessage(e));
@@ -397,6 +417,7 @@ function MasterEditor({ section, ctx, onCategoriesChanged, pane }: { section: Ma
   }
 
   const missing = form ? section.fields.filter((f) => f.required && (form[f.key] === "" || form[f.key] === null || form[f.key] === undefined)).map((f) => f.label) : [];
+  if (hasBack && back && !backDraftReady(back)) missing.push(back.mode === "percent" ? "バックの割合" : "バックの金額");
 
   return (
     <div className="grid gap-2 min-h-0" style={{ gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1.2fr)" }}>
@@ -426,6 +447,7 @@ function MasterEditor({ section, ctx, onCategoriesChanged, pane }: { section: Ma
                   <span className="block font-bold leading-tight truncate">{section.title(r)}</span>
                   <span className="block text-xs truncate" style={{ opacity: 0.8 }}>
                     {section.sub(r, ctx)}
+                    {hasBack && productBackLabel(backOf.get(r.id!)) && ` ・ ${productBackLabel(backOf.get(r.id!))}`}
                   </span>
                 </span>
               </button>
@@ -443,8 +465,15 @@ function MasterEditor({ section, ctx, onCategoriesChanged, pane }: { section: Ma
             <div className="flex-1 overflow-y-auto p-2 space-y-2">
               {!canEdit && <p className="badge badge-warn">見るだけです（変更には商品・卓の編集権限が必要です）</p>}
               {section.fields.map((f) => (
-                <FieldInput key={f.key} spec={f} value={form[f.key]} row={form} ctx={ctx} disabled={!canEdit || busy} onChange={(v) => setForm((x) => ({ ...(x ?? {}), [f.key]: v }))} />
+                <Fragment key={f.key}>
+                  <FieldInput spec={f} value={form[f.key]} row={form} ctx={ctx} disabled={!canEdit || busy} onChange={(v) => setForm((x) => ({ ...(x ?? {}), [f.key]: v }))} />
+                  {/* 商品: 販売価格のすぐ下に、キャストへのバック */}
+                  {hasBack && back && f.key === "price" && (
+                    <ProductBackField draft={back} onChange={setBack} row={typeof selected === "number" ? backOf.get(selected) : null} canEdit={canBackEdit} disabled={!canEdit || busy} large />
+                  )}
+                </Fragment>
               ))}
+              <ErrorBox error={backs.error} onRetry={() => backs.reload(false)} />
             </div>
             <div className="p-2 border-t space-y-1" style={{ borderColor: "var(--color-border)" }}>
               {error && (

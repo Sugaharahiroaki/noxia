@@ -14,6 +14,7 @@ urlpatterns = [
     path("staff/employees/<int:employee_id>/wages", views.EmployeeWagesView.as_view()),
     path("staff/employees/<int:employee_id>/designation-backs", views.EmployeeDesignationBacksView.as_view()),
     path("staff/designation-backs", views.DesignationBacksView.as_view()),
+    path("staff/product-backs", views.ProductBacksView.as_view()),
     path("staff/backs", views.BackEntriesView.as_view()),
     path("staff/backs/adjust", views.BackAdjustmentView.as_view()),
     path("staff/shifts", views.ShiftsView.as_view()),
