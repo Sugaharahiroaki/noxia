@@ -108,10 +108,19 @@ type MyData = {
 };
 type PayPeriod = { id: number; start_date: string; end_date: string; pay_date: string | null; status: string; closed_at: string | null; note: string; statements: { id: number; employee_name: string; worked_minutes: number; wage_amount: string; back_amount: string; gross_amount: string; paid_amount: string; balance_amount: string }[] };
 
+/** 支払集計・バック集計の「名前だけの一覧」（?view=names）。金額は入っていない */
+type StatementName = { employee_id: number; employee_name: string; has_balance: boolean };
+type BackPeople = { from: string; to: string; people: { employee_id: number; employee_name: string }[] };
+type BackList = { summary: { employee_id: number; employee_name: string; confirmed: string; pending: string; count: number }[]; entries: BackEntry[] };
+
 /**
  * 給与・支払い（メニューの「管理」）。
  * 金額の出る画面はここにまとめる: 本日のお渡し（日払い・精算書）／バック集計／支払集計・締め払い。
  * 出勤・退勤を押すだけの画面（金額なし）は /attendance。
+ *
+ * 開いた時点では名前だけを出す（ほかの人の給与・時給・バックが見えないように、金額はサーバーからも読み込まない）。
+ * 名前を押した 1 人だけ明細を読んで出す。一度に開くのは 1 人。
+ * ほかの画面・タブへ移ると、その部品ごと外れるので、開いていた明細は必ず閉じた状態に戻る。
  */
 export default function PayrollPage() {
   const { can, me, store } = useSession();
@@ -134,8 +143,10 @@ export default function PayrollPage() {
         title="給与・支払い"
         subtitle={
           tab === "today"
-            ? "退勤した人のお渡し額（時給×勤務時間＋その日の確定バック）が出ます。手渡ししたら「渡した」を押してください。精算書もここから出せます。"
-            : "勤務時間×時給・送り（ドライバー）・確定バックに基づく支払集計です。所得税・社会保険・割増賃金などの法定控除は含みません（正式な給与計算ではありません）。"
+            ? "名前を押すと、その人の明細とお渡し額（時給×勤務時間＋その日の確定バック）が出ます。手渡ししたら「渡した」を押してください。精算書もここから出せます。"
+            : tab === "backs" || tab === "pay"
+              ? "名前を押すと、その人の明細が出ます。勤務時間×時給・送り（ドライバー）・確定バックに基づく支払集計です。所得税・社会保険・割増賃金などの法定控除は含みません（正式な給与計算ではありません）。"
+              : "勤務時間×時給・送り（ドライバー）・確定バックに基づく支払集計です。所得税・社会保険・割増賃金などの法定控除は含みません（正式な給与計算ではありません）。"
         }
         actions={
           <>
@@ -154,7 +165,7 @@ export default function PayrollPage() {
           「支払集計・締め払い」は、パソコンの「店舗設定・権限」でタブレットに「全員の支払集計・締め払い」を許可すると、ここに出ます。
         </p>
       )}
-      {tab === "today" && <DailyPayoutBoard />}
+      {tab === "today" && <DailyPayoutBoard namesOnly />}
       {tab === "me" && <MyTab setSave={setSave} />}
       {tab === "all" && <AllShiftsTab />}
       {tab === "backs" && <BacksTab />}
@@ -164,6 +175,52 @@ export default function PayrollPage() {
 }
 
 type Tab = "today" | "me" | "all" | "backs" | "pay";
+
+/**
+ * 名前だけの一覧。押した 1 人のところにだけ明細（children）を開く（一度に開くのは 1 人。開いた人は横いっぱいに広げる）。
+ * 明細の中身は、押した人の分だけを呼び出し側が読み込む。
+ */
+function PersonList<P extends { employee_id: number; employee_name: string }>({
+  people,
+  openId,
+  onToggle,
+  badge,
+  children,
+}: {
+  people: P[];
+  openId: number | null;
+  onToggle: (id: number | null) => void;
+  badge?: (p: P) => React.ReactNode;
+  children: (p: P) => React.ReactNode;
+}) {
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 items-start">
+      {people.map((p) => {
+        const open = openId === p.employee_id;
+        return (
+          <div key={p.employee_id} className={`card ${open ? "md:col-span-2 xl:col-span-3" : ""}`} style={open ? { borderColor: "var(--color-accent)", borderWidth: 2 } : undefined}>
+            <button
+              type="button"
+              className="flex items-center justify-between gap-2 w-full text-left"
+              style={{ minHeight: 56 }}
+              onClick={() => onToggle(open ? null : p.employee_id)}
+              aria-expanded={open}
+            >
+              <span className="text-2xl font-bold">{p.employee_name}</span>
+              <span className="flex items-center gap-2 shrink-0">
+                {badge?.(p)}
+                <span className="text-sm" style={{ color: "var(--color-muted)" }}>
+                  {open ? "閉じる ▲" : "▼"}
+                </span>
+              </span>
+            </button>
+            {open && <div className="mt-3 space-y-3">{children(p)}</div>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 function ClockButtons({ shift, employeeId, employeeName, onDone, setSave }: { shift: Shift | null; employeeId: number | "me"; employeeName?: string; onDone: () => Promise<void>; setSave: (s: SaveState) => void }) {
   const [busy, setBusy] = useState(false);
@@ -456,8 +513,15 @@ function BacksTab() {
   const [range, setRange, bd] = useDateRange();
   const from = range?.from ?? "";
   const to = range?.to ?? "";
-  const q = useLoad<{ summary: { employee_id: number; employee_name: string; confirmed: string; pending: string; count: number }[]; entries: BackEntry[] }>(range ? `/api/staff/backs?from=${from}&to=${to}` : null);
+  // 開いた時点では、期間にバックがある人の名前だけ（金額は読み込まない）。名前を押した 1 人の分だけ読む
+  const q = useLoad<BackPeople>(range ? `/api/staff/backs?view=names&from=${from}&to=${to}` : null);
+  const [openId, setOpenId] = useState<number | null>(null);
+  const one = useLoad<BackList>(range && openId !== null ? `/api/staff/backs?from=${from}&to=${to}&employee=${openId}` : null);
   const [err, setErr] = useState<unknown>(null);
+  // 期間を変えたら、開いていた明細を閉じる
+  useEffect(() => {
+    setOpenId(null);
+  }, [from, to]);
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -468,19 +532,27 @@ function BacksTab() {
           </button>
         )}
       </div>
-      <ErrorBox error={q.error || err} />
+      <ErrorBox error={q.error || err} onRetry={() => q.reload(false)} />
       {q.loading && <Spinner />}
+      {q.data && q.data.people.length === 0 && <Empty>この期間のバックはありません</Empty>}
       {q.data && (
-        <>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-            {q.data.summary.map((s) => (
-              <Stat key={s.employee_id} label={s.employee_name} value={yen(s.confirmed)} sub={`未確定 ${yen(s.pending)} ・ ${s.count}件`} />
-            ))}
-          </div>
-          <div className="card">
-            <BackTable backs={q.data.entries} />
-          </div>
-        </>
+        <PersonList people={q.data.people} openId={openId} onToggle={setOpenId}>
+          {(p) => {
+            const s = one.data?.summary.find((x) => x.employee_id === p.employee_id);
+            if (one.error) return <ErrorBox error={one.error} onRetry={() => one.reload(false)} />;
+            // 別の人に開き直した直後は、前の人の分が残っているあいだ読み込み中にする（前の人の金額を出さない）
+            if (one.loading || !one.data || (one.data.summary.length > 0 && !s)) return <Spinner label="明細を読み込み中…" />;
+            return (
+              <>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                  <Stat label="確定バック" value={yen(s?.confirmed ?? 0)} />
+                  <Stat label="未確定" value={yen(s?.pending ?? 0)} sub={`${s?.count ?? 0}件`} />
+                </div>
+                <BackTable backs={one.data.entries} />
+              </>
+            );
+          }}
+        </PersonList>
       )}
     </div>
   );
@@ -491,7 +563,12 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
   const [range, setRange, bd] = useDateRange();
   const from = range?.from ?? "";
   const to = range?.to ?? "";
-  const [statements, setStatements] = useState<Statement[] | null>(null);
+  // 開いた時点では名前と「残額があるか」だけ（金額は読み込まない）。名前を押した 1 人の分だけ読む
+  const [people, setPeople] = useState<StatementName[] | null>(null);
+  const [openId, setOpenId] = useState<number | null>(null);
+  const one = useLoad<Statement[]>(range && openId !== null ? `/api/staff/statements?from=${from}&to=${to}&employee=${openId}` : null);
+  // 固定した明細（全員分の金額が入っている）は、下の「月ごとに明細を固定して残す」を開いたときだけ読む
+  const [showPeriods, setShowPeriods] = useState(false);
   const [periods, setPeriods] = useState<PayPeriod[] | null>(null);
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
@@ -505,11 +582,11 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
     const mine = ++loadSeq.current;
     setBusy(true);
     try {
-      const s = await api<Statement[]>(`/api/staff/statements?from=${from}&to=${to}`);
-      const p = await api<PayPeriod[]>("/api/staff/pay-periods");
+      const s = await api<StatementName[]>(`/api/staff/statements?view=names&from=${from}&to=${to}`);
+      const p = showPeriods ? await api<PayPeriod[]>("/api/staff/pay-periods") : null;
       if (mine !== loadSeq.current) return;
-      setStatements(s);
-      setPeriods(p);
+      setPeople(s);
+      if (p) setPeriods(p);
       setErr(null);
     } catch (e) {
       if (mine === loadSeq.current) setErr(e);
@@ -517,8 +594,16 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
       if (mine === loadSeq.current) setBusy(false);
     }
   }
-  // 期間が決まったら（初期は本日の営業日）集計する
+  async function loadPeriods() {
+    try {
+      setPeriods(await api<PayPeriod[]>("/api/staff/pay-periods"));
+    } catch (e) {
+      setErr(e);
+    }
+  }
+  // 期間が決まったら（初期は本日の営業日）集計する。期間を変えたら、開いていた明細を閉じる
   useEffect(() => {
+    setOpenId(null);
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [range]);
@@ -551,7 +636,14 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <DateRangeBar range={range} onChange={setRange} businessDate={bd} />
-        <button className="btn btn-sm btn-primary" onClick={load} disabled={busy}>
+        <button
+          className="btn btn-sm btn-primary"
+          onClick={() => {
+            load();
+            one.reload();
+          }}
+          disabled={busy}
+        >
           集計する
         </button>
         {can("export.payroll") && (
@@ -561,71 +653,79 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
         )}
       </div>
       <ErrorBox error={err} />
-      {busy && !statements && <Spinner />}
-      {statements && (
-        <div className="card scroll-x">
-          <table className="table num">
-            <thead>
-              <tr>
-                <th>従業員</th>
-                <th>支払方法</th>
-                <th>勤務時間</th>
-                <th>時給分</th>
-                <th>送り</th>
-                <th>確定バック</th>
-                <th>支給対象額</th>
-                <th>渡した額（日払い・締め払いなど）</th>
-                <th>残額（締めで渡す額）</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {statements.map((s) => (
-                <tr key={s.employee_id}>
-                  <td className="font-semibold">{s.employee_name}</td>
-                  <td className="text-sm whitespace-nowrap">{s.payment_method_label}</td>
-                  <td>
-                    {fmtMinutes(s.worked_minutes)}
-                    {s.missing_wage_setting && <span className="badge badge-warn ml-1">時給未設定あり</span>}
-                  </td>
-                  <td>{yen(s.wage_amount)}</td>
-                  <td>{s.send_count > 0 ? `${s.send_count}件 ${yen(s.send_amount)}` : "—"}</td>
-                  <td>{yen(s.back_amount)}</td>
-                  <td className="font-bold">{yen(s.gross_amount)}</td>
-                  <td>
-                    {yen(s.paid_amount)}
-                    {(toInt(s.withheld_amount) > 0 || toInt(s.deducted_amount) > 0) && (
-                      <div className="text-xs" style={{ color: "var(--color-muted)" }}>
-                        {toInt(s.withheld_amount) > 0 && `源泉 ${yen(s.withheld_amount)} `}
-                        {toInt(s.deducted_amount) > 0 && `控除 ${yen(s.deducted_amount)}`}
-                      </div>
-                    )}
-                  </td>
-                  <td className="font-bold" style={{ color: Number(s.balance_amount) < 0 ? "var(--color-danger)" : undefined }}>
-                    {yen(s.balance_amount)}
-                  </td>
-                  <td className="whitespace-nowrap">
-                    <button className="btn btn-sm mr-1" onClick={() => setDaysFor(s)}>
-                      日ごと
+      {busy && !people && <Spinner />}
+      {people && people.length === 0 && <Empty>この店舗に配属されている従業員がいません</Empty>}
+      {people && (
+        <PersonList
+          people={people}
+          openId={openId}
+          onToggle={setOpenId}
+          badge={(p) => (p.has_balance ? <span className="badge badge-warn">残額あり</span> : null)}
+        >
+          {(p) => {
+            const s = one.data?.find((x) => x.employee_id === p.employee_id);
+            if (one.error) return <ErrorBox error={one.error} onRetry={() => one.reload(false)} />;
+            // 別の人に開き直した直後は、前の人の分が残っているあいだ読み込み中にする（前の人の金額を出さない）
+            if (one.loading || !one.data || (one.data.length > 0 && !s)) return <Spinner label="明細を読み込み中…" />;
+            if (!s) return <Empty>この期間の集計はありません</Empty>;
+            const balance = toInt(s.balance_amount);
+            return (
+              <>
+                <div className="text-base" style={{ color: "var(--color-muted)" }}>
+                  {s.payment_method_label} ・ {fmtDate(s.start_date)}〜{fmtDate(s.end_date)}
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                  <Stat
+                    label="勤務時間"
+                    value={fmtMinutes(s.worked_minutes)}
+                    sub={s.missing_wage_setting ? "時給未設定の勤務あり" : `${s.worked_days}日`}
+                    accent={s.missing_wage_setting ? "warn" : undefined}
+                  />
+                  <Stat label="時給分" value={yen(s.wage_amount)} />
+                  {s.send_count > 0 && <Stat label="送り" value={yen(s.send_amount)} sub={`${s.send_count}件`} />}
+                  <Stat label="確定バック" value={yen(s.back_amount)} />
+                  <Stat label="支給対象額" value={yen(s.gross_amount)} />
+                  <Stat
+                    label="渡した額（日払い・締め払いなど）"
+                    value={yen(s.paid_amount)}
+                    sub={
+                      toInt(s.withheld_amount) > 0 || toInt(s.deducted_amount) > 0
+                        ? `${toInt(s.withheld_amount) > 0 ? `源泉 ${yen(s.withheld_amount)} ` : ""}${toInt(s.deducted_amount) > 0 ? `控除 ${yen(s.deducted_amount)}` : ""}`
+                        : undefined
+                    }
+                  />
+                  <Stat label="残額（締めで渡す額）" value={yen(s.balance_amount)} accent={balance > 0 ? "warn" : balance < 0 ? "danger" : undefined} />
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button className="btn" onClick={() => setDaysFor(s)}>
+                    日ごと
+                  </button>
+                  {can("payroll.pay") && (
+                    <button className={`btn ${balance > 0 ? "btn-primary" : ""}`} onClick={() => setPayFor(s)}>
+                      締め払い
                     </button>
-                    {can("payroll.pay") && (
-                      <button className={`btn btn-sm ${toInt(s.balance_amount) > 0 ? "btn-primary" : ""}`} onClick={() => setPayFor(s)}>
-                        締め払い
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <p className="text-xs mt-2" style={{ color: "var(--color-muted)" }}>
-            {statements[0]?.notice ?? "勤務・バックに基づく支払集計です。"} その日のお渡し（日払い）は「本日のお渡し」の「渡した」で記録されます（レジの現金出金と関連付き、二重に数えません）。
-          </p>
-        </div>
+                  )}
+                </div>
+                <p className="text-xs" style={{ color: "var(--color-muted)" }}>
+                  {s.notice} その日のお渡し（日払い）は「本日のお渡し」の「渡した」で記録されます（レジの現金出金と関連付き、二重に数えません）。
+                </p>
+              </>
+            );
+          }}
+        </PersonList>
       )}
-      {periods && (
-        <details className="card space-y-2">
-          <summary className="cursor-pointer text-lg font-semibold">（任意）月ごとに明細を固定して残す</summary>
+      <details
+        className="card space-y-2"
+        onToggle={(e) => {
+          const open = e.currentTarget.open;
+          setShowPeriods(open);
+          if (open && !periods) loadPeriods();
+        }}
+      >
+        <summary className="cursor-pointer text-lg font-semibold">（任意）月ごとに明細を固定して残す</summary>
+        {!periods && <Spinner />}
+        {periods && (
+          <>
           <p className="text-sm" style={{ color: "var(--color-muted)" }}>
             税理士への提出などで、ある期間の明細を変わらない形で残したいときだけ使います。
           </p>
@@ -706,8 +806,9 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
               )}
             </details>
           ))}
-        </details>
-      )}
+          </>
+        )}
+      </details>
       {daysFor && <StatementDaysModal statement={daysFor} onClose={() => setDaysFor(null)} />}
       {payFor && (
         <PaymentModal
@@ -715,7 +816,9 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
           businessDate={bd}
           onClose={() => setPayFor(null)}
           onSaved={async () => {
+            // 渡したら明細を閉じて、名前だけの一覧に戻す（次の人に前の人の額を見せない）
             setPayFor(null);
+            setOpenId(null);
             await load();
           }}
           setSave={setSave}

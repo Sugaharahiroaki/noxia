@@ -50,6 +50,14 @@ def _get_employee(request, employee_id) -> Employee:
     return emp
 
 
+def _names_view(request) -> bool:
+    """
+    ?view=names: 名前（と金額を含まない状態）だけの一覧。
+    「給与・支払い」の画面は開いた時点ではこれだけを読み、名前を押した 1 人の分だけ ?employee=ID で読む（ほかの人の金額を画面に送らない）。
+    """
+    return request.query_params.get("view") == "names"
+
+
 # --- 従業員 -------------------------------------------------------------------
 def _shift_info(store) -> dict:
     """{employee_id: (状態, 時刻)}。出勤中は出勤時刻、退勤済みは退勤時刻。担当を選ぶ画面で「未出勤」を知らせるために使う。"""
@@ -319,6 +327,12 @@ class ProductBacksView(APIView):
 
 
 class BackEntriesView(APIView):
+    """
+    バックの一覧と従業員ごとの合計。
+      ?view=names  : 期間にバックがある人の名前だけ。金額・件数・明細は返さない
+      ?employee=ID : その 1 人の分だけ（この店舗のバックだけを見るので、別の店舗の ID は空）
+    """
+
     def get_permissions(self):
         return [StoreCaps(CAP_BACKS_VIEW_ALL)]
 
@@ -326,6 +340,12 @@ class BackEntriesView(APIView):
         f = parse_date(request.query_params.get("from") or "") or current_business_date(request.store)
         t = parse_date(request.query_params.get("to") or "") or f
         qs = BackEntry.objects.filter(store=request.store, business_date__gte=f, business_date__lte=t).select_related("employee", "visit", "order_line")
+        if _names_view(request):
+            people = sorted(
+                {(e["employee_id"], e["employee__display_name"]) for e in qs.order_by().values("employee_id", "employee__display_name")},
+                key=lambda p: (p[1], p[0]),
+            )
+            return Response({"from": f, "to": t, "people": [{"employee_id": i, "employee_name": n} for i, n in people]})
         if request.query_params.get("employee"):
             qs = qs.filter(employee_id=request.query_params["employee"])
         entries = list(qs[:1000])
@@ -791,7 +811,11 @@ class SettlementPayView(APIView):
 
 
 class StatementsView(APIView):
-    """期間別・個人別の支払集計（締め前のプレビュー）。"""
+    """
+    期間別・個人別の支払集計（締め前のプレビュー）。
+      ?view=names  : 名前と「残額があるか」だけ。金額・勤務時間は返さない
+      ?employee=ID : その 1 人の分だけ（この店舗に配属のない ID は空の一覧）
+    """
 
     def get_permissions(self):
         return [StoreCaps(CAP_PAYROLL_VIEW_ALL)]
@@ -804,7 +828,13 @@ class StatementsView(APIView):
         qs = Employee.objects.filter(company=request.store.company, assignments__store=request.store).distinct()
         if request.query_params.get("employee"):
             qs = qs.filter(id=request.query_params["employee"])
-        return Response([payroll.compute_statement(request.store, emp, f, t) for emp in qs])
+        statements = [payroll.compute_statement(request.store, emp, f, t) for emp in qs]
+        if _names_view(request):
+            return Response([
+                {"employee_id": s["employee_id"], "employee_name": s["employee_name"], "has_balance": D(s["balance_amount"]) > 0}
+                for s in statements
+            ])
+        return Response(statements)
 
 
 class StatementDaysView(APIView):
@@ -893,7 +923,11 @@ def _payout_date(request):
 
 
 class DailyPayoutsView(APIView):
-    """その日の出勤者ごとのお渡し額（時給×勤務時間＋確定バック）と、渡し済み／未渡し。"""
+    """
+    その日の出勤者ごとのお渡し額（時給×勤務時間＋確定バック）と、渡し済み／未渡し。
+      ?view=names  : 名前と状態（勤務中・お渡し待ち など）だけ。金額・時給・バック・勤務時間は返さない
+      ?employee=ID : その 1 人の分だけ（名前を押して明細を開いたとき）。その日の対象者でない ID は 404
+    """
 
     def get_permissions(self):
         return [StoreCaps(CAP_PAYROLL_PAY)]
@@ -902,6 +936,12 @@ class DailyPayoutsView(APIView):
         work_date = _payout_date(request)
         include_rate = CAP_WAGES_VIEW in request.store_access.caps
         employees = payroll.daily_payout_employees(request.store, work_date)
+        one = request.query_params.get("employee")
+        if one not in (None, ""):
+            # 別の店舗・別の会社の従業員の ID は、この店舗のその日の対象者にいないので拒否する
+            employees = [e for e in employees if str(e.id) == str(one)]
+            if not employees:
+                raise ApiError("not_found", "従業員が見つかりません。", status=404)
         rows = [payroll.daily_payout(request.store, e, work_date, include_rate=include_rate) for e in employees]
         # その日に額を決める日払いの人: 月の累計・渡した額・残り（いま渡せる上限）と、先月の残りを付ける
         by_id = {e.id: e for e in employees}
@@ -918,6 +958,24 @@ class DailyPayoutsView(APIView):
         withholding = withholding_enabled(request.store)
         custom = payroll.custom_daily_pay(request.store)
         previous = [D(r["month"]["previous"]["balance_amount"]) for r in custom_rows if D(r["month"]["previous"]["balance_amount"]) > 0]
+        if _names_view(request):
+            # 名前だけの一覧: 金額・時給・バック・勤務時間は返さない（人数と状態だけ）
+            return Response({
+                "work_date": work_date.isoformat(),
+                "rows": [
+                    {"employee_id": r["employee_id"], "employee_name": r["employee_name"], "status": r["status"], "working": r["working"],
+                     "on_break": r["on_break"], "paid_today": D(r["paid_amount"]) > 0}
+                    for r in rows
+                ],
+                "daily_pay_custom": custom,
+                "counts": {
+                    "unpaid_count": len(due),
+                    "working_count": sum(1 for r in rows if r["working"]),
+                    "tax_review_count": sum(1 for r in rows if r.get("tax") and r["tax"]["status"] == "needs_review"),
+                    "previous_count": len(previous),
+                },
+                "has_payments": any(r["payments"] for r in rows),
+            })
         return Response({
             "work_date": work_date.isoformat(),
             "rows": rows,

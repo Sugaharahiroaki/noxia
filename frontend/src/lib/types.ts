@@ -666,6 +666,19 @@ export type DailyPayoutList = {
   notice: string;
 };
 
+/**
+ * 本日のお渡しの「名前だけの一覧」（/api/staff/daily-payouts?view=names）。
+ * 金額・時給・バック・勤務時間は入っていない。名前を押した人の分だけ ?employee=ID で読む
+ */
+export type DailyPayoutNames = {
+  work_date: string;
+  rows: { employee_id: number; employee_name: string; status: DailyPayout["status"]; working: boolean; on_break: boolean; paid_today: boolean }[];
+  daily_pay_custom: boolean;
+  /** 人数だけ（previous_count: 先月の残りがある人数） */
+  counts: { unpaid_count: number; working_count: number; tax_review_count: number; previous_count: number };
+  has_payments: boolean;
+};
+
 export type BusinessDay = {
   id: number;
   date: string;

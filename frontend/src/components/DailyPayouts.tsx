@@ -1,10 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, ApiError, downloadFile, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtMinutes, fmtTime, toInt, yen } from "@/lib/format";
 import { fmtElapsed, UNDO_REASON } from "@/lib/pos";
-import type { CustomPayMonth, DailyPayout, DailyPayoutList, PayoutDeductionOption, PayoutDeductionRow } from "@/lib/types";
+import type { CustomPayMonth, DailyPayout, DailyPayoutList, DailyPayoutNames, PayoutDeductionOption, PayoutDeductionRow } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 import { useNow } from "@/lib/useServerClock";
 import { useToast } from "./Toast";
@@ -138,10 +138,25 @@ const STATUS: Record<DailyPayout["status"], { label: string; cls: string }> = {
  * 本日の出勤・退勤とお渡し（日払い）。
  * 退勤するとお渡し額（時給×勤務時間＋確定バック）が出て、「渡した」でレジ出金と支払記録が同時に1件作られる。
  * compact: 日締め画面用（未出勤の人は出さない・出勤ボタンなし）
+ * namesOnly: 「給与・支払い」の画面用。開いた時点では名前と状態だけを出し（金額は読み込まない）、名前を押した 1 人だけ明細を読んで出す。
+ *            一度に開くのは 1 人。渡したら明細を閉じる。ほかの画面・タブへ移ると（この部品が外れて）閉じた状態に戻る
  */
-export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: boolean; workDate?: string; onChanged?: () => void }) {
-  const q = useLoad<DailyPayoutList>(`/api/staff/daily-payouts${workDate ? `?date=${workDate}` : ""}`, [], { intervalMs: 30000 });
+export function DailyPayoutBoard({ compact, workDate, onChanged, namesOnly }: { compact?: boolean; workDate?: string; onChanged?: () => void; namesOnly?: boolean }) {
+  const dateQuery = workDate ? `date=${workDate}` : "";
+  const listPath = `/api/staff/daily-payouts${dateQuery ? `?${dateQuery}` : ""}`;
+  const onePath = (employeeId: number) => `/api/staff/daily-payouts?employee=${employeeId}${dateQuery ? `&${dateQuery}` : ""}`;
+  const q = useLoad<DailyPayoutList>(namesOnly ? null : listPath, [], { intervalMs: 30000 });
+  // 名前だけの一覧（金額なし）と、開いている 1 人の明細
+  const names = useLoad<DailyPayoutNames>(namesOnly ? `/api/staff/daily-payouts?view=names${dateQuery ? `&${dateQuery}` : ""}` : null, [], { intervalMs: 30000 });
+  const [openId, setOpenId] = useState<number | null>(null);
+  const one = useLoad<DailyPayoutList>(namesOnly && openId !== null ? onePath(openId) : null, [], { intervalMs: 30000 });
+  // トーストの「取り消す」など、あとから呼ばれる処理が古い読み込み先を使わないように、いまの読み込みを持っておく
+  const loads = useRef({ q, names, one, openId });
+  loads.current = { q, names, one, openId };
   const toast = useToast();
+  // 名前だけの一覧: ほかの画面・タブへ移るときは、金額の入った通知（「○○さんに ¥… 渡しました」）も一緒に消す
+  const hideToast = toast.hide;
+  useEffect(() => (namesOnly ? () => hideToast() : undefined), [namesOnly, hideToast]);
   const now = useNow(15000);
   const [busy, setBusy] = useState<number | null>(null);
   const [payTarget, setPayTarget] = useState<{ row: DailyPayout; greeting?: boolean } | null>(null);
@@ -153,8 +168,14 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
   const [sendTarget, setSendTarget] = useState<DailyPayout | null>(null);
   const [err, setErr] = useState<unknown>(null);
 
-  async function refresh() {
-    await q.reload();
+  /** closeDetail: 名前だけの一覧で、開いていた明細を閉じる（渡したあと。次の人に前の人の額を見せない） */
+  async function refresh(closeDetail = false) {
+    const cur = loads.current;
+    if (!namesOnly) await cur.q.reload();
+    else if (closeDetail) {
+      setOpenId(null);
+      await cur.names.reload();
+    } else await Promise.all([cur.names.reload(), cur.one.reload()]);
     onChanged?.();
   }
 
@@ -170,13 +191,21 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
       else if (action === "out")
         await api(`/api/staff/shifts/${row.open_shift_id}/clock-out`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: sendCount !== undefined ? { send_count: sendCount } : {} });
       else await api(`/api/staff/shifts/${row.open_shift_id}/break`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { action: row.on_break ? "end" : "start" } });
-      const list = await api<DailyPayoutList>(`/api/staff/daily-payouts${workDate ? `?date=${workDate}` : ""}`);
-      q.setData(list);
+      let after: DailyPayout | undefined;
+      if (namesOnly) {
+        // 名前だけの一覧: 押した 1 人の分だけ読み直す
+        const [d] = await Promise.all([api<DailyPayoutList>(onePath(row.employee_id)), loads.current.names.reload()]);
+        if (loads.current.openId === row.employee_id) loads.current.one.setData(d);
+        after = d.rows.find((r) => r.employee_id === row.employee_id);
+      } else {
+        const list = await api<DailyPayoutList>(listPath);
+        q.setData(list);
+        after = list.rows.find((r) => r.employee_id === row.employee_id);
+      }
       onChanged?.();
       if (action === "in") toast.show({ message: `${row.employee_name}さん 出勤しました` });
       if (action === "break") toast.show({ message: `${row.employee_name}さん ${row.on_break ? "休憩終了" : "休憩開始"}`, tone: "info" });
       if (action === "out") {
-        const after = list.rows.find((r) => r.employee_id === row.employee_id);
         // 退勤したら、そのままお渡し額を出す（その日に額を決める日払いの人は、金額を入れる画面。渡さなくてもよい）
         if (after && (after.status === "ready" || after.status === "partial")) setPayTarget({ row: after, greeting: true });
         else if (after && after.status === "custom" && after.month && toInt(after.month.available_amount) > 0) setMonthTarget({ row: after, greeting: true });
@@ -199,7 +228,7 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
     const body: Record<string, unknown> = { employee_id: row.employee_id, work_date: row.work_date, expected_amount: String(req.expected), deductions: req.deductions };
     if (req.amount !== undefined) body.amount = req.amount;
     const r = await api<PayResult>("/api/staff/daily-payouts/pay", { method: "POST", idempotencyKey: newIdempotencyKey(), body });
-    await refresh();
+    await refresh(true);
     toast.show({
       message:
         `${row.employee_name}さんに ${yen(r.amount)} 渡しました（レジから出金）` +
@@ -226,7 +255,7 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
     const body: Record<string, unknown> = { employee_id: row.employee_id, amount: req.amount, expected_available: req.expectedAvailable };
     if (req.deductions !== null) body.deductions = req.deductions;
     const r = await api<CustomPayResult>("/api/staff/daily-payouts/custom", { method: "POST", idempotencyKey: newIdempotencyKey(), body });
-    await refresh();
+    await refresh(true);
     toast.show({
       message:
         `${row.employee_name}さんに ${yen(r.amount)} 渡しました（レジから出金）・今月の残り ${yen(r.month.available_amount)}` +
@@ -247,13 +276,285 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
     });
   }
 
-  if (q.loading) return <Spinner label="出勤者を読み込み中…" />;
+  if (namesOnly ? names.loading : q.loading) return <Spinner label="出勤者を読み込み中…" />;
   const data = q.data;
   const rows = (data?.rows ?? []).filter((r) => !compact || r.status !== "absent");
+  const nameRows = (names.data?.rows ?? []).filter((r) => !compact || r.status !== "absent");
+  const badgeStyle = { fontSize: "1.05rem", padding: "6px 12px" };
+
+  /** 1 人分のカード（明細・お渡し額・ボタン）。onClose: 名前だけの一覧で開いた明細を閉じる */
+  const card = (r: DailyPayout, onClose?: () => void) => {
+    const st = STATUS[r.status];
+    const open = r.shifts.find((s) => !s.clock_out);
+    const due = r.status === "ready" || r.status === "partial";
+    // その日に額を決める日払い: お渡し待ちにしない。今月の残りを出して、渡すときに金額を入れる
+    const custom = customPlan(r);
+    const month = custom && !r.working ? r.month : undefined;
+    const paidToday = custom && toInt(r.paid_amount) > 0;
+    const available = month ? toInt(month.available_amount) : 0;
+    return (
+      <div
+        key={r.employee_id}
+        className="card space-y-2"
+        style={due ? { borderColor: "var(--color-warn)", borderWidth: 2 } : r.status === "paid" ? { borderColor: "var(--color-ok)" } : onClose ? { borderColor: "var(--color-accent)", borderWidth: 2 } : undefined}
+      >
+        <div className="flex items-center justify-between gap-2">
+          {onClose ? (
+            <button type="button" className="text-left flex-1" onClick={onClose} aria-expanded="true">
+              <span className="text-3xl font-bold">{r.employee_name}</span>
+            </button>
+          ) : (
+            <div className="text-3xl font-bold">{r.employee_name}</div>
+          )}
+          <span className={paidToday && r.status === "custom" ? "badge badge-ok" : st.cls} style={{ fontSize: "1rem", padding: "6px 10px" }}>
+            {r.on_break
+              ? "休憩中"
+              : paidToday && r.status === "custom"
+                ? "✓ 本日渡した"
+                : r.status === "paid" && settlementPlan(r) && toInt(r.carry_amount) > 0
+                  ? "✓ 日払い済み"
+                  : st.label}
+          </span>
+        </div>
+        {custom && (
+          <div className="text-base" style={{ color: "var(--color-muted)" }}>
+            日払いは、その日に決めた額を渡します（渡さない日があってもOK・残りは月末締め）
+          </div>
+        )}
+        {settlementPlan(r) && (
+          <div className="text-base" style={{ color: "var(--color-muted)" }}>
+            日払い＋締め払い（1日 {yen(r.daily_fixed_amount)}）
+          </div>
+        )}
+        {r.pay_plan === "monthly" && (
+          <div className="text-base" style={{ color: "var(--color-muted)" }}>
+            {r.payment_method_label}。今日は渡しません（月末に「支払集計・締め払い」で渡します）。
+          </div>
+        )}
+
+        {r.status === "absent" && !compact && (
+          <button className="btn btn-xl btn-ok w-full" disabled={busy !== null} onClick={() => clock(r, "in")}>
+            {busy === r.employee_id ? "記録中…" : "出勤"}
+          </button>
+        )}
+
+        {r.working && open && (
+          <>
+            <div className="text-lg num">
+              {fmtTime(open.clock_in)} から ・ <strong className="text-2xl">{fmtElapsed(open.clock_in, now)}</strong> 勤務中
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button className="btn btn-lg" disabled={busy !== null} onClick={() => clock(r, "break")}>
+                {r.on_break ? "休憩終了" : "休憩開始"}
+              </button>
+              <button className="btn btn-lg btn-danger" disabled={busy !== null} onClick={() => clock(r, "out")}>
+                {busy === r.employee_id ? "記録中…" : "退勤"}
+              </button>
+            </div>
+          </>
+        )}
+
+        {!r.working && r.status !== "absent" && (
+          <div className="text-lg num space-y-0.5">
+            <div className="flex justify-between">
+              <span>
+                勤務 {fmtMinutes(r.worked_minutes)}
+                {r.shifts.length > 0 && (
+                  <span className="text-base ml-1" style={{ color: "var(--color-muted)" }}>
+                    （{r.shifts.map((s) => `${fmtTime(s.clock_in)}〜${fmtTime(s.clock_out)}`).join("、")}）
+                  </span>
+                )}
+              </span>
+              <span>{yen(r.wage_amount)}</span>
+            </div>
+            {(r.send_rate || r.send_count > 0) && (
+              <div className="flex justify-between">
+                <span>送り {r.send_count}件</span>
+                <span>{yen(r.send_amount)}</span>
+              </div>
+            )}
+            <div className="flex justify-between">
+              <span>バック</span>
+              <span>{yen(r.back_confirmed)}</span>
+            </div>
+            {toInt(r.back_pending) > 0 && (
+              <div className="text-base" style={{ color: "var(--color-muted)" }}>
+                ※ 未確定のバック {yen(r.back_pending)}（未会計・ツケ回収待ち）は含みません
+              </div>
+            )}
+            {(toInt(r.withheld_amount) > 0 || pendingDeductions(r).tax > 0) && (
+              <div className="flex justify-between">
+                <span>源泉所得税（お店が預かる）</span>
+                <span>−{yen(toInt(r.withheld_amount) + pendingDeductions(r).tax)}</span>
+              </div>
+            )}
+            {(toInt(r.deducted_amount) > 0 || pendingDeductions(r).other > 0) && (
+              <div className="flex justify-between">
+                <span>{deductionLabels(r)}</span>
+                <span>−{yen(toInt(r.deducted_amount) + pendingDeductions(r).other)}</span>
+              </div>
+            )}
+            {toInt(r.paid_amount) > 0 && (
+              <div className="flex justify-between" style={{ color: "var(--color-ok)" }}>
+                <span>{custom ? "本日渡した" : "お渡し済み"}</span>
+                <span>{yen(r.paid_amount)}</span>
+              </div>
+            )}
+            <TaxNote r={r} />
+          </div>
+        )}
+
+        {r.status === "missing_wage" && (
+          <p className="text-lg font-bold" style={{ color: "var(--color-danger)" }}>
+            時給が未設定のため計算できません。オーナーが「従業員管理」で時給を設定してください。
+          </p>
+        )}
+
+        {due && (
+          <>
+            <div className="flex items-baseline justify-between pt-1">
+              <span className="text-xl">{settlementPlan(r) ? "お渡し（日払い）" : "お渡し"}</span>
+              <span className="font-bold num" style={{ fontSize: "2.6rem", lineHeight: 1.1, color: "var(--color-warn)" }}>
+                {yen(r.daily_due_amount)}
+              </span>
+            </div>
+            {settlementPlan(r) && toInt(r.carry_amount) > 0 && (
+              <div className="flex justify-between text-lg num" style={{ color: "var(--color-accent)" }}>
+                <span>締めに回す</span>
+                <span>{yen(r.carry_amount)}</span>
+              </div>
+            )}
+            <button className="btn btn-xl btn-ok w-full" onClick={() => setPayTarget({ row: r })}>
+              渡した（{yen(r.daily_due_amount)}）
+            </button>
+            <button className="btn btn-sm btn-ghost w-full" onClick={() => setCustomTarget(r)}>
+              金額を変えて渡す
+            </button>
+          </>
+        )}
+
+        {month && r.status !== "absent" && (
+          <>
+            <div className="card-2 text-lg num space-y-0.5">
+              <div className="flex justify-between">
+                <span>今月の累計（{month.worked_days}日）</span>
+                <span>{yen(month.gross_amount)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>今月渡した額</span>
+                <span>−{yen(month.paid_amount)}</span>
+              </div>
+              {toInt(month.withheld_amount) + toInt(month.deducted_amount) > 0 && (
+                <div className="flex justify-between">
+                  <span>控除・源泉所得税（引いた分）</span>
+                  <span>−{yen(toInt(month.withheld_amount) + toInt(month.deducted_amount))}</span>
+                </div>
+              )}
+              {toInt(month.other_deduction_amount) + toInt(month.withholding_amount) > 0 && (
+                <div className="flex justify-between">
+                  <span>控除・源泉所得税（これから引く分）</span>
+                  <span>−{yen(toInt(month.other_deduction_amount) + toInt(month.withholding_amount))}</span>
+                </div>
+              )}
+              <div className="flex items-baseline justify-between pt-1">
+                <span className="text-xl">今月の残り</span>
+                <span className="font-bold" style={{ fontSize: "2.2rem", lineHeight: 1.1, color: "var(--color-accent)" }}>
+                  {yen(month.available_amount)}
+                </span>
+              </div>
+            </div>
+            {available > 0 && r.status !== "missing_wage" && (
+              <button className="btn btn-xl btn-ok w-full" onClick={() => setMonthTarget({ row: r })}>
+                日払いを渡す（金額を入れる）
+              </button>
+            )}
+          </>
+        )}
+        {month && r.status === "absent" && available > 0 && (
+          <div className="flex items-center justify-between gap-2 text-lg num">
+            <span>
+              今月の残り <strong>{yen(month.available_amount)}</strong>
+            </span>
+            <button className="btn btn-sm" onClick={() => setMonthTarget({ row: r })}>
+              日払いを渡す
+            </button>
+          </div>
+        )}
+        {month?.previous && toInt(month.previous.balance_amount) > 0 && (
+          <div className="text-base num" style={{ color: "var(--color-warn)" }}>
+            先月の残り {yen(month.previous.balance_amount)}（「支払集計・締め払い」で期間を「先月」にして渡します）
+          </div>
+        )}
+
+        {r.status === "paid" && settlementPlan(r) && toInt(r.carry_amount) > 0 && (
+          <div className="flex justify-between text-lg num" style={{ color: "var(--color-accent)" }}>
+            <span>締めに回す</span>
+            <span>{yen(r.carry_amount)}</span>
+          </div>
+        )}
+        {(r.status === "paid" || (paidToday && !r.working)) && (
+          <div className="flex items-center justify-between">
+            <span className="text-2xl font-bold num" style={{ color: "var(--color-ok)" }}>
+              ✓ {yen(r.paid_amount)}
+              <span className="text-base font-normal ml-2">{r.payments.map((p) => fmtTime(p.paid_at)).join("・")}</span>
+            </span>
+            <span className="flex gap-1">
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={() => downloadFile(`/api/accounting/daily-payouts.pdf?date=${r.work_date}&employee=${r.employee_id}`).catch(setErr)}
+              >
+                精算書
+              </button>
+              <button className="btn btn-sm btn-ghost" onClick={() => setUndoTarget(r)}>
+                取り消す
+              </button>
+            </span>
+          </div>
+        )}
+        {onClose && (
+          <button type="button" className="btn w-full" onClick={onClose}>
+            閉じる
+          </button>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-3">
-      <ErrorBox error={q.error || err} onRetry={() => q.reload(false)} />
+      <ErrorBox error={(namesOnly ? names.error : q.error) || err} onRetry={() => (namesOnly ? names.reload(false) : q.reload(false))} />
+      {namesOnly && names.data && (
+        <div className="flex flex-wrap items-center gap-2 text-lg">
+          {names.data.counts.unpaid_count > 0 && (
+            <span className="badge badge-warn" style={badgeStyle}>
+              お渡し待ち {names.data.counts.unpaid_count}名
+            </span>
+          )}
+          {names.data.counts.working_count > 0 && (
+            <span className="badge badge-accent" style={badgeStyle}>
+              勤務中 {names.data.counts.working_count}名
+            </span>
+          )}
+          {names.data.counts.previous_count > 0 && (
+            <span className="badge badge-warn" style={badgeStyle}>
+              先月の残りがある人 {names.data.counts.previous_count}名
+            </span>
+          )}
+          {names.data.counts.tax_review_count > 0 && (
+            <span className="badge badge-warn" style={badgeStyle}>
+              税務区分の確認待ち {names.data.counts.tax_review_count}名
+            </span>
+          )}
+          <span className="text-base" style={{ color: "var(--color-muted)" }}>
+            名前を押すと、その人の明細とお渡し額が出ます。
+          </span>
+          {names.data.has_payments && (
+            <button className="btn btn-sm ml-auto" onClick={() => downloadFile(`/api/accounting/daily-payouts.pdf?date=${names.data!.work_date}`).catch(setErr)}>
+              日払い精算書（PDF）
+            </button>
+          )}
+        </div>
+      )}
       {data && (
         <div className="flex flex-wrap gap-2 text-lg">
           <span className="badge" style={{ fontSize: "1.05rem", padding: "6px 12px" }}>
@@ -304,243 +605,64 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
           )}
         </div>
       )}
-      {rows.length === 0 && (
+      {(namesOnly ? nameRows : rows).length === 0 && (
         <p className="text-lg" style={{ color: "var(--color-muted)" }}>
           {compact ? "本日の出勤者はいません。" : "この店舗に配属されている従業員がいません。"}
         </p>
       )}
-      <div className={`grid grid-cols-1 md:grid-cols-2 ${compact ? "" : "xl:grid-cols-3"} gap-3`}>
-        {rows.map((r) => {
-          const st = STATUS[r.status];
-          const open = r.shifts.find((s) => !s.clock_out);
-          const due = r.status === "ready" || r.status === "partial";
-          // その日に額を決める日払い: お渡し待ちにしない。今月の残りを出して、渡すときに金額を入れる
-          const custom = customPlan(r);
-          const month = custom && !r.working ? r.month : undefined;
-          const paidToday = custom && toInt(r.paid_amount) > 0;
-          const available = month ? toInt(month.available_amount) : 0;
-          return (
-            <div
-              key={r.employee_id}
-              className="card space-y-2"
-              style={due ? { borderColor: "var(--color-warn)", borderWidth: 2 } : r.status === "paid" ? { borderColor: "var(--color-ok)" } : undefined}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-3xl font-bold">{r.employee_name}</div>
-                <span className={paidToday && r.status === "custom" ? "badge badge-ok" : st.cls} style={{ fontSize: "1rem", padding: "6px 10px" }}>
-                  {r.on_break
-                    ? "休憩中"
-                    : paidToday && r.status === "custom"
-                      ? "✓ 本日渡した"
-                      : r.status === "paid" && settlementPlan(r) && toInt(r.carry_amount) > 0
-                        ? "✓ 日払い済み"
-                        : st.label}
+      {namesOnly ? (
+        // 名前だけの一覧: 押した 1 人だけ明細を読んで出す（ほかの人の金額は読み込んでいない）
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 items-start">
+          {nameRows.map((n) => {
+            if (openId === n.employee_id) {
+              const r = one.data?.rows.find((x) => x.employee_id === n.employee_id);
+              if (r) return card(r, () => setOpenId(null));
+              return (
+                <div key={n.employee_id} className="card space-y-2" style={{ borderColor: "var(--color-accent)", borderWidth: 2 }}>
+                  <button type="button" className="text-left w-full" onClick={() => setOpenId(null)} aria-expanded="true">
+                    <span className="text-3xl font-bold">{n.employee_name}</span>
+                  </button>
+                  {one.error ? <ErrorBox error={one.error} onRetry={() => one.reload(false)} /> : <Spinner label="明細を読み込み中…" />}
+                  <button type="button" className="btn w-full" onClick={() => setOpenId(null)}>
+                    閉じる
+                  </button>
+                </div>
+              );
+            }
+            const st = STATUS[n.status];
+            const paidCustom = n.status === "custom" && n.paid_today;
+            const due = n.status === "ready" || n.status === "partial";
+            return (
+              <button
+                key={n.employee_id}
+                type="button"
+                className="card flex items-center justify-between gap-2 w-full text-left"
+                style={{ minHeight: 84, ...(due ? { borderColor: "var(--color-warn)", borderWidth: 2 } : n.status === "paid" ? { borderColor: "var(--color-ok)" } : {}) }}
+                onClick={() => setOpenId(n.employee_id)}
+                aria-expanded="false"
+              >
+                <span className="text-3xl font-bold">{n.employee_name}</span>
+                <span className={paidCustom ? "badge badge-ok" : st.cls} style={{ fontSize: "1rem", padding: "6px 10px" }}>
+                  {n.on_break ? "休憩中" : paidCustom ? "✓ 本日渡した" : st.label}
                 </span>
-              </div>
-              {custom && (
-                <div className="text-base" style={{ color: "var(--color-muted)" }}>
-                  日払いは、その日に決めた額を渡します（渡さない日があってもOK・残りは月末締め）
-                </div>
-              )}
-              {settlementPlan(r) && (
-                <div className="text-base" style={{ color: "var(--color-muted)" }}>
-                  日払い＋締め払い（1日 {yen(r.daily_fixed_amount)}）
-                </div>
-              )}
-              {r.pay_plan === "monthly" && (
-                <div className="text-base" style={{ color: "var(--color-muted)" }}>
-                  {r.payment_method_label}。今日は渡しません（月末に「支払集計・締め払い」で渡します）。
-                </div>
-              )}
-
-              {r.status === "absent" && !compact && (
-                <button className="btn btn-xl btn-ok w-full" disabled={busy !== null} onClick={() => clock(r, "in")}>
-                  {busy === r.employee_id ? "記録中…" : "出勤"}
-                </button>
-              )}
-
-              {r.working && open && (
-                <>
-                  <div className="text-lg num">
-                    {fmtTime(open.clock_in)} から ・ <strong className="text-2xl">{fmtElapsed(open.clock_in, now)}</strong> 勤務中
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button className="btn btn-lg" disabled={busy !== null} onClick={() => clock(r, "break")}>
-                      {r.on_break ? "休憩終了" : "休憩開始"}
-                    </button>
-                    <button className="btn btn-lg btn-danger" disabled={busy !== null} onClick={() => clock(r, "out")}>
-                      {busy === r.employee_id ? "記録中…" : "退勤"}
-                    </button>
-                  </div>
-                </>
-              )}
-
-              {!r.working && r.status !== "absent" && (
-                <div className="text-lg num space-y-0.5">
-                  <div className="flex justify-between">
-                    <span>
-                      勤務 {fmtMinutes(r.worked_minutes)}
-                      {r.shifts.length > 0 && (
-                        <span className="text-base ml-1" style={{ color: "var(--color-muted)" }}>
-                          （{r.shifts.map((s) => `${fmtTime(s.clock_in)}〜${fmtTime(s.clock_out)}`).join("、")}）
-                        </span>
-                      )}
-                    </span>
-                    <span>{yen(r.wage_amount)}</span>
-                  </div>
-                  {(r.send_rate || r.send_count > 0) && (
-                    <div className="flex justify-between">
-                      <span>送り {r.send_count}件</span>
-                      <span>{yen(r.send_amount)}</span>
-                    </div>
-                  )}
-                  <div className="flex justify-between">
-                    <span>バック</span>
-                    <span>{yen(r.back_confirmed)}</span>
-                  </div>
-                  {toInt(r.back_pending) > 0 && (
-                    <div className="text-base" style={{ color: "var(--color-muted)" }}>
-                      ※ 未確定のバック {yen(r.back_pending)}（未会計・ツケ回収待ち）は含みません
-                    </div>
-                  )}
-                  {(toInt(r.withheld_amount) > 0 || pendingDeductions(r).tax > 0) && (
-                    <div className="flex justify-between">
-                      <span>源泉所得税（お店が預かる）</span>
-                      <span>−{yen(toInt(r.withheld_amount) + pendingDeductions(r).tax)}</span>
-                    </div>
-                  )}
-                  {(toInt(r.deducted_amount) > 0 || pendingDeductions(r).other > 0) && (
-                    <div className="flex justify-between">
-                      <span>{deductionLabels(r)}</span>
-                      <span>−{yen(toInt(r.deducted_amount) + pendingDeductions(r).other)}</span>
-                    </div>
-                  )}
-                  {toInt(r.paid_amount) > 0 && (
-                    <div className="flex justify-between" style={{ color: "var(--color-ok)" }}>
-                      <span>{custom ? "本日渡した" : "お渡し済み"}</span>
-                      <span>{yen(r.paid_amount)}</span>
-                    </div>
-                  )}
-                  <TaxNote r={r} />
-                </div>
-              )}
-
-              {r.status === "missing_wage" && (
-                <p className="text-lg font-bold" style={{ color: "var(--color-danger)" }}>
-                  時給が未設定のため計算できません。オーナーが「従業員管理」で時給を設定してください。
-                </p>
-              )}
-
-              {due && (
-                <>
-                  <div className="flex items-baseline justify-between pt-1">
-                    <span className="text-xl">{settlementPlan(r) ? "お渡し（日払い）" : "お渡し"}</span>
-                    <span className="font-bold num" style={{ fontSize: "2.6rem", lineHeight: 1.1, color: "var(--color-warn)" }}>
-                      {yen(r.daily_due_amount)}
-                    </span>
-                  </div>
-                  {settlementPlan(r) && toInt(r.carry_amount) > 0 && (
-                    <div className="flex justify-between text-lg num" style={{ color: "var(--color-accent)" }}>
-                      <span>締めに回す</span>
-                      <span>{yen(r.carry_amount)}</span>
-                    </div>
-                  )}
-                  <button className="btn btn-xl btn-ok w-full" onClick={() => setPayTarget({ row: r })}>
-                    渡した（{yen(r.daily_due_amount)}）
-                  </button>
-                  <button className="btn btn-sm btn-ghost w-full" onClick={() => setCustomTarget(r)}>
-                    金額を変えて渡す
-                  </button>
-                </>
-              )}
-
-              {month && r.status !== "absent" && (
-                <>
-                  <div className="card-2 text-lg num space-y-0.5">
-                    <div className="flex justify-between">
-                      <span>今月の累計（{month.worked_days}日）</span>
-                      <span>{yen(month.gross_amount)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>今月渡した額</span>
-                      <span>−{yen(month.paid_amount)}</span>
-                    </div>
-                    {toInt(month.withheld_amount) + toInt(month.deducted_amount) > 0 && (
-                      <div className="flex justify-between">
-                        <span>控除・源泉所得税（引いた分）</span>
-                        <span>−{yen(toInt(month.withheld_amount) + toInt(month.deducted_amount))}</span>
-                      </div>
-                    )}
-                    {toInt(month.other_deduction_amount) + toInt(month.withholding_amount) > 0 && (
-                      <div className="flex justify-between">
-                        <span>控除・源泉所得税（これから引く分）</span>
-                        <span>−{yen(toInt(month.other_deduction_amount) + toInt(month.withholding_amount))}</span>
-                      </div>
-                    )}
-                    <div className="flex items-baseline justify-between pt-1">
-                      <span className="text-xl">今月の残り</span>
-                      <span className="font-bold" style={{ fontSize: "2.2rem", lineHeight: 1.1, color: "var(--color-accent)" }}>
-                        {yen(month.available_amount)}
-                      </span>
-                    </div>
-                  </div>
-                  {available > 0 && r.status !== "missing_wage" && (
-                    <button className="btn btn-xl btn-ok w-full" onClick={() => setMonthTarget({ row: r })}>
-                      日払いを渡す（金額を入れる）
-                    </button>
-                  )}
-                </>
-              )}
-              {month && r.status === "absent" && available > 0 && (
-                <div className="flex items-center justify-between gap-2 text-lg num">
-                  <span>
-                    今月の残り <strong>{yen(month.available_amount)}</strong>
-                  </span>
-                  <button className="btn btn-sm" onClick={() => setMonthTarget({ row: r })}>
-                    日払いを渡す
-                  </button>
-                </div>
-              )}
-              {month?.previous && toInt(month.previous.balance_amount) > 0 && (
-                <div className="text-base num" style={{ color: "var(--color-warn)" }}>
-                  先月の残り {yen(month.previous.balance_amount)}（「支払集計・締め払い」で期間を「先月」にして渡します）
-                </div>
-              )}
-
-              {r.status === "paid" && settlementPlan(r) && toInt(r.carry_amount) > 0 && (
-                <div className="flex justify-between text-lg num" style={{ color: "var(--color-accent)" }}>
-                  <span>締めに回す</span>
-                  <span>{yen(r.carry_amount)}</span>
-                </div>
-              )}
-              {(r.status === "paid" || (paidToday && !r.working)) && (
-                <div className="flex items-center justify-between">
-                  <span className="text-2xl font-bold num" style={{ color: "var(--color-ok)" }}>
-                    ✓ {yen(r.paid_amount)}
-                    <span className="text-base font-normal ml-2">{r.payments.map((p) => fmtTime(p.paid_at)).join("・")}</span>
-                  </span>
-                  <span className="flex gap-1">
-                    <button
-                      className="btn btn-sm btn-ghost"
-                      onClick={() => downloadFile(`/api/accounting/daily-payouts.pdf?date=${r.work_date}&employee=${r.employee_id}`).catch(setErr)}
-                    >
-                      精算書
-                    </button>
-                    <button className="btn btn-sm btn-ghost" onClick={() => setUndoTarget(r)}>
-                      取り消す
-                    </button>
-                  </span>
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-      {data && (
-        <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-          {data.notice} 渡した金額はレジの現金出金（日払い）として記録され、レジ締めの理論現金から差し引かれます。
-        </p>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div className={`grid grid-cols-1 md:grid-cols-2 ${compact ? "" : "xl:grid-cols-3"} gap-3`}>{rows.map((r) => card(r))}</div>
       )}
+      {namesOnly
+        ? names.data && (
+            <p className="text-sm" style={{ color: "var(--color-muted)" }}>
+              {one.data?.notice} 渡した金額はレジの現金出金（日払い）として記録され、レジ締めの理論現金から差し引かれます。ほかの画面に移ると、開いていた明細は閉じます。
+            </p>
+          )
+        : data && (
+            <p className="text-sm" style={{ color: "var(--color-muted)" }}>
+              {data.notice} 渡した金額はレジの現金出金（日払い）として記録され、レジ締めの理論現金から差し引かれます。
+            </p>
+          )}
 
       {payTarget && (
         <PayConfirm
@@ -552,7 +674,7 @@ export function DailyPayoutBoard({ compact, workDate, onChanged }: { compact?: b
             setPayTarget(null);
           }}
           onReload={async () => {
-            await q.reload();
+            await refresh();
             setPayTarget(null);
           }}
         />
