@@ -15,6 +15,13 @@ from decimal import Decimal, InvalidOperation
 
 PROMPT_VERSION = "receipt-v2"
 
+
+def _str_or_null(description: str) -> dict:
+    """文字列か null。構造化出力（output_config.format）で確実に通る anyOf で書く（type の配列は使わない）。"""
+    return {"anyOf": [{"type": "string"}, {"type": "null"}], "description": description}
+
+
+# 構造化出力に渡すスキーマ。使えるのは基本の型・anyOf・additionalProperties: false だけ（最小値・文字数などの制約は書かない）
 RECEIPT_SCHEMA: dict = {
     "type": "object",
     "additionalProperties": False,
@@ -23,21 +30,21 @@ RECEIPT_SCHEMA: dict = {
     "properties": {
         "is_receipt": {"type": "boolean", "description": "領収書・レシート・請求書か"},
         "receipt_count": {"type": "integer", "description": "画像に写っている領収書の枚数"},
-        "date": {"type": ["string", "null"], "description": "YYYY-MM-DD（和暦は西暦に）"},
-        "vendor": {"type": ["string", "null"], "description": "発行者・店名"},
-        "total_amount": {"type": ["string", "null"], "description": "税込合計（円・整数・カンマなし）"},
-        "tax_amount": {"type": ["string", "null"], "description": "消費税の合計（記載があるときだけ）"},
+        "date": _str_or_null("YYYY-MM-DD（和暦は西暦に）"),
+        "vendor": _str_or_null("発行者・店名"),
+        "total_amount": _str_or_null("税込合計（円・整数・カンマなし）"),
+        "tax_amount": _str_or_null("消費税の合計（記載があるときだけ）"),
         "tax_breakdown": {
             "type": "array",
             "items": {
                 "type": "object", "additionalProperties": False, "required": ["rate", "taxable_incl", "tax"],
                 "properties": {"rate": {"type": "string", "description": "10 / 8 / 0"}, "taxable_incl": {"type": "string", "description": "その税率の税込金額"},
-                               "tax": {"type": ["string", "null"], "description": "その税率の消費税額（記載があるとき）"}},
+                               "tax": _str_or_null("その税率の消費税額（記載があるとき）")},
             },
         },
-        "invoice_registration_number": {"type": ["string", "null"], "description": "T＋13桁。記載がある場合だけ"},
-        "payment_method": {"type": ["string", "null"], "description": "cash / card / emoney / qr / transfer / unknown"},
-        "summary": {"type": ["string", "null"], "description": "内容の要約（15字以内）"},
+        "invoice_registration_number": _str_or_null("T＋13桁。記載がある場合だけ"),
+        "payment_method": _str_or_null("cash / card / emoney / qr / transfer / unknown"),
+        "summary": _str_or_null("内容の要約（15字以内）"),
         "suggested_accounts": {
             "type": "array",
             "items": {"type": "object", "additionalProperties": False, "required": ["key", "reason"],

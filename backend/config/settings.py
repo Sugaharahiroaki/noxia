@@ -207,6 +207,8 @@ RECEIPT_AI_ALLOW_MOCK = env_bool("RECEIPT_AI_ALLOW_MOCK", DEBUG)
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 RECEIPT_AI_MODEL = os.environ.get("RECEIPT_AI_MODEL", "claude-sonnet-5-5")
 RECEIPT_AI_FALLBACK_MODEL = os.environ.get("RECEIPT_AI_FALLBACK_MODEL", "claude-opus-5-5")
+# 1 回目（RECEIPT_AI_MODEL）の読む深さ。low は速くて安い（店のタブレットで待たせない）。空にするとモデルの既定。2 回目の高精度モデルはいつもモデルの既定
+RECEIPT_AI_EFFORT = os.environ.get("RECEIPT_AI_EFFORT", "low")
 RECEIPT_AI_TIMEOUT = int(os.environ.get("RECEIPT_AI_TIMEOUT", "120"))
 RECEIPT_AI_MAX_EDGE = int(os.environ.get("RECEIPT_AI_MAX_EDGE", "2000"))
 
