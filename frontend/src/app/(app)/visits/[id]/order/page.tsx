@@ -10,7 +10,7 @@ import { ErrorBox, Spinner } from "@/components/ui";
 import { DiscountModal } from "@/components/VisitDialogs";
 import { api, ApiError, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
-import { yen } from "@/lib/format";
+import { isOwnerRole, yen } from "@/lib/format";
 import { undoLines } from "@/lib/pos";
 import { useSession } from "@/lib/session";
 import type { Category, Employee, Product, Visit } from "@/lib/types";
@@ -72,6 +72,8 @@ export default function OrderPage() {
   const empMap = useMemo(() => new Map((employees.data ?? []).map((e) => [e.id, e])), [employees.data]);
   const casts = useMemo(() => sortByShift((employees.data ?? []).filter((e) => e.this_store_role === "cast")), [employees.data]);
   const staffs = useMemo(() => sortByShift((employees.data ?? []).filter((e) => e.this_store_role !== "cast")), [employees.data]);
+  // 役割がオーナーの人は、出勤に関係なくキャストの一覧のいちばん上にいつも出す（スタッフの一覧にも出る。折半の相手には入れない）
+  const owners = useMemo(() => (employees.data ?? []).filter((e) => isOwnerRole(e.this_store_role)), [employees.data]);
   const cats = categories.data ?? [];
   const cat = draft.cat ?? cats[0]?.id ?? null;
   const shownProducts = (products.data ?? []).filter((p) => p.category === cat);
@@ -166,7 +168,7 @@ export default function OrderPage() {
     );
   }
 
-  const people = staffList ? staffs : casts;
+  const people = staffList ? staffs : [...owners, ...casts];
   const colStyle = { background: "var(--color-panel)", border: "1.5px solid var(--color-border)", borderRadius: 14 } as const;
   const headCls = "pos-bar px-3 py-1.5 font-bold text-base rounded-t-[12px]";
 
