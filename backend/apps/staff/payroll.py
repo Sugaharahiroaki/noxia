@@ -468,12 +468,16 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
 
 
 def daily_payout_employees(store, work_date: date):
-    """その日の対象者: この店舗に配属中の在籍者 ＋ その日にこの店舗で勤務・バック・支払いがあった人。"""
+    """
+    その日の対象者: この店舗に配属中の在籍者 ＋ その日にこの店舗で勤務・バック・支払いがあった人。
+    役割がオーナーの人は出勤もバックも無いので、配属だけでは出さない（その日に勤務・バック・支払いが残っていれば出る）。
+    """
     from .models import Employee
+    from .roles import owner_ids
 
     ids = set(
         Employee.objects.filter(company=store.company, is_active=True, assignments__store=store, assignments__is_active=True).values_list("id", flat=True)
-    )
+    ) - owner_ids(store)
     ids |= set(Shift.objects.filter(store=store, business_date=work_date).values_list("employee_id", flat=True))
     ids |= set(BackEntry.objects.filter(store=store, business_date=work_date).values_list("employee_id", flat=True))
     ids |= set(EmployeePayment.objects.filter(store=store, work_date=work_date).values_list("employee_id", flat=True))

@@ -23,9 +23,10 @@ from apps.core.permissions import (
     CAP_EMPLOYEES_VIEW, CAP_PAYROLL_PAY, CAP_PAYROLL_VIEW_ALL, CAP_PAYROLL_VIEW_SELF, CAP_WAGES_EDIT, CAP_WAGES_VIEW, StoreCaps,
 )
 
-from . import custom_pay, payroll
+from . import custom_pay, payroll, roles
 from .models import (
-    BackEntry, BackRule, Employee, EmployeePayment, EmployeeStoreAssignment, PayPeriod, Shift, ShiftBreak, ShiftCorrection, WageSetting,
+    BackEntry, BackRule, Employee, EmployeePayment, EmployeeRole, EmployeeStoreAssignment, PayPeriod, Shift, ShiftBreak, ShiftCorrection,
+    WageSetting,
 )
 from .serializers import (
     BackEntrySerializer, BackRuleSerializer, EmployeePaymentSerializer, EmployeeSerializer, PayPeriodSerializer, PayStatementSerializer,
@@ -88,7 +89,7 @@ class EmployeesView(APIView):
         ser.is_valid(raise_exception=True)
         emp = ser.save(company=request.store.company)
         role = request.data.get("role") or "cast"
-        if role not in ("manager", "staff", "cast"):
+        if role not in EmployeeRole.values:
             raise ApiError("validation_error", "役割の値が不正です。")
         EmployeeStoreAssignment.objects.create(employee=emp, store=request.store, role=role, started_on=emp.hired_on)
         audit(request, "employee.create", target=emp, changes={"display_name": emp.display_name, "role": role})
@@ -132,14 +133,16 @@ class EmployeeAssignmentView(APIView):
         if emp is None:
             raise ApiError("not_found", "従業員が見つかりません。", status=404)
         role = request.data.get("role") or "cast"
-        if role not in ("manager", "staff", "cast"):
+        if role not in EmployeeRole.values:
             raise ApiError("validation_error", "役割の値が不正です。")
         is_active = bool(request.data.get("is_active", True))
         a, _ = EmployeeStoreAssignment.objects.update_or_create(
             employee=emp, store=request.store, defaults={"role": role, "is_active": is_active, "ended_on": None if is_active else timezone.localdate()}
         )
         if emp.user_id:
-            StoreMembership.objects.update_or_create(user=emp.user, store=request.store, defaults={"role": role, "is_active": is_active and emp.user.is_active})
+            # ログインの店舗権限に「オーナー」は無い（店舗管理者と同じにする）
+            StoreMembership.objects.update_or_create(
+                user=emp.user, store=request.store, defaults={"role": roles.login_role(role), "is_active": is_active and emp.user.is_active})
         audit(request, "employee.assignment", target=emp, changes={"role": role, "is_active": is_active})
         return Response(EmployeeSerializer(_employee_qs(request.store, True).get(pk=emp.pk), context={"store": request.store}).data)
 
@@ -182,7 +185,7 @@ class EmployeeLoginAccountView(APIView):
             user.is_active = enabled
             user.save()
         for a in emp.assignments.all():
-            StoreMembership.objects.update_or_create(user=user, store=a.store, defaults={"role": a.role, "is_active": a.is_active and enabled})
+            StoreMembership.objects.update_or_create(user=user, store=a.store, defaults={"role": roles.login_role(a.role), "is_active": a.is_active and enabled})
         audit(request, "employee.login_account", target=emp, changes={"enabled": enabled, "username": user.username})
         return Response(EmployeeSerializer(_employee_qs(request.store, True).get(pk=emp.pk), context={"store": request.store}).data)
 
@@ -454,6 +457,7 @@ class ShiftsView(APIView):
         if CAP_ATTENDANCE_MANAGE not in request.store_access.caps:
             raise ApiError("forbidden", "勤怠の手動登録には権限が必要です。", status=403)
         emp = _shift_target(request, request.data.get("employee_id"))
+        roles.require_attendance(request.store, emp)
         clock_in = parse_datetime(request.data.get("clock_in") or "")
         if clock_in is None:
             raise ApiError("validation_error", "出勤時刻を入力してください。")
@@ -480,6 +484,8 @@ class ClockInView(APIView):
     @transaction.atomic
     def post(self, request):
         emp = _shift_target(request, request.data.get("employee_id"))
+        # 役割がオーナーの人は出勤・退勤を記録しない
+        roles.require_attendance(request.store, emp)
         if Shift.objects.filter(employee=emp, clock_out__isnull=True).exists():
             raise ApiError("already_clocked_in", "既に出勤中です。", status=409)
         now = timezone.now()

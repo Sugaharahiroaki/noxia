@@ -4,7 +4,7 @@ import { useState } from "react";
 import type { BackApiRow } from "@/components/DesignationSettings";
 import { Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Toggle, type SaveState } from "@/components/ui";
 import { api } from "@/lib/api";
-import { fmtDate, ROLE_LABELS, yen } from "@/lib/format";
+import { EMPLOYEE_ROLE_LABELS, fmtDate, isOwnerRole, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import { useTx } from "@/lib/terms";
 import type { Employee } from "@/lib/types";
@@ -95,11 +95,11 @@ export default function EmployeesPage() {
               <tr key={e.id} style={{ opacity: e.is_active ? 1 : 0.55 }}>
                 <td className="font-semibold whitespace-nowrap">{e.display_name}</td>
                 <td className="whitespace-nowrap">{e.full_name}</td>
-                <td className="whitespace-nowrap">{e.this_store_role ? ROLE_LABELS[e.this_store_role] : <span style={{ color: "var(--color-muted)" }}>未配属</span>}</td>
+                <td className="whitespace-nowrap">{e.this_store_role ? (EMPLOYEE_ROLE_LABELS[e.this_store_role] ?? e.this_store_role) : <span style={{ color: "var(--color-muted)" }}>未配属</span>}</td>
                 <td className="text-sm">
                   {e.assignments
                     .filter((a) => a.is_active)
-                    .map((a) => `${a.store_name}（${ROLE_LABELS[a.role]}）`)
+                    .map((a) => `${a.store_name}（${EMPLOYEE_ROLE_LABELS[a.role] ?? a.role}）`)
                     .join("、") || "—"}
                 </td>
                 <td className="text-sm num">
@@ -212,7 +212,9 @@ function EmployeeModal({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   // 呼びのバック（この人の「呼びのある会計の%」）。今の値は従業員 1 人の API から読む（追加のときは空）
-  const showYobi = !!yobi && (!!employee ? !!existing : true);
+  // 役割がオーナーの人にはバックが付かないので、欄を出さない（入っている % は消さない。役割を戻せばまた使われる）
+  const ownerRole = isOwnerRole(form.role);
+  const showYobi = !!yobi && (!!employee ? !!existing : true) && !ownerRole;
   const mine = useLoad<{ business_date: string; backs: EmpBackRow[] }>(showYobi && employee ? `/api/staff/employees/${employee.id}/designation-backs` : null);
   const mineRow = mine.data?.backs.find((b) => b.target === "yobi_subtotal");
   const yobiCurrent = mineRow?.calc_type === "percent" ? pct(mineRow.value) : "";
@@ -298,12 +300,19 @@ function EmployeeModal({
             <option value="cast">キャスト</option>
             <option value="staff">スタッフ</option>
             <option value="manager">店舗管理者</option>
+            <option value="owner">オーナー</option>
           </select>
         </Field>
         <div className="space-y-2">
           <Toggle checked={form.is_active} onChange={(v) => setForm({ ...form, is_active: v })} label="在籍中" />
           {employee && <Toggle checked={form.assigned} onChange={(v) => setForm({ ...form, assigned: v })} label="この店舗に配属" />}
         </div>
+        {ownerRole && (
+          <p className="md:col-span-2 card-2 text-sm" data-testid="owner-role-note">
+            オーナーは、出勤・退勤を押しません（出勤・退勤の一覧に出ません）。ドリンクや指名を付けても、この人にバックは付きません（お客様への料金はこれまでどおり付きます）。
+            {employee && !isOwnerRole(existing?.role) && " 保存したあとの注文・会計から変わり、それまでの勤怠とバックはそのまま残ります。"}
+          </p>
+        )}
         {showYobi && yobi && (
           <div className="md:col-span-2 card-2 space-y-1" data-testid="yobi-back-field">
             <Field label={`${yobiName}バック（${yobiName}のある会計の何%か・この店舗）`} hint={yobiTooBig ? "100% 以下にしてください" : undefined}>
@@ -393,7 +402,8 @@ function LoginModal({ employee, onClose, onSaved, setSave }: { employee: Employe
     >
       <ErrorBox error={err} />
       <p className="text-sm mb-3" style={{ color: "var(--color-muted)" }}>
-        ログイン権限は配属店舗の役割（{employee.assignments.filter((a) => a.is_active).map((a) => `${a.store_name}: ${ROLE_LABELS[a.role]}`).join("、") || "配属なし"}）に従います。
+        ログイン権限は配属店舗の役割（{employee.assignments.filter((a) => a.is_active).map((a) => `${a.store_name}: ${EMPLOYEE_ROLE_LABELS[a.role] ?? a.role}`).join("、") || "配属なし"}）に従います。
+        {employee.assignments.some((a) => a.is_active && isOwnerRole(a.role)) && " 役割がオーナーの店舗では、店舗管理者と同じ権限になります。"}
       </p>
       <div className="space-y-3">
         <Field label="ユーザー名">

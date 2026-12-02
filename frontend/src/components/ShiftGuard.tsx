@@ -2,20 +2,25 @@
 
 import { useCallback, useState } from "react";
 import { api, errorMessage, newIdempotencyKey } from "@/lib/api";
-import { fmtTime } from "@/lib/format";
+import { fmtTime, isOwnerRole } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import type { Employee } from "@/lib/types";
 import { Modal } from "./ui";
 
 export const SHIFT_LABEL: Record<string, string> = { working: "出勤中", on_break: "休憩中", left: "退勤済み", off: "未出勤" };
 
+/**
+ * 出勤中として扱う人。役割がオーナーの人は出勤・退勤を押さないので、いつでも選べる人として扱う
+ * （薄くしない・「未出勤」と出さない・選ぶときに出勤を聞かない。API も shift_status を返さない）
+ */
 export function isOnShift(e: Employee): boolean {
-  return e.shift_status === "working" || e.shift_status === "on_break";
+  return isOwnerRole(e.this_store_role) || e.shift_status === "working" || e.shift_status === "on_break";
 }
 
 /** 出勤中の人を先に並べる */
 export function sortByShift(list: Employee[]): Employee[] {
-  const rank = (e: Employee) => (e.shift_status === "working" ? 0 : e.shift_status === "on_break" ? 1 : e.shift_status === "off" ? 2 : 3);
+  const rank = (e: Employee) =>
+    e.shift_status === "working" || isOwnerRole(e.this_store_role) ? 0 : e.shift_status === "on_break" ? 1 : e.shift_status === "off" ? 2 : 3;
   return [...list].sort((a, b) => rank(a) - rank(b));
 }
 

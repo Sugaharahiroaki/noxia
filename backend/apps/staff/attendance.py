@@ -17,12 +17,12 @@ from django.utils import timezone
 from apps.core.business_date import business_date_for, business_date_now, current_business_date, store_tz
 from apps.core.exceptions import ApiError
 
-from .models import Employee, EmployeeStoreAssignment, Shift
+from .models import Employee, EmployeeRole, EmployeeStoreAssignment, Shift
 from .payroll import send_rate_for, shift_minutes
 
 # 少し先の時刻（5 分刻みで切り上げて選んだ、端末の時計が少し進んでいる）は受け付ける
 FUTURE_TOLERANCE = timedelta(minutes=10)
-ROLE_ORDER = {"cast": 0, "staff": 1, "manager": 2}
+ROLE_ORDER = {"cast": 0, "staff": 1, "manager": 2, "owner": 3}
 _TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 
@@ -153,12 +153,15 @@ def shift_json(store, shift: Shift, *, today: date, now=None) -> dict:
 
 
 def board_employees(store, day: date, *, today: date) -> list[tuple[Employee, str]]:
-    """画面に出す人と役割: この店舗に配属中の在籍者 ＋ その営業日にこの店舗で勤務した人 ＋（今日なら）出勤中のままの人。"""
+    """
+    画面に出す人と役割: この店舗に配属中の在籍者 ＋ その営業日にこの店舗で勤務した人 ＋（今日なら）出勤中のままの人。
+    役割がオーナーの人は出勤・退勤を押さないので出さない（役割を変える前の勤務がその日にある・出勤中のまま、のときだけ出る）。
+    """
     roles = dict(
         EmployeeStoreAssignment.objects.filter(store=store, is_active=True, employee__is_active=True, employee__company=store.company)
         .values_list("employee_id", "role")
     )
-    ids = set(roles)
+    ids = {i for i, role in roles.items() if role != EmployeeRole.OWNER}
     ids |= set(Shift.objects.filter(store=store, business_date=day).values_list("employee_id", flat=True))
     if day == today:
         ids |= set(Shift.objects.filter(store=store, clock_out__isnull=True).values_list("employee_id", flat=True))
@@ -230,6 +233,8 @@ def build_board(store, day: date, *, only_employee: Employee | None = None) -> d
             "role": role,
             "status": status,
             "open_shift_id": open_shift.id if open_shift else None,
+            # 出勤・押し忘れの登録ができる人か（役割がオーナーの人はできない。残っている勤務の退勤・直しだけ）
+            "can_clock_in": role != EmployeeRole.OWNER,
             # 退勤のときに送り件数を聞く人（送り 1 件の額が設定されているドライバー）。額そのものは返さない
             "asks_send_count": send_rate_for(emp, store, day) is not None,
             "shifts": [shift_json(store, s, today=today, now=now) for s in listed],

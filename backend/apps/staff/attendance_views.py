@@ -24,7 +24,7 @@ from apps.core.exceptions import ApiError
 from apps.core.idempotency import idempotent
 from apps.core.permissions import CAP_ATTENDANCE_MANAGE, CAP_ATTENDANCE_SELF, StoreCaps
 
-from . import attendance
+from . import attendance, roles
 from .models import Employee, EmployeeStoreAssignment, Shift, ShiftCorrection
 from .payroll import send_rate_for
 from .views import _own_employee, _send_count, _shift_snapshot
@@ -106,6 +106,8 @@ class AttendanceShiftCreateView(APIView):
         emp = Employee.objects.select_for_update().filter(id=employee_id, company=store.company).first()
         if emp is None or not EmployeeStoreAssignment.objects.filter(employee=emp, store=store).exists():
             raise ApiError("validation_error", "従業員が見つかりません。")
+        # 役割がオーナーの人は出勤・退勤を記録しない
+        roles.require_attendance(store, emp)
         day = _entry_date(request)
         in_time = attendance.parse_hm(request.data.get("clock_in_time"), "出勤")
         out_time = _out_time(request)

@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { api, errorMessage, newIdempotencyKey } from "@/lib/api";
-import { addDays, fmtMinutes, ROLE_LABELS } from "@/lib/format";
+import { addDays, EMPLOYEE_ROLE_LABELS, fmtMinutes } from "@/lib/format";
 import { fmtElapsed } from "@/lib/pos";
 import { useLoad } from "@/lib/useLoad";
 import { syncServerClock, useNow } from "@/lib/useServerClock";
@@ -17,6 +17,8 @@ type BoardRow = {
   role: string;
   status: "working" | "on_break" | "left" | "off";
   open_shift_id: number | null;
+  /** 出勤・押し忘れの登録ができる人か。役割がオーナーの人は false（一覧に出るのは、役割を変える前の勤務が残っているときだけ） */
+  can_clock_in: boolean;
   /** 退勤のときに送り件数を聞く人（ドライバー）。送り 1 件の額は、この画面には来ない */
   asks_send_count: boolean;
   shifts: BoardShift[];
@@ -201,7 +203,7 @@ export function AttendanceBoard() {
               <div className="flex items-baseline justify-between gap-2">
                 <div className="text-2xl font-bold break-all">{r.employee_name}</div>
                 <span className="text-sm whitespace-nowrap" style={{ color: "var(--color-muted)" }}>
-                  {ROLE_LABELS[r.role] ?? ""}
+                  {EMPLOYEE_ROLE_LABELS[r.role] ?? ""}
                 </span>
               </div>
 
@@ -247,7 +249,7 @@ export function AttendanceBoard() {
 
               <div className="mt-auto space-y-2">
                 {/* 出勤（今日だけ） */}
-                {data.is_today && !working && (
+                {data.is_today && !working && r.can_clock_in && (
                   <button className={`btn w-full ${closed.length > 0 ? "btn-lg" : "btn-xl btn-ok"}`} disabled={waiting || !!r.other_store} onClick={() => clockIn(r)}>
                     {busy === r.employee_id ? "記録中…" : closed.length > 0 ? "もう一度 出勤" : "出勤"}
                   </button>
@@ -284,7 +286,7 @@ export function AttendanceBoard() {
                 )}
 
                 {/* 押し忘れの登録 */}
-                {manage && !working && !r.other_store && (
+                {manage && !working && !r.other_store && r.can_clock_in && (
                   <button
                     className="btn btn-sm btn-ghost w-full"
                     disabled={waiting}

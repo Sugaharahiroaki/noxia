@@ -8,7 +8,7 @@ import { useToast } from "@/components/Toast";
 import { Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Stat, type SaveState } from "@/components/ui";
 import { api, ApiError, downloadFile, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
-import { addDays, fmtDate, fmtDateTime, fmtMinutes, fmtTime, monthStart, todayJst, toInt, yen } from "@/lib/format";
+import { addDays, fmtDate, fmtDateTime, fmtMinutes, fmtTime, isOwnerRole, monthStart, todayJst, toInt, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import type { DailyPayout, Employee, PayoutDeductionOption, PayoutDeductionRow } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
@@ -291,15 +291,22 @@ function MyTab({ setSave }: { setSave: (s: SaveState) => void }) {
             <div className="text-sm" style={{ color: "var(--color-ok)" }}>
               出勤中（{fmtTime(d.open_shift.clock_in)} から・{fmtMinutes(d.open_shift.worked_minutes)}）{d.open_shift.breaks.some((b) => !b.ended_at) && " ・ 休憩中"}
             </div>
+          ) : isOwnerRole(d.employee.this_store_role) ? (
+            <div className="text-sm" style={{ color: "var(--color-muted)" }}>
+              役割がオーナーのため、出勤・退勤は記録しません
+            </div>
           ) : (
             <div className="text-sm" style={{ color: "var(--color-muted)" }}>
               退勤中
             </div>
           )}
         </div>
-        <div className="ml-auto">
-          <ClockButtons shift={d.open_shift} employeeId="me" onDone={() => q.reload()} setSave={setSave} />
-        </div>
+        {/* 役割がオーナーの人は出勤を押さない（役割を変える前の勤務が出勤のままなら、退勤だけ押せる） */}
+        {(d.open_shift || !isOwnerRole(d.employee.this_store_role)) && (
+          <div className="ml-auto">
+            <ClockButtons shift={d.open_shift} employeeId="me" onDone={() => q.reload()} setSave={setSave} />
+          </div>
+        )}
       </div>
       <div className="flex items-center gap-2">
         <DateRangeBar range={range} onChange={setRange} businessDate={bd} />

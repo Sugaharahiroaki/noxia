@@ -6,6 +6,7 @@
 - 計算条件はエントリにスナップショットし、後から設定を変えても確定済みの集計は変わらない。
 - 複数従業員への分配: share_type=percent は合計100%を検証、fixed は固定額をそのまま付与。
 - 取消・返金・担当変更は打消しエントリ（負の金額）で履歴を残す。
+- 役割がオーナーの人にはバックを付けない（roles.py）。明細の担当（back_targets）と料金はそのまま残り、エントリだけ作らない。
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from apps.core.exceptions import ApiError
 from apps.core.money import D, ZERO, HUNDRED, percent_of, round_yen, tax_from_included
 
 from .models import BackCalcType, BackEntry, BackEntryStatus, BackRule, BackTargetType, SubtotalBackBasis, SubtotalBackSplit
+from .roles import owner_ids
 
 
 FEE_KINDS = ("nomination", "jounai", "yobi", "douhan", "seat_move", "catch")
@@ -134,7 +136,11 @@ def create_entries_for_line(line, *, user, business_date, default_timing: str, n
     entries = []
     store = line.store
     kind = line.line_type if line.line_type in FEE_KINDS else "product"
+    owners = owner_ids(store)
     for target in line.back_targets.select_related("employee"):
+        if target.employee_id in owners:
+            # オーナーの分は付けない（折半なら、ほかの人は自分の割合の分だけ付く）
+            continue
         rule = find_rule(store, target.employee, line, business_date)
         if rule is None:
             continue
@@ -237,13 +243,15 @@ def create_subtotal_entries(checkout, lines, *, user, has_receivable: bool = Fal
     ルール（対象「本指名／場内指名／呼び／同伴のある会計」）が無ければ何も作らない（既存の店舗の結果は変わらない）。
       基準額 = ルールの基準（会計全体の小計／セット＋延長／請求額。subtotal_back_base）。
       対象が複数人なら、ルールの分け方で 均等割り（円未満切り捨て・余りは先頭の人）か、それぞれに半分（ダブル指名。3 人以上でも半分ずつ）か、
-      それぞれに全額。人数は、そのグループの明細に付いた人全員（バックのルールが無い人も数える）。
+      それぞれに全額。人数は、そのグループの明細に付いた人全員（バックのルールが無い人・役割がオーナーの人も数える）。
+      役割がオーナーの人には付けない（その人の分は店に残る。ほかの人の取り分は増えない）。
       金額   = 基準額 × 率（%）。固定額のルールは 1 会計あたりの額。丸めはルールの設定。
     取消・返金・会計の削除は、会計に結び付いたエントリとして既存の処理（打消し／削除）に乗る。
     """
     now = now or timezone.now()
     created = []
     store = checkout.store
+    owners = owner_ids(store)
     for kind, by_type in SUBTOTAL_BACKS:
         employees = {}
         types_of: dict[int, set] = {}
@@ -257,6 +265,8 @@ def create_subtotal_entries(checkout, lines, *, user, has_receivable: bool = Fal
             continue
         ids = sorted(employees)
         for i, eid in enumerate(ids):
+            if eid in owners:
+                continue
             emp = employees[eid]
             rule = None
             for line_type, target_type in by_type:

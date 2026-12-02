@@ -104,6 +104,22 @@ export const ROLE_LABELS: Record<string, string> = {
   tax_advisor: "税理士等",
 };
 
+/**
+ * 従業員の「店舗での役割」（配属）の表示。配属の owner は「オーナー」
+ * （ROLE_LABELS の owner はログインの権限の「会社オーナー」で、別のもの）
+ */
+export const EMPLOYEE_ROLE_LABELS: Record<string, string> = {
+  cast: "キャスト",
+  staff: "スタッフ",
+  manager: "店舗管理者",
+  owner: "オーナー",
+};
+
+/** 役割がオーナーの従業員か。オーナーは出勤・退勤を押さず、ドリンクや指名を付けてもバックが付かない */
+export function isOwnerRole(role: string | null | undefined): boolean {
+  return role === "owner";
+}
+
 /** 店舗での権限の表示。タブレット用アカウントは役割ではなく「タブレット」（できることは店舗設定「権限」のタブレットの列のとおり） */
 export function storeRoleLabel(s: { role: string; is_tablet?: boolean }): string {
   return s.is_tablet ? "タブレット" : (ROLE_LABELS[s.role] ?? s.role);

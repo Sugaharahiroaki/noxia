@@ -5,7 +5,7 @@ from rest_framework import serializers
 from apps.core.api import StorePK
 
 from .models import (
-    BackEntry, BackRule, Employee, EmployeePayment, EmployeeStoreAssignment, PayPeriod, PayStatement, Shift, ShiftBreak,
+    BackEntry, BackRule, Employee, EmployeePayment, EmployeeRole, EmployeeStoreAssignment, PayPeriod, PayStatement, Shift, ShiftBreak,
     ShiftCorrection, WageSetting,
 )
 
@@ -24,6 +24,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
     login_enabled = serializers.SerializerMethodField()
     this_store_role = serializers.SerializerMethodField()
     # この店舗での今の出勤状態（一覧取得時のみ）: working / on_break / left（今日は退勤済み）/ off（未出勤）
+    # 役割がオーナーの人は出勤・退勤を記録しないので null（担当に選ぶときに「未出勤」と出さない）
     shift_status = serializers.SerializerMethodField()
     shift_since = serializers.SerializerMethodField()
 
@@ -35,13 +36,13 @@ class EmployeeSerializer(serializers.ModelSerializer):
 
     def get_shift_status(self, obj):
         shifts = self.context.get("shift_info")
-        if shifts is None:
+        if shifts is None or self.get_this_store_role(obj) == EmployeeRole.OWNER:
             return None
         return shifts.get(obj.id, ("off", None))[0]
 
     def get_shift_since(self, obj):
         shifts = self.context.get("shift_info")
-        if shifts is None:
+        if shifts is None or self.get_this_store_role(obj) == EmployeeRole.OWNER:
             return None
         t = shifts.get(obj.id, ("off", None))[1]
         return t.isoformat() if t else None

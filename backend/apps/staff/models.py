@@ -33,12 +33,24 @@ class Employee(TimestampedModel):
         return self.display_name
 
 
+class EmployeeRole(models.TextChoices):
+    """
+    店舗での役割（従業員の配属）。ログインの店舗権限（core.StoreRole）と同じ値に「オーナー」を足したもの。
+    オーナーは配属だけにある役割で、どの会社でも選べる（店舗ごとの設定ではない）:
+    出勤・退勤を記録せず、バックも付かない（roles.py）。ログインの店舗権限は店舗管理者と同じにする。
+    """
+    MANAGER = StoreRole.MANAGER.value, StoreRole.MANAGER.label
+    STAFF = StoreRole.STAFF.value, StoreRole.STAFF.label
+    CAST = StoreRole.CAST.value, StoreRole.CAST.label
+    OWNER = "owner", "オーナー"
+
+
 class EmployeeStoreAssignment(TimestampedModel):
     """店舗配属。複数店舗勤務でも Employee は1つ。"""
 
     employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name="assignments")
     store = models.ForeignKey(Store, on_delete=models.CASCADE, related_name="employee_assignments")
-    role = models.CharField(max_length=20, choices=StoreRole.choices, default=StoreRole.CAST)
+    role = models.CharField(max_length=20, choices=EmployeeRole.choices, default=EmployeeRole.CAST)
     is_active = models.BooleanField(default=True)
     started_on = models.DateField(null=True, blank=True)
     ended_on = models.DateField(null=True, blank=True)
