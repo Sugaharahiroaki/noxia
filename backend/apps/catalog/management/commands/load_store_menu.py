@@ -27,7 +27,8 @@ from apps.core.models import AuditLog, Company, Store, StoreSettings
 
 # 店舗設定のうち JSON から変えられない項目（暗証番号・関連）
 SETTINGS_EXCLUDED = {"id", "store", "created_at", "updated_at", "void_pin_hash", "void_pin_failed_count", "void_pin_locked_until", "default_unlimited_course"}
-COURSE_FIELDS = {"price", "duration_minutes", "extension_price", "extension_minutes", "tax_rate", "kind", "note", "is_active", "sort_order"}
+COURSE_FIELDS = {"price", "duration_minutes", "extension_price", "extension_minutes", "tax_rate", "kind", "note", "is_active", "sort_order",
+                 "no_service_charge"}
 CATEGORY_FIELDS = {"kind", "is_active", "sort_order"}
 PRODUCT_FIELDS = {"short_name", "price", "tax_rate", "note", "is_active", "sort_order", "stock_mode", "volume_ml", "shot_ml",
                   "reorder_point", "min_stock", "cost_price", "is_bottle_keepable"}

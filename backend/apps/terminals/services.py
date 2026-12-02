@@ -77,10 +77,11 @@ def request_payment(store, user, visit_id, data: dict) -> TerminalPayment:
     cash_tendered = D(data["cash_tendered"]) if data.get("cash_tendered") not in (None, "") else None
     if cash_amount < 0:
         raise ApiError("validation_error", "現金の金額が正しくありません。")
-    before_fee = compute_totals(inputs, st, "card", card_fee_waived=True).total
+    no_sc = sales_services.visit_no_service_charge(visit)  # サービス料をかけない伝票（確定の confirm_checkout と同じ判定）
+    before_fee = compute_totals(inputs, st, "card", card_fee_waived=True, no_service_charge=no_sc).total
     if before_fee - cash_amount <= 0:
         raise ApiError("validation_error", "カードで払う金額がありません。")
-    totals = compute_totals(inputs, st, "card", card_base=before_fee - cash_amount, card_fee_waived=waived)
+    totals = compute_totals(inputs, st, "card", card_base=before_fee - cash_amount, card_fee_waived=waived, no_service_charge=no_sc)
     total = totals.total
     card_amount = totals.card_amount
     if data.get("card_amount") not in (None, "") and D(data["card_amount"]) != card_amount:

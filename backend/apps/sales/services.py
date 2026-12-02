@@ -189,10 +189,12 @@ def preview_visit(store: Store, data: dict) -> dict:
         raise ApiError("validation_error", "コースを1つ以上選択してください。")
     lines = []
     inputs = []
+    chosen = []
     for e in entries_in:
         course = Course.objects.filter(store=store, id=e.get("course_id"), is_active=True).first()
         if course is None:
             raise ApiError("validation_error", "この店舗で利用できないコースが指定されました。")
+        chosen.append(course)
         n = int(e.get("guest_count") or 1)
         if n < 1:
             raise ApiError("validation_error", "人数は1以上で入力してください。")
@@ -213,7 +215,10 @@ def preview_visit(store: Store, data: dict) -> dict:
         fee, label, line_type = fee_setting(st, g["designation"])
         lines.append({"line_type": str(line_type), "name": f"{label}（{g['employee'].display_name}）", "unit_price": str(fee), "quantity": 1, "amount": str(D(fee))})
         inputs.append(LineInput(id=None, line_type=str(line_type), amount=D(fee), tax_rate=D(st.default_tax_rate), tax_included=st.prices_include_tax))
-    return {"lines": lines, "quote": compute_totals(inputs, st).as_dict(), "guest_count": sum(int(e.get("guest_count") or 1) for e in entries_in)}
+    # 「サービス料をかけない」のセットを選んでいれば、入店後の伝票と同じくサービス料なしで見積もる
+    no_sc = any(c.no_service_charge for c in chosen)
+    return {"lines": lines, "quote": compute_totals(inputs, st, no_service_charge=no_sc).as_dict(), "no_service_charge": no_sc,
+            "guest_count": sum(int(e.get("guest_count") or 1) for e in entries_in)}
 
 
 MAX_ENTRY_PRICE = Decimal("10000000")
@@ -265,7 +270,7 @@ def _add_entry(visit: Visit, st, course, e: dict, user, default_started_at) -> C
         visit=visit, store=visit.store, label=(e.get("label") or "")[:60], guest_count=guest_count, course=course,
         course_name=course.name, course_price=price, extension_price=course.extension_price,
         extension_minutes=course.extension_minutes or 60, started_at=started_at, planned_end_at=planned_end,
-        is_unlimited=minutes is None, employee=employee, created_by=user,
+        is_unlimited=minutes is None, employee=employee, no_service_charge=course.no_service_charge, created_by=user,
     )
     amount = course_amount(st, price, guest_count)
     suffix = f"（{entry.label}）" if entry.label else ""
@@ -821,6 +826,19 @@ def cancel_visit(store: Store, user, visit_id, reason: str) -> Visit:
 
 
 # --- 見積（会計前の金額表示） --------------------------------------------------
+def visit_no_service_charge(visit: Visit) -> bool:
+    """
+    サービス料をかけない伝票か。入店時に「サービス料をかけない」のセット構成だったセット（CourseEntry.no_service_charge）が、
+    外したセット（入力ミスで外した: CourseEvent kind=remove）以外に 1 つでもあれば、伝票全体（商品・指名も含む）のサービス料を 0 にする。
+    会計の済んだセット・退店したお客様のセットも数える（分割会計・退店のあとに残りの会計でサービス料が付かないように）。
+    prefetch_related("course_entries__events") 済みならクエリを増やさない。
+    """
+    for e in visit.course_entries.all():
+        if e.no_service_charge and not any(ev.kind == "remove" for ev in e.events.all()):
+            return True
+    return False
+
+
 def quote(visit: Visit, line_ids=None, method: str | None = None, *, card_base=None, card_fee_waived: bool = False):
     """
     method: 料率を決める支払方法（cash / card / receivable）。None は標準の料率（支払方法が決まる前の表示）。
@@ -843,10 +861,11 @@ def quote(visit: Visit, line_ids=None, method: str | None = None, *, card_base=N
         qs = qs.filter(id__in=line_ids)
     lines = list(qs)
     inputs = line_inputs_from_orderlines(lines)
-    totals = compute_totals(inputs, st, method, card_base=card_base, card_fee_waived=card_fee_waived)
-    if has_method_rates(st):
+    no_sc = visit_no_service_charge(visit)
+    totals = compute_totals(inputs, st, method, card_base=card_base, card_fee_waived=card_fee_waived, no_service_charge=no_sc)
+    if has_method_rates(st, no_sc):
         for m in RATE_METHODS:
-            t = totals if m == method and card_base is None else compute_totals(inputs, st, m, card_fee_waived=card_fee_waived)
+            t = totals if m == method and card_base is None else compute_totals(inputs, st, m, card_fee_waived=card_fee_waived, no_service_charge=no_sc)
             totals.by_method[m] = {
                 "rate": str(t.service_charge_rate), "service_charge": str(t.service_charge + t.service_charge_tax),
                 "tax_total": str(t.tax_total), "rounding_adjustment": str(t.rounding_adjustment), "total": str(t.total),
@@ -876,15 +895,16 @@ def estimate_tiers(visit: Visit) -> list[dict]:
     st = store_settings(visit.store)
     lines = list(visit.lines.filter(status=LineStatus.ACTIVE, checkout__isnull=True))
     base = line_inputs_from_orderlines(lines)
-    method_rates = has_method_rates(st)
+    no_sc = visit_no_service_charge(visit)
+    method_rates = has_method_rates(st, no_sc)
     present = visit_present_count(visit)
 
     def totals_for(inputs) -> dict:
-        t = compute_totals(inputs, st, None)
+        t = compute_totals(inputs, st, None, no_service_charge=no_sc)
         by_method = {}
         if method_rates:
             for m in RATE_METHODS:
-                by_method[m] = str(compute_totals(inputs, st, m).total)
+                by_method[m] = str(compute_totals(inputs, st, m, no_service_charge=no_sc).total)
         return {"total": str(t.total), "per_person": str(per_person_amount(t.total, present)), "by_method": by_method}
 
     entries = [
@@ -966,16 +986,17 @@ def confirm_checkout(store: Store, user, visit_id, data: dict, *, terminal_payme
     rate_method = rate_method_for_payments(p.get("method") for p in payments_in)
     inputs = line_inputs_from_orderlines(lines)
     waived = data.get("card_fee_waived") is True
+    no_sc = visit_no_service_charge(visit)
     if rate_method == "card":
         # カード払いの手数料はカードで払う分だけ: 手数料の前の請求額 − カード以外で払う分
-        before_fee = compute_totals(inputs, st, rate_method, card_fee_waived=True).total
+        before_fee = compute_totals(inputs, st, rate_method, card_fee_waived=True, no_service_charge=no_sc).total
         other = sum((D(p.get("amount") or 0) for p in payments_in if p.get("method") != PaymentMethod.CARD), ZERO)
         if before_fee - other <= 0 and before_fee > 0:
             raise ApiError("payment_mismatch", "カードで払う分がありません。支払方法を見直してください。",
                            details={"paid": str(paid_sum), "total": str(before_fee), "method": rate_method})
-        totals = compute_totals(inputs, st, rate_method, card_base=before_fee - other, card_fee_waived=waived)
+        totals = compute_totals(inputs, st, rate_method, card_base=before_fee - other, card_fee_waived=waived, no_service_charge=no_sc)
     else:
-        totals = compute_totals(inputs, st, rate_method)
+        totals = compute_totals(inputs, st, rate_method, no_service_charge=no_sc)
     if totals.total < 0:
         raise ApiError("validation_error", "値引きが明細合計を超えています。値引きを見直してください。")
     if paid_sum != totals.total:
@@ -1021,8 +1042,8 @@ def confirm_checkout(store: Store, user, visit_id, data: dict, *, terminal_payme
     gross = sum((D(l.amount) for l in lines if l.line_type != LineType.DISCOUNT), ZERO)
     net = gross - totals.discount_total
     discount_ratio = (net / gross).quantize(Decimal("0.000001")) if gross > 0 else Decimal("1")
-    # バックは支払方法で変えない: 支払方法別の料率があっても標準の料率で計算する
-    sc_rate = D(st.service_charge_rate) if st.service_charge_enabled else ZERO
+    # バックは支払方法で変えない: 支払方法別の料率があっても標準の料率で計算する（サービス料をかけない伝票は 0）
+    sc_rate = D(st.service_charge_rate) if st.service_charge_enabled and not no_sc else ZERO
     backs_svc.settle_entries_for_checkout(checkout, lines, user=user, discount_ratio=discount_ratio, service_charge_rate=sc_rate, has_receivable=has_receivable, now=now)
 
     # コース終了（セット明細が会計されたら時間制アラームの対象から外す）。セット料金は 1 人 1 行なので、

@@ -28,6 +28,9 @@ class Course(TimestampedModel):
     note = models.CharField(max_length=200, blank=True)
     # 入店時の入口の区分（セット構成。例: 男性セット・店内フード・出前。店舗が自由に決める。空 = 区分なし）
     kind = models.CharField("入店時の区分", max_length=30, blank=True, default="")
+    # このセットが入った伝票はサービス料（TAX）をかけない（消費税はかける）。例: ガールズバーの店のバー料金のセット。
+    # 入店時にセットの記録（CourseEntry.no_service_charge）へ写すので、あとで変えても営業中・過去の伝票は変わらない
+    no_service_charge = models.BooleanField("サービス料をかけない", default=False)
 
     class Meta:
         ordering = ["store_id", "sort_order", "id"]

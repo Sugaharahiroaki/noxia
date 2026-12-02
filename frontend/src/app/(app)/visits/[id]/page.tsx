@@ -16,7 +16,7 @@ import { CANCEL_REASONS, DiscountModal, ReasonModal } from "@/components/VisitDi
 import { api, ApiError, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
 import { fmtTime, LINE_TYPE_LABELS, yen } from "@/lib/format";
-import { fmtElapsed, fmtRemainShort, undoLines } from "@/lib/pos";
+import { fmtElapsed, fmtRemainShort, noServiceChargeSetNames, undoLines } from "@/lib/pos";
 import type { CourseEntry, Employee, ExtendOption, OrderLine, StoreSettings, Table, Visit } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 import { computeAlarm, syncServerClock, useNow } from "@/lib/useServerClock";
@@ -162,6 +162,9 @@ export default function VisitDetailPage() {
   const cancelledCount = visit.lines.length - activeLines.length;
   const total = visit.quote?.total ?? "0";
   const activeEntries = visit.course_entries.filter((e) => e.is_active);
+  // 「サービス料をかけない」のセット（バー料金など）が入った伝票。金額は quote のとおりで、ここは表示の言葉だけ
+  const noScSets = noServiceChargeSetNames(visit);
+  const noSc = visit.no_service_charge === true;
 
   // --- 会計済み・取消済みの伝票 ---
   if (!isOpen) {
@@ -395,7 +398,7 @@ export default function VisitDetailPage() {
           <button className="btn w-full" onClick={() => setMore(true)}>
             <Tx>指名・同伴・値引き・席移動など</Tx>
           </button>
-          {settings.data && <PricingInfo st={settings.data} />}
+          {settings.data && <PricingInfo st={settings.data} noScSets={noSc ? noScSets : null} />}
         </div>
       </div>
 
@@ -586,7 +589,7 @@ export default function VisitDetailPage() {
             {(["cash", "card"] as const).map((m) => (
               <div key={m}>
                 <div className="text-sm" style={{ color: "var(--color-muted)" }}>
-                  {m === "cash" ? "現金" : "カード"}なら（税込・サービス料 {Number(visit.quote?.by_method?.[m]?.rate ?? 0)}%
+                  {m === "cash" ? "現金" : "カード"}なら（税込・{noSc ? "サービス料なし" : `サービス料 ${Number(visit.quote?.by_method?.[m]?.rate ?? 0)}%`}
                   {Number(visit.quote?.by_method?.[m]?.card_fee_rate ?? 0) > 0 && `・手数料 ${Number(visit.quote?.by_method?.[m]?.card_fee_rate)}%`}）
                 </div>
                 <div className="text-4xl font-bold num leading-none" data-testid={`visit-total-${m}`}>
@@ -597,8 +600,8 @@ export default function VisitDetailPage() {
           </div>
         ) : (
           <div>
-            <div className="text-sm" style={{ color: "var(--color-muted)" }}>
-              現在の金額（税込）
+            <div className="text-sm" style={{ color: "var(--color-muted)" }} data-testid="visit-total-label">
+              現在の金額（税込{noSc && "・サービス料なし"}）
             </div>
             <div className="text-4xl font-bold num leading-none" data-testid="visit-total">
               {yen(total)}
@@ -639,8 +642,9 @@ const roundingLabel = (unit: number | undefined, mode: string) => `${unit && uni
 /**
  * いまの店舗の料金計算の設定（読み取り専用）。卓ごとの率の変更は出さない（UNIFIED_PLAN 6 章 Q2）。
  * 支払方法別の料率（S1）があれば並べて出す。変更は設定画面（権限が必要）で行う。
+ * noScSets: この伝票が「サービス料をかけない」のセットの伝票なら、そのセットの名前（サービス料の欄を「なし」にする）。
  */
-function PricingInfo({ st }: { st: StoreSettings }) {
+function PricingInfo({ st, noScSets }: { st: StoreSettings; noScSets: string[] | null }) {
   const byMethod = (
     [
       ["現金", st.service_charge_rate_cash],
@@ -653,8 +657,10 @@ function PricingInfo({ st }: { st: StoreSettings }) {
       <h2 className="font-bold mb-1">料金計算（店舗の設定・この画面では変更できません）</h2>
       <dl className="grid grid-cols-2 gap-x-3 gap-y-0.5">
         <dt style={{ color: "var(--color-muted)" }}>サービス料</dt>
-        <dd className="num">
-          {st.service_charge_enabled
+        <dd className="num" data-testid="pricing-service-charge">
+          {noScSets
+            ? `この伝票はなし（${noScSets.length ? `${noScSets.join("・")}のセット` : "サービス料をかけないセット"}）`
+            : st.service_charge_enabled
             ? `${byMethod.length ? "標準 " : ""}${Number(st.service_charge_rate)}%${byMethod.map(([label, r]) => `・${label} ${Number(r)}%`).join("")}（${SC_TARGET_LABEL[st.service_charge_target] ?? st.service_charge_target}・${roundingLabel(st.service_charge_rounding_unit, st.service_charge_rounding)}）`
             : "なし"}
         </dd>

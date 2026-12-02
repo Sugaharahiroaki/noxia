@@ -13,6 +13,7 @@ import { ErrorBox, Modal, NumberPad, Spinner } from "@/components/ui";
 import { api, ApiError, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
 import { LINE_TYPE_LABELS, toInt, yen } from "@/lib/format";
+import { noServiceChargeSetNames } from "@/lib/pos";
 import type { Checkout, Quote, RateMethod, StoreSettings, TerminalPayment, TerminalStatusInfo, Visit } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
@@ -453,9 +454,15 @@ export default function CheckoutPage() {
             <div className="font-bold num" style={{ fontSize: "4rem", lineHeight: 1.05 }} data-testid="checkout-total">
               {view ? yen(view.total) : split && selected.size === 0 ? <span className="text-2xl">下で明細を選んでください</span> : <span className="text-2xl">計算中…</span>}
             </div>
+            {/* 「サービス料をかけない」のセット（バー料金など）の伝票。金額はサーバーの見積のとおり */}
+            {visit.no_service_charge && !hasRates && (
+              <div className="text-lg font-semibold" style={{ color: "var(--color-accent)" }} data-testid="checkout-no-service-charge">
+                サービス料なし（{noServiceChargeSetNames(visit).join("・") || "サービス料をかけないセット"}）
+              </div>
+            )}
             {hasRates && (
               <div className="text-lg font-semibold" style={{ color: "var(--color-accent)" }}>
-                {RATE_LABEL[rateMethod]}のお支払い（サービス料 {Number(byMethod[rateMethod]?.rate ?? 0)}%）
+                {RATE_LABEL[rateMethod]}のお支払い（{visit.no_service_charge ? "サービス料なし" : `サービス料 ${Number(byMethod[rateMethod]?.rate ?? 0)}%`}）
                 {method === "mixed" && " ・ 現金＋カードはカードの料率"}
                 {isCard && hasCardFee && (wantWaived ? " ・ カード手数料なし" : ` ・ カード手数料 ${feeRate}%${method === "mixed" ? "（カードの分だけ）" : ""}`)}
               </div>

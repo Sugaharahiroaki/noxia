@@ -14,6 +14,10 @@
     料率をかけて上乗せする（円未満切り捨て）。現金＋カードはカードで払う分（card_base）だけ。会計ごとに外せる（card_fee_waived）。
     手数料は標準税率の税込金額として、その税率の税額に含める（税率ごとの端数処理は 1 回のまま）。
 
+サービス料をかけない伝票（no_service_charge）: セット構成の「サービス料をかけない」のセットが入った伝票（例: ガールズバーの店の
+バー料金のセット）。2 を飛ばし、サービス料 0・使った料率 0 とする。消費税・合計の丸め・カード払いの手数料はいつもどおり。
+伝票がそうかは services.visit_no_service_charge が決める（ここはフラグを受け取るだけ）。
+
 サービス料率は支払方法で変えられる（店舗設定の service_charge_rate_cash / _card / _receivable。null は標準の料率）。
  - 会計の料率: カードを含む支払い（現金＋カードも）はカード、ツケを含めばツケ、それ以外は現金（rate_method_for_payments）。
  - 支払方法が決まる前（ホール・卓詳細・入店の見積）は標準の料率（method=None）。カードの手数料も method="card" のときだけ。
@@ -58,11 +62,14 @@ def card_fee_rate_for(st) -> Decimal:
     return D(getattr(st, "card_fee_rate", None) or ZERO)
 
 
-def has_method_rates(st) -> bool:
-    """支払方法で金額が変わる店か（カード払いの手数料がある、またはサービス料が有効で標準と違う料率の支払方法がある）。"""
+def has_method_rates(st, no_service_charge: bool = False) -> bool:
+    """
+    支払方法で金額が変わるか（カード払いの手数料がある、またはサービス料が有効で標準と違う料率の支払方法がある）。
+    no_service_charge: サービス料をかけない伝票。サービス料率の違いでは金額が変わらないので、手数料があるときだけ。
+    """
     if card_fee_rate_for(st) > 0:
         return True
-    if not st.service_charge_enabled:
+    if no_service_charge or not st.service_charge_enabled:
         return False
     standard = D(st.service_charge_rate)
     return any(service_charge_rate_for(st, m) != standard for m in RATE_METHODS)
@@ -159,11 +166,13 @@ def _sc_applies(line_type: str, target: str) -> bool:
     return True
 
 
-def compute_totals(lines: Iterable[LineInput], st, method: str | None = None, *, card_base=None, card_fee_waived: bool = False) -> BillTotals:
+def compute_totals(lines: Iterable[LineInput], st, method: str | None = None, *, card_base=None, card_fee_waived: bool = False,
+                   no_service_charge: bool = False) -> BillTotals:
     """
     method: 料率を決める支払方法（cash / card / receivable）。None なら標準の料率。
     card_base: カードで払う分（手数料の前）。None = 全額カード。現金＋カードのときに渡す（0〜手数料の前の請求額に収める）。
     card_fee_waived: この会計ではカード払いの手数料を外す。card_base・card_fee_waived は method="card" のときだけ使う。
+    no_service_charge: サービス料をかけない伝票（サービス料 0。消費税・丸め・カード払いの手数料はいつもどおり）。
     """
     if method is not None and method not in RATE_FIELDS:
         raise ValueError(f"unknown payment method: {method}")
@@ -171,8 +180,12 @@ def compute_totals(lines: Iterable[LineInput], st, method: str | None = None, *,
     t = BillTotals()
     t.settings_snapshot = settings_snapshot(st, method)
     t.method = method or ""
-    sc_rate = service_charge_rate_for(st, method)
+    sc_rate = ZERO if no_service_charge else service_charge_rate_for(st, method)
     t.service_charge_rate = sc_rate if st.service_charge_enabled else ZERO
+    if no_service_charge:
+        # 会計に残す計算条件にも、この伝票はサービス料をかけなかったことを残す（使った料率は 0）
+        t.settings_snapshot["no_service_charge"] = True
+        t.settings_snapshot["service_charge_rate"] = "0"
     tax_mode = st.tax_rounding
     tax_unit = int(st.tax_rounding_unit or 1)
     default_rate = D(st.default_tax_rate)

@@ -85,6 +85,8 @@ class CourseEntry(TimestampedModel):
     ended_at = models.DateTimeField(null=True, blank=True)
     employee = models.ForeignKey("staff.Employee", null=True, blank=True, on_delete=models.SET_NULL, related_name="course_entries")
     is_active = models.BooleanField(default=True)
+    # 入店時のセット構成の「サービス料をかけない」（取引時点の値）。外したセット以外に 1 つでもあれば、伝票全体のサービス料を 0 にする
+    no_service_charge = models.BooleanField("サービス料をかけない", default=False)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
 
     class Meta:

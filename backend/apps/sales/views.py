@@ -69,7 +69,7 @@ class FloorStateView(APIView):
         running = {}
         for v in visits:
             active = [l for l in v.lines.all() if l.status == "active" and l.checkout_id is None]
-            running[v.id] = str(compute_totals(line_inputs_from_orderlines(active), st).total)
+            running[v.id] = str(compute_totals(line_inputs_from_orderlines(active), st, no_service_charge=services.visit_no_service_charge(v)).total)
         ctx = {"alarms": alarms, "running_totals": running}
         by_table: dict[int, list] = {}
         for v in visits:

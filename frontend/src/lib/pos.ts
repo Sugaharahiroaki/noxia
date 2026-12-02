@@ -12,6 +12,18 @@ export function undoLines(visitId: number, lineIds: number[]) {
   });
 }
 
+/**
+ * サービス料をかけない伝票のとき、その理由になっているセットの名前（外したセットは除く。重ならないように）。
+ * 伝票がサービス料なしかはサーバー（visit.no_service_charge）が決める。ここは表示用の名前だけ。
+ */
+export function noServiceChargeSetNames(visit: Visit): string[] {
+  if (!visit.no_service_charge) return [];
+  const names = visit.course_entries
+    .filter((e) => e.no_service_charge && !(e.events ?? []).some((ev) => ev.kind === "remove"))
+    .map((e) => e.course_name);
+  return [...new Set(names)];
+}
+
 /** 経過時間 h:mm */
 export function fmtElapsed(fromIso: string, now: number): string {
   const sec = Math.max(0, Math.floor((now - new Date(fromIso).getTime()) / 1000));

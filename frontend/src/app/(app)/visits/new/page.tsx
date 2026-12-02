@@ -531,6 +531,8 @@ function NewVisitInner() {
                 <div className="pt-2 border-t space-y-0.5 num" style={{ borderColor: "var(--color-border)" }}>
                   <Row label="小計" value={yen(preview.quote.subtotal)} />
                   {Number(preview.quote.service_charge) > 0 && <Row label="サービス料" value={yen(Number(preview.quote.service_charge) + Number(preview.quote.service_charge_tax))} />}
+                  {/* 「サービス料をかけない」のセット（バー料金など）。伝票全体がサービス料なしになる */}
+                  {preview.no_service_charge && <Row label="サービス料" value="なし（このセットはかけません）" />}
                   <Row label="うち消費税" value={yen(preview.quote.tax_total)} />
                   <div className="flex justify-between items-baseline">
                     <span className="font-bold">合計（税込）</span>

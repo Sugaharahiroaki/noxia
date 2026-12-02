@@ -53,7 +53,7 @@ class CourseEntrySerializer(serializers.ModelSerializer):
         model = CourseEntry
         fields = ["id", "visit", "label", "guest_count", "course", "course_name", "course_price", "extension_price", "extension_minutes",
                   "started_at", "planned_end_at", "is_unlimited", "extension_count", "ended_at", "employee", "employee_name", "is_active",
-                  "alarm", "events", "present_count"]
+                  "alarm", "events", "present_count", "no_service_charge"]
 
     def get_present_count(self, obj):
         return _present_count(obj)
@@ -122,6 +122,8 @@ class VisitSerializer(serializers.ModelSerializer):
     present_count = serializers.SerializerMethodField()
     checkouts = serializers.SerializerMethodField()
     status_label = serializers.CharField(source="get_status_display", read_only=True)
+    # サービス料をかけない伝票か（「サービス料をかけない」のセットが入っている。卓詳細の料金計算の欄に出す）
+    no_service_charge = serializers.SerializerMethodField()
 
     def get_tags(self, obj):
         return _visit_tags(obj)
@@ -129,11 +131,16 @@ class VisitSerializer(serializers.ModelSerializer):
     def get_present_count(self, obj):
         return _present_count(obj)
 
+    def get_no_service_charge(self, obj):
+        from .services import visit_no_service_charge
+
+        return visit_no_service_charge(obj)
+
     class Meta:
         model = Visit
         fields = ["id", "public_id", "business_date", "slip_number", "table", "table_name", "status", "status_label", "opened_at", "closed_at",
                   "guest_count", "customer", "customer_name", "customer_display", "primary_employee", "primary_employee_name", "note",
-                  "cancel_reason", "course_entries", "lines", "guests", "tags", "present_count", "checkouts", "created_at"]
+                  "cancel_reason", "course_entries", "lines", "guests", "tags", "present_count", "checkouts", "created_at", "no_service_charge"]
 
     def get_customer_display(self, obj):
         if obj.customer_id and obj.customer:

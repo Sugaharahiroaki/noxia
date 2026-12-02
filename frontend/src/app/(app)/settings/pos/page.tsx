@@ -109,8 +109,11 @@ const SECTIONS: Section[] = [
     itemLabel: "セット",
     copy: true,
     title: (r) => `${r.name}${active(r)}`,
-    sub: (r) => [r.kind || "区分なし", r.duration_minutes ? `${r.duration_minutes}分` : "時間無制限", yen(String(r.price ?? ""))].join(" ・ "),
-    defaults: { name: "", price: "0", duration_minutes: 60, extension_price: "0", extension_minutes: 60, charge_amount: "0", kind: "", is_active: true, sort_order: 0, extension_options: [] },
+    sub: (r) =>
+      [r.kind || "区分なし", r.duration_minutes ? `${r.duration_minutes}分` : "時間無制限", yen(String(r.price ?? "")), r.no_service_charge ? "サービス料なし" : ""]
+        .filter(Boolean)
+        .join(" ・ "),
+    defaults: { name: "", price: "0", duration_minutes: 60, extension_price: "0", extension_minutes: 60, charge_amount: "0", kind: "", is_active: true, sort_order: 0, extension_options: [], no_service_charge: false },
     fields: [
       { key: "name", label: "名称", type: "text", required: true },
       { key: "kind", label: "区分（入店時のセット構成の入口）", type: "text", hint: "区分が 2 種類以上あると、入店のときに最初に区分を選びます。" },
@@ -125,6 +128,12 @@ const SECTIONS: Section[] = [
       { key: "extension_options", label: "延長の候補", type: "extOptions", hint: "候補が無いときは、下の「延長（候補なしのとき）」の 1 種類だけになります。" },
       { key: "extension_minutes", label: "延長（候補なしのとき）の分数", type: "int" },
       { key: "extension_price", label: "延長（候補なしのとき）の料金（円）", type: "money" },
+      {
+        key: "no_service_charge",
+        label: "サービス料（TAX）をかけない",
+        type: "toggle",
+        hint: "オンにすると、このセットで入店した伝票はサービス料をかけずに会計します（消費税はかかります）。商品・指名も含めて伝票全体です。バー料金のセットなどに。変えても、もう入店している伝票は変わりません。",
+      },
       { key: "is_active", label: "入店の候補に表示する", type: "toggle" },
       { key: "sort_order", label: "並び順（小さい順）", type: "int" },
     ],
@@ -591,7 +600,7 @@ function FieldInput({ spec, value, row, ctx, disabled, onChange }: { spec: Field
   }
   if (spec.type === "toggle") {
     const on = !!value;
-    return (
+    const button = (
       <button type="button" role="switch" aria-checked={on} aria-label={spec.label} disabled={disabled} onClick={() => onChange(!on)} className="flex items-center gap-3 px-3 rounded-xl w-full text-left" style={{ minHeight: 52, background: "var(--color-panel2)", border: "1px solid var(--color-border)" }}>
         <span className="relative inline-block h-7 w-12 rounded-full shrink-0" style={{ background: on ? "var(--color-ok)" : "var(--color-panel3)", border: "1px solid var(--color-border)" }}>
           <span className="absolute top-1 h-5 w-5 rounded-full bg-white" style={{ left: on ? 26 : 4, boxShadow: "0 1px 2px rgba(0,0,0,0.4)" }} />
@@ -600,6 +609,14 @@ function FieldInput({ spec, value, row, ctx, disabled, onChange }: { spec: Field
           {spec.label} <span className="text-sm font-bold">（{on ? "はい" : "いいえ"}）</span>
         </span>
       </button>
+    );
+    return hint ? (
+      <div>
+        {button}
+        {hint}
+      </div>
+    ) : (
+      button
     );
   }
   if (spec.type === "color") {

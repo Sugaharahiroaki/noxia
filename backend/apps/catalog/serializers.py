@@ -48,7 +48,7 @@ class CourseSerializer(serializers.ModelSerializer):
     class Meta:
         model = Course
         fields = ["id", "name", "price", "duration_minutes", "extension_price", "extension_minutes", "charge_amount", "tax_rate",
-                  "is_active", "sort_order", "note", "is_unlimited", "kind", "extension_options"]
+                  "is_active", "sort_order", "note", "is_unlimited", "kind", "extension_options", "no_service_charge"]
         read_only_fields = ["id"]
 
     def validate(self, attrs):

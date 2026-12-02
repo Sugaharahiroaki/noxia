@@ -45,6 +45,8 @@ export type Course = {
   /** 入店時の入口の区分（セット構成）。空 = 区分なし */
   kind: string;
   extension_options: { id?: number; minutes: number; price: Money; sort_order?: number }[];
+  /** このセットが入った伝票はサービス料（TAX）をかけない（消費税はかける）。例: バー料金のセット */
+  no_service_charge: boolean;
 };
 
 export type Category = { id: number; name: string; kind: string; sort_order: number; is_active: boolean };
@@ -188,9 +190,11 @@ export type CourseEntry = {
   events?: CourseEvent[];
   /** 在席人数（客の行が無い伝票ではセットの人数と同じ） */
   present_count: number;
+  /** 入店時のセット構成の「サービス料をかけない」 */
+  no_service_charge?: boolean;
 };
 
-export type Tag = { id: number; name: string; color: string; show_on_floor: boolean; sort_order: number; is_active: boolean };
+export type Tag ={ id: number; name: string; color: string; show_on_floor: boolean; sort_order: number; is_active: boolean };
 export type VisitTagInfo = { id: number; name: string; color: string; show_on_floor: boolean };
 
 /** 延長の候補 1 件の見込み（GET extend-options）。option_id が null なら従来の延長 */
@@ -372,6 +376,8 @@ export type Visit = {
   present_count: number;
   checkouts: CheckoutBrief[];
   created_at: string;
+  /** サービス料をかけない伝票（「サービス料をかけない」のセットが入っている）。金額は quote がそのまま正 */
+  no_service_charge?: boolean;
   quote?: Quote;
   server_now?: string;
 };
@@ -397,6 +403,8 @@ export type VisitGuest = {
 export type VisitPreview = {
   lines: { line_type: string; name: string; unit_price: Money; quantity: number; amount: Money; duration_minutes?: number | null }[];
   quote: Quote;
+  /** 「サービス料をかけない」のセットを選んでいる */
+  no_service_charge?: boolean;
   guest_count: number;
 };
 
