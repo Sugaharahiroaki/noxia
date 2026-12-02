@@ -358,7 +358,15 @@ export default function VisitDetailPage() {
                     )}
                     {l.checkout !== null && <span className="badge badge-accent ml-1">会計済</span>}
                   </span>
-                  <span className="font-bold num">{yen(l.amount)}</span>
+                  {/* 注文した商品は注文した時刻を出す（明細を登録した時刻） */}
+                  {l.line_type === "product" && (
+                    <span className="text-sm num whitespace-nowrap" style={{ color: "var(--color-muted)" }} aria-label={`注文 ${fmtTime(l.created_at)}`} data-testid="line-ordered-at">
+                      {fmtTime(l.created_at)}
+                    </span>
+                  )}
+                  <span className="font-bold num" style={{ minWidth: 76, textAlign: "right" }}>
+                    {yen(l.amount)}
+                  </span>
                 </button>
               ))}
             </div>

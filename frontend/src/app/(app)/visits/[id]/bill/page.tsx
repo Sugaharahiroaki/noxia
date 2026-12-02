@@ -6,7 +6,7 @@ import { useState } from "react";
 import { VisitSlipsDialog } from "@/components/Printing";
 import { ErrorBox, Spinner } from "@/components/ui";
 import { fmtId } from "@/components/ReportKit";
-import { yen } from "@/lib/format";
+import { fmtTime, yen } from "@/lib/format";
 import type { OrderLine, Visit } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
@@ -138,6 +138,8 @@ function Column({ title, lines, empty, showTargets }: { title: string; lines: Or
             </div>
             <div className="flex justify-between text-sm num" style={{ color: "var(--color-muted)" }}>
               <span>
+                {/* 注文した商品は注文した時刻も出す */}
+                {l.line_type === "product" && <span data-testid="line-ordered-at">{fmtTime(l.created_at)} ・ </span>}
                 {yen(l.unit_price)} × {Number(l.quantity)}
               </span>
               {showTargets && l.line_type === "product" && l.back_targets.length > 0 && <span>{l.back_targets.map((t) => t.employee_name).join("・")}</span>}
