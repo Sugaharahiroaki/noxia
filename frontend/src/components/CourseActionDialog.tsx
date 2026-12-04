@@ -16,11 +16,13 @@ type UnlimitedPreview = { amount: string; label: string; target_course: string }
 /**
  * 延長・無制限変更の確認ダイアログ。料金と終了時刻をサーバーから取得して表示し、
  * スタッフが「確定」を押したときだけ反映する（自動課金しない）。
+ * 延長は optionId（延長の候補の ID）を渡すとその候補で、省くとセットに保存した延長（従来の 1 種類）で延長する。
  */
 export function CourseActionDialog({
   visitId,
   entryId,
   kind,
+  optionId = null,
   title,
   onClose,
   onDone,
@@ -28,6 +30,7 @@ export function CourseActionDialog({
   visitId: number;
   entryId: number;
   kind: CourseActionKind;
+  optionId?: number | null;
   title: string;
   onClose: () => void;
   onDone: (r: CourseActionResult) => void;
@@ -37,20 +40,21 @@ export function CourseActionDialog({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [idem] = useState(() => newIdempotencyKey());
+  const withOption = kind === "extend" && optionId !== null;
 
   useEffect(() => {
-    const path = `/api/visits/${visitId}/course-entries/${entryId}/${kind === "extend" ? "extend-preview" : "unlimited-preview"}`;
+    const path = `/api/visits/${visitId}/course-entries/${entryId}/${kind === "extend" ? "extend-preview" : "unlimited-preview"}${withOption ? `?option_id=${optionId}` : ""}`;
     api<ExtendPreview | UnlimitedPreview>(path)
       .then((d) => (kind === "extend" ? setExt(d as ExtendPreview) : setUnl(d as UnlimitedPreview)))
       .catch((e) => setError(errorMessage(e)));
-  }, [visitId, entryId, kind]);
+  }, [visitId, entryId, kind, optionId, withOption]);
 
   async function confirm() {
     setBusy(true);
     setError(null);
     try {
       const path = `/api/visits/${visitId}/course-entries/${entryId}/${kind === "extend" ? "extend" : "change-unlimited"}`;
-      const v = await api<Visit & { created_line_id?: number }>(path, { method: "POST", body: {}, idempotencyKey: idem });
+      const v = await api<Visit & { created_line_id?: number }>(path, { method: "POST", body: withOption ? { option_id: optionId } : {}, idempotencyKey: idem });
       onDone({ visit: v, kind, amount: kind === "extend" ? ext!.amount : unl!.amount, toEnd: kind === "extend" ? ext!.to_planned_end_at : null });
     } catch (e) {
       setError(errorMessage(e));

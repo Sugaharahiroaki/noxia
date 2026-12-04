@@ -10,7 +10,8 @@ import { fmtRemainShort, undoLines } from "@/lib/pos";
 import { useSession } from "@/lib/session";
 import { useTabletMenu } from "@/lib/tablet";
 import { TermsProvider } from "@/lib/terms";
-import type { FloorAlarm, FloorState } from "@/lib/types";
+import type { ExtendOption, FloorAlarm, FloorState } from "@/lib/types";
+import { useLoad } from "@/lib/useLoad";
 import { computeAlarm, syncServerClock, useNow } from "@/lib/useServerClock";
 import { CourseActionDialog, type CourseActionKind } from "./CourseActionDialog";
 import { PosHeader } from "./PosHeader";
@@ -333,6 +334,36 @@ function ShellInner({ children }: { children: React.ReactNode }) {
   );
 }
 
+/** 延長ボタンの文言: 60 分の倍数は「1時間延長」、それ以外は「30分延長」 */
+function extendLabel(minutes: number): string {
+  return minutes > 0 && minutes % 60 === 0 ? `${minutes / 60}時間延長` : `${minutes}分延長`;
+}
+
+/**
+ * 通知の延長ボタン。延長の候補（POS 設定 → セット構成 → 延長の候補）ごとに 1 つ出す（30分・1時間 など）。
+ * 候補の無いセットは、セットに保存した延長の 1 つ。読み込み中は押せない「延長」、読めなかったときは従来の延長 1 つ。
+ */
+function AlarmExtendButtons({ alarm, onPick }: { alarm: FloorAlarm; onPick: (option: ExtendOption | null) => void }) {
+  const q = useLoad<{ options: ExtendOption[] }>(`/api/visits/${alarm.visit_id}/course-entries/${alarm.entry_id}/extend-options`, [], { refetchOnFocus: false });
+  const options = q.data?.options ?? [];
+  if (!options.length) {
+    return (
+      <button className="btn btn-lg" disabled={q.loading} onClick={() => onPick(null)}>
+        延長
+      </button>
+    );
+  }
+  return (
+    <>
+      {options.map((o) => (
+        <button key={o.option_id ?? "legacy"} className="btn btn-lg" onClick={() => onPick(o)}>
+          {extendLabel(o.minutes)}
+        </button>
+      ))}
+    </>
+  );
+}
+
 /** 終了時間の通知バナー（どの画面でも上部に表示。閉じても卓一覧の超過表示は残る） */
 function AlarmBanner({ alarms, mode, onChanged, top = "var(--app-bar-h)" }: { alarms: FloorAlarm[]; mode: "10" | "5" | "both"; onChanged: () => Promise<void>; top?: number | string }) {
   const now = useNow();
@@ -340,7 +371,8 @@ function AlarmBanner({ alarms, mode, onChanged, top = "var(--app-bar-h)" }: { al
   const toast = useToast();
   const [dismissed, setDismissed] = useState<Record<string, number>>({});
   const [listOpen, setListOpen] = useState(false);
-  const [action, setAction] = useState<{ alarm: FloorAlarm; kind: CourseActionKind } | null>(null);
+  // 延長は押した候補（null = セットに保存した延長。候補を読めなかったとき）
+  const [action, setAction] = useState<{ alarm: FloorAlarm; kind: CourseActionKind; option?: ExtendOption | null } | null>(null);
 
   // サーバーの判定を元に、端末の時計で毎秒再計算する
   const live = alarms
@@ -371,9 +403,7 @@ function AlarmBanner({ alarms, mode, onChanged, top = "var(--app-bar-h)" }: { al
         <button className="btn btn-lg btn-primary" onClick={() => router.push(`/visits/${a.visit_id}/checkout`)}>
           会計へ
         </button>
-        <button className="btn btn-lg" onClick={() => setAction({ alarm: a, kind: "extend" })}>
-          1時間延長
-        </button>
+        <AlarmExtendButtons alarm={a} onPick={(option) => setAction({ alarm: a, kind: "extend", option })} />
         <button className="btn btn-lg" onClick={() => setAction({ alarm: a, kind: "unlimited" })}>
           無制限へ
         </button>
@@ -404,7 +434,8 @@ function AlarmBanner({ alarms, mode, onChanged, top = "var(--app-bar-h)" }: { al
           visitId={action.alarm.visit_id}
           entryId={action.alarm.entry_id}
           kind={action.kind}
-          title={`${action.alarm.table_name} ${action.kind === "extend" ? "1時間延長" : "時間無制限へ変更"}`}
+          optionId={action.option?.option_id ?? null}
+          title={`${action.alarm.table_name} ${action.kind === "extend" ? (action.option ? extendLabel(action.option.minutes) : "延長") : "時間無制限へ変更"}`}
           onClose={() => setAction(null)}
           onDone={async (r) => {
             const a = action.alarm;
