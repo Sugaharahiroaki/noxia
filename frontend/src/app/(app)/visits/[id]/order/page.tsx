@@ -7,25 +7,31 @@ import { sortByShift, isOnShift, SHIFT_LABEL, useShiftGuard } from "@/components
 import { SplitBackPanel, type SplitShare } from "@/components/SplitBackPanel";
 import { useToast } from "@/components/Toast";
 import { ErrorBox, Spinner } from "@/components/ui";
-import { DiscountModal } from "@/components/VisitDialogs";
+import { ProductDiscountModal, type ProductDiscount } from "@/components/VisitDialogs";
 import { api, ApiError, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
-import { isOwnerRole, yen } from "@/lib/format";
+import { isOwnerRole, toInt, yen } from "@/lib/format";
 import { undoLines } from "@/lib/pos";
 import { useSession } from "@/lib/session";
 import type { Category, Employee, Product, Visit } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
 type Target = { kind: "customer" } | { kind: "emp"; id: number } | { kind: "split"; shares: SplitShare[] };
-type Row = { key: string; productId: number; qty: number; target: Target; keep: boolean };
+/** discount: 商品の値引き（1 つあたり）。無ければ売値のまま */
+type Row = { key: string; productId: number; qty: number; target: Target; keep: boolean; discount?: ProductDiscount | null };
 type Draft = { rows: Row[]; cat: number | null; productId: number | null };
 type BatchResult = Visit & { created_line_ids: number[] };
 
 const sameTarget = (a: Target, b: Target) => a.kind === b.kind && (a.kind !== "emp" || (b.kind === "emp" && a.id === b.id)) && a.kind !== "split";
+const sameDiscount = (a?: ProductDiscount | null, b?: ProductDiscount | null) => (!a && !b) || (!!a && !!b && a.amount === b.amount && a.reason === b.reason);
+/** 画面に出す単価（売値 − 1 つあたりの値引き）。登録する金額・バックはサーバーが計算する */
+const unitOf = (p: Product, d?: ProductDiscount | null) => toInt(p.price) - (d?.amount ?? 0);
 
 /**
  * 注文（4 列）: カテゴリー｜メニューと単価｜誰に付けるか｜今回の注文。
  * 確定するまでは画面内の下書き（端末の sessionStorage に卓＝伝票ごとに残す）。確定は lines/batch を 1 回だけ。
+ * 料金調整（値引き）: メニューを選ぶ →「料金調整（値引き）」で 1 つあたりの値引き額と理由 →「誰に付けるか」を押すと、値引き後の単価で入る
+ * （商品の単価そのものを下げるので、売値の % のバックも値引き後の金額になる）。伝票全体の値引きは卓詳細の「値引き」。
  */
 export default function OrderPage() {
   const { id } = useParams<{ id: string }>();
@@ -51,8 +57,10 @@ export default function OrderPage() {
     return { rows: [], cat: null, productId: null };
   });
   const [staffList, setStaffList] = useState(false);
-  const [split, setSplit] = useState<{ productId: number; rowKey: string | null } | null>(null);
-  const [discount, setDiscount] = useState(false);
+  const [split, setSplit] = useState<{ productId: number; rowKey: string | null; discount: ProductDiscount | null } | null>(null);
+  // 値引きを決めたメニュー（次に「誰に付けるか」を押すと、この値引きで 1 行入る）と、値引きのダイアログ
+  const [pending, setPending] = useState<(ProductDiscount & { productId: number }) | null>(null);
+  const [discountOpen, setDiscountOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const idem = useRef(newIdempotencyKey());
@@ -80,18 +88,26 @@ export default function OrderPage() {
   const selected = draft.productId !== null ? productMap.get(draft.productId) ?? null : null;
   const rows = draft.rows.filter((r) => productMap.has(r.productId));
   const count = rows.reduce((s, r) => s + r.qty, 0);
+  // 選んでいるメニューに決めた値引き（ほかのメニュー・カテゴリーを選ぶと消える）
+  const discount: ProductDiscount | null = pending && selected && pending.productId === selected.id ? { amount: pending.amount, reason: pending.reason } : null;
 
   function change(fn: (d: Draft) => Draft) {
     setDraft(fn);
     setError(null);
     idem.current = newIdempotencyKey(); // 内容が変わったら別の注文として扱う
   }
-  function addRow(productId: number, target: Target) {
+  /** 1 行入れる。値引きは「誰に付けるか」を 1 回押したら使い終わり（続けて押した分は売値。値引きを付けたまま次の注文に入れない） */
+  function addRow(productId: number, target: Target, disc: ProductDiscount | null = null) {
     change((d) => {
-      const same = d.rows.find((r) => r.productId === productId && !r.keep && sameTarget(r.target, target));
+      const same = d.rows.find((r) => r.productId === productId && !r.keep && sameTarget(r.target, target) && sameDiscount(r.discount, disc));
       if (same) return { ...d, rows: d.rows.map((r) => (r === same ? { ...r, qty: r.qty + 1 } : r)) };
-      return { ...d, rows: [...d.rows, { key: `${productId}-${Date.now()}-${d.rows.length}`, productId, qty: 1, target, keep: false }] };
+      return { ...d, rows: [...d.rows, { key: `${productId}-${Date.now()}-${d.rows.length}`, productId, qty: 1, target, keep: false, discount: disc }] };
     });
+    if (disc) setPending(null);
+  }
+  function selectProduct(productId: number | null, catId: number | null) {
+    setDraft((d) => ({ ...d, cat: catId, productId }));
+    if (pending && pending.productId !== productId) setPending(null);
   }
   const setQty = (key: string, delta: number) => change((d) => ({ ...d, rows: d.rows.map((r) => (r.key === key ? { ...r, qty: Math.max(0, r.qty + delta) } : r)) }));
 
@@ -119,11 +135,13 @@ export default function OrderPage() {
               ? r.target.shares.map((s) => ({ employee_id: s.employee, share_type: "fixed", share_value: Number(s.amount) || 0 }))
               : [],
         register_bottle_keep: r.keep,
+        ...(r.discount ? { discount: r.discount.amount, discount_reason: r.discount.reason } : {}),
       }));
       const res = await api<BatchResult>(`/api/visits/${visitId}/lines/batch`, { method: "POST", idempotencyKey: idem.current, body: { items } });
       const ids = res.created_line_ids;
       const n = send.reduce((s, r) => s + r.qty, 0);
       setDraft({ rows: [], cat: null, productId: null });
+      setPending(null);
       try {
         sessionStorage.removeItem(draftKey);
       } catch {
@@ -199,7 +217,7 @@ export default function OrderPage() {
           <h2 className={headCls}>カテゴリー</h2>
           <div className="flex-1 overflow-y-auto p-1.5 space-y-1.5">
             {cats.map((c) => (
-              <button key={c.id} className={`w-full rounded-xl px-2 text-left font-bold ${cat === c.id ? "pos-selected" : ""}`} style={{ minHeight: 56, ...(cat === c.id ? {} : { background: "var(--color-panel2)", border: "1px solid var(--color-border)" }) }} onClick={() => setDraft((d) => ({ ...d, cat: c.id, productId: null }))} aria-pressed={cat === c.id}>
+              <button key={c.id} className={`w-full rounded-xl px-2 text-left font-bold ${cat === c.id ? "pos-selected" : ""}`} style={{ minHeight: 56, ...(cat === c.id ? {} : { background: "var(--color-panel2)", border: "1px solid var(--color-border)" }) }} onClick={() => selectProduct(null, c.id)} aria-pressed={cat === c.id}>
                 {c.name}
               </button>
             ))}
@@ -216,12 +234,18 @@ export default function OrderPage() {
               const on = draft.productId === p.id;
               const inCart = rows.filter((r) => r.productId === p.id).reduce((s, r) => s + r.qty, 0);
               return (
-                <button key={p.id} className={`w-full rounded-xl px-3 flex items-center justify-between gap-2 text-left ${on ? "pos-selected" : ""}`} style={{ minHeight: 56, ...(on ? {} : { background: "var(--color-panel2)", border: "1px solid var(--color-border)" }) }} onClick={() => setDraft((d) => ({ ...d, cat, productId: p.id }))} aria-pressed={on}>
+                <button key={p.id} className={`w-full rounded-xl px-3 flex items-center justify-between gap-2 text-left ${on ? "pos-selected" : ""}`} style={{ minHeight: 56, ...(on ? {} : { background: "var(--color-panel2)", border: "1px solid var(--color-border)" }) }} onClick={() => selectProduct(p.id, cat)} aria-pressed={on}>
                   <span className="font-bold leading-tight" title={p.name}>
                     {p.short_name || p.name}
                     {inCart > 0 && <span className="badge badge-ok ml-2 num">{inCart}</span>}
                   </span>
-                  <span className="num whitespace-nowrap">{yen(p.price)}</span>
+                  {on && discount ? (
+                    <span className="num whitespace-nowrap text-right leading-tight">
+                      <s className="text-sm">{yen(p.price)}</s> {yen(unitOf(p, discount))}
+                    </span>
+                  ) : (
+                    <span className="num whitespace-nowrap">{yen(p.price)}</span>
+                  )}
                 </button>
               );
             })}
@@ -237,16 +261,32 @@ export default function OrderPage() {
                 先にメニューを選んでください。
               </p>
             )}
-            <button className="btn w-full" disabled={!selected} onClick={() => selected && addRow(selected.id, { kind: "customer" })}>
+            {selected && discount && (
+              // 値引きを決めたあと: 下の「誰に付けるか」を押すと、この値引きで 1 行入る（キャストの名前を押し下げないよう小さく）
+              <div className="rounded-xl px-2 py-1" style={{ background: "var(--color-panel2)", border: "2px solid var(--color-accent)" }} data-testid="pending-discount">
+                <div className="font-bold leading-tight num">
+                  値引き {yen(discount.amount)} 引き<span className="text-sm font-normal">（{discount.reason}）</span>
+                </div>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-sm num whitespace-nowrap">
+                    {yen(selected.price)} → {yen(unitOf(selected, discount))}
+                  </span>
+                  <button className="btn btn-sm whitespace-nowrap" style={{ padding: "0 0.6rem" }} onClick={() => setPending(null)} aria-label="値引きをやめる">
+                    やめる
+                  </button>
+                </div>
+              </div>
+            )}
+            <button className="btn w-full" disabled={!selected} onClick={() => selected && addRow(selected.id, { kind: "customer" }, discount)}>
               お客様
             </button>
             <button className={`btn w-full ${staffList ? "btn-primary" : ""}`} onClick={() => setStaffList((v) => !v)} aria-pressed={staffList}>
               スタッフ{staffList ? " ▲" : " ▼"}
             </button>
-            <button className="btn w-full" onClick={() => setDiscount(true)}>
+            <button className={`btn w-full ${discount ? "btn-primary" : ""}`} disabled={!selected} onClick={() => setDiscountOpen(true)} aria-pressed={!!discount}>
               料金調整（値引き）
             </button>
-            <button className="btn w-full" disabled={!selected || casts.length < 2} onClick={() => selected && setSplit({ productId: selected.id, rowKey: null })}>
+            <button className="btn w-full" disabled={!selected || casts.length < 2} onClick={() => selected && setSplit({ productId: selected.id, rowKey: null, discount })}>
               キャスト折半
             </button>
             <div className="text-xs font-bold px-1 pt-1" style={{ color: "var(--color-muted)" }}>
@@ -259,8 +299,10 @@ export default function OrderPage() {
                 style={!isOnShift(e) ? { opacity: 0.65, borderStyle: "dashed" } : undefined}
                 disabled={!selected}
                 onClick={async () => {
-                  if (!selected || !(await guard(e))) return;
-                  addRow(selected.id, { kind: "emp", id: e.id });
+                  if (!selected) return;
+                  const disc = discount; // 出勤の確認のあいだに選び直しても、押したときの値引きで入れる
+                  if (!(await guard(e))) return;
+                  addRow(selected.id, { kind: "emp", id: e.id }, disc);
                 }}
                 aria-label={e.display_name}
               >
@@ -289,11 +331,32 @@ export default function OrderPage() {
                 <div key={r.key} className="rounded-xl px-2 py-1.5" style={{ background: "var(--color-panel2)", border: "1px solid var(--color-border)", opacity: r.qty === 0 ? 0.55 : 1 }} data-testid="order-row">
                   <div className="flex items-baseline justify-between gap-2">
                     <span className="font-bold leading-tight">{p.name}</span>
-                    <span className="num text-sm whitespace-nowrap">{yen(p.price)}</span>
+                    {r.discount ? (
+                      <span className="num text-sm whitespace-nowrap">
+                        <s>{yen(p.price)}</s> <b>{yen(unitOf(p, r.discount))}</b>
+                      </span>
+                    ) : (
+                      <span className="num text-sm whitespace-nowrap">{yen(p.price)}</span>
+                    )}
                   </div>
+                  {r.discount && (
+                    <div className="flex items-center justify-between gap-2 text-sm mt-0.5" data-testid="order-row-discount">
+                      <span className="font-bold" style={{ color: "var(--color-danger)" }}>
+                        値引き {yen(r.discount.amount)} 引き（{r.discount.reason}）
+                      </span>
+                      <button
+                        className="badge"
+                        style={{ minHeight: 44, borderRadius: 10 }}
+                        onClick={() => change((d) => ({ ...d, rows: d.rows.map((x) => (x.key === r.key ? { ...x, discount: null } : x)) }))}
+                        aria-label="この行の値引きを外す"
+                      >
+                        値引きを外す
+                      </button>
+                    </div>
+                  )}
                   <div className="flex items-center gap-1.5 mt-1">
                     {r.target.kind === "split" ? (
-                      <button className="badge badge-accent text-left" style={{ minHeight: 44, borderRadius: 10 }} onClick={() => setSplit({ productId: r.productId, rowKey: r.key })} aria-label="折半を編集">
+                      <button className="badge badge-accent text-left" style={{ minHeight: 44, borderRadius: 10 }} onClick={() => setSplit({ productId: r.productId, rowKey: r.key, discount: r.discount ?? null })} aria-label="折半を編集">
                         {targetLabel(r.target)} ✎
                       </button>
                     ) : (
@@ -350,29 +413,29 @@ export default function OrderPage() {
       {split && productMap.get(split.productId) && (
         <SplitBackPanel
           productName={productMap.get(split.productId)!.name}
-          unitPrice={productMap.get(split.productId)!.price}
+          // 値引きした行は値引き後の単価（手配分の上限の目安。上限はサーバーが値引き後の金額で確かめる）
+          unitPrice={String(unitOf(productMap.get(split.productId)!, split.discount))}
           casts={casts}
           initial={split.rowKey ? ((rows.find((r) => r.key === split.rowKey)?.target as { shares?: SplitShare[] })?.shares ?? []) : []}
           guard={guard}
           onCancel={() => setSplit(null)}
           onDone={(shares) => {
             if (split.rowKey) change((d) => ({ ...d, rows: d.rows.map((r) => (r.key === split.rowKey ? { ...r, target: { kind: "split", shares } } : r)) }));
-            else addRow(split.productId, { kind: "split", shares });
+            else addRow(split.productId, { kind: "split", shares }, split.discount);
             setSplit(null);
           }}
         />
       )}
 
-      {discount && (
-        <DiscountModal
-          title="料金調整（値引き）"
-          onClose={() => setDiscount(false)}
-          onSubmit={async (amount, reason) => {
-            const r = await api<BatchResult>(`/api/visits/${visitId}/lines/batch`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { items: [{ kind: "discount", amount, reason }] } });
-            visitQ.setData(r);
-            await reloadFloor();
-            setDiscount(false);
-            toast.show({ message: `${visit.table_name} ${yen(amount)} 値引きしました（${reason}）` });
+      {discountOpen && selected && (
+        <ProductDiscountModal
+          productName={selected.name}
+          price={selected.price}
+          initial={discount}
+          onClose={() => setDiscountOpen(false)}
+          onDone={(d) => {
+            setPending({ ...d, productId: selected.id });
+            setDiscountOpen(false);
           }}
         />
       )}

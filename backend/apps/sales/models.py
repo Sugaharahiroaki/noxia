@@ -217,6 +217,10 @@ class OrderLine(TimestampedModel):
     cancelled_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     cancelled_at = models.DateTimeField(null=True, blank=True)
     discount_reason = models.CharField(max_length=200, blank=True)
+    # 商品の値引き（注文画面で商品を選んで「料金調整（値引き）」）: 1 つあたりの値引き額。unit_price・amount は値引き後の金額なので、
+    # バック・サービス料・消費税は値引き後の金額で計算される。理由は discount_reason。0 = 値引きなし。
+    # 伝票全体の値引きは、これまでどおり line_type=discount の明細（卓詳細の「値引き」）
+    unit_discount = models.DecimalField("1 つあたりの値引き額（商品）", max_digits=12, decimal_places=2, default=Decimal("0"))
     checkout = models.ForeignKey("Checkout", null=True, blank=True, on_delete=models.SET_NULL, related_name="lines")
     note = models.CharField(max_length=200, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")

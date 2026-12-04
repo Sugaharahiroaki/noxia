@@ -524,6 +524,32 @@ def _save_targets(line: OrderLine, targets: list[dict]):
         OrderLineBackTarget.objects.create(order_line=line, employee=t["employee"], share_type=t["share_type"], share_value=t["share_value"])
 
 
+def _product_discount(data: dict, price: Decimal) -> tuple[Decimal, str]:
+    """
+    商品の値引き（1 つあたりの額, 理由）。指定が無い・0 なら (0, "")。
+    円単位で売値まで（売値と同じ = 無料）。値引きするときは理由が要る（伝票全体の値引きと同じ）。
+    """
+    raw = data.get("discount")
+    if raw is None or raw == "":
+        return ZERO, ""
+    try:
+        if isinstance(raw, bool):
+            raise ValueError(raw)
+        amount = D(str(raw).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        raise ApiError("validation_error", "値引き額を数字で入れてください。")
+    if not amount.is_finite() or amount < 0 or amount != amount.to_integral_value():
+        raise ApiError("validation_error", "値引き額は 0 円以上の円単位で入れてください。")
+    if amount == 0:
+        return ZERO, ""
+    if amount > price:
+        raise ApiError("validation_error", f"値引き額は売値（{price:,.0f}円）までです。")
+    reason = (data.get("discount_reason") or "").strip()
+    if not reason:
+        raise ApiError("validation_error", "値引きの理由を入力してください。")
+    return amount, reason[:200]
+
+
 @transaction.atomic
 def add_product_line(store: Store, user, visit_id, data: dict) -> OrderLine:
     from apps.catalog.models import Product
@@ -537,13 +563,17 @@ def add_product_line(store: Store, user, visit_id, data: dict) -> OrderLine:
     qty = D(data.get("quantity") or 1)
     if qty <= 0:
         raise ApiError("validation_error", "数量は1以上で入力してください。")
-    amount = D(product.price) * qty
+    discount, discount_reason = _product_discount(data, D(product.price))
+    unit_price = D(product.price) - discount
+    amount = unit_price * qty
+    # 折半の手配分（円）の上限も値引き後の金額
     targets = _parse_targets(store, data.get("back_targets"), amount)
     now = timezone.now()
     line = OrderLine.objects.create(
-        visit=visit, store=store, line_type=LineType.PRODUCT, product=product, name=product.name, unit_price=product.price,
-        quantity=qty, amount=amount, tax_rate=product.tax_rate, tax_included=st.prices_include_tax,
-        category_kind=product.category.kind, category_id_snapshot=product.category_id, note=(data.get("note") or "")[:200], created_by=user,
+        visit=visit, store=store, line_type=LineType.PRODUCT, product=product, name=product.name, unit_price=unit_price,
+        quantity=qty, amount=amount, tax_rate=product.tax_rate, tax_included=st.prices_include_tax, unit_discount=discount,
+        discount_reason=discount_reason, category_kind=product.category.kind, category_id_snapshot=product.category_id,
+        note=(data.get("note") or "")[:200], created_by=user,
     )
     _save_targets(line, targets)
     record_sale(product, line, qty, now, user)

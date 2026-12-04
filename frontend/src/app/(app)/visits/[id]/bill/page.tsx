@@ -141,6 +141,13 @@ function Column({ title, lines, empty, showTargets }: { title: string; lines: Or
                 {/* 注文した商品は注文した時刻も出す */}
                 {l.line_type === "product" && <span data-testid="line-ordered-at">{fmtTime(l.created_at)} ・ </span>}
                 {yen(l.unit_price)} × {Number(l.quantity)}
+                {/* 値引きした商品は単価が値引き後。いくら引いたかと理由を添える */}
+                {Number(l.unit_discount ?? 0) > 0 && (
+                  <span className="font-bold" style={{ color: "var(--color-danger)" }} data-testid="line-discount">
+                    {" "}
+                    （{yen(l.unit_discount)} 引き・{l.discount_reason}）
+                  </span>
+                )}
               </span>
               {showTargets && l.line_type === "product" && l.back_targets.length > 0 && <span>{l.back_targets.map((t) => t.employee_name).join("・")}</span>}
             </div>

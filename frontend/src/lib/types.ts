@@ -233,6 +233,8 @@ export type OrderLine = {
   cancelled_by_name: string;
   cancelled_at: string | null;
   discount_reason: string;
+  /** 商品の値引き: 1 つあたりの値引き額（unit_price・amount は値引き後。0 = 値引きなし。理由は discount_reason） */
+  unit_discount: Money;
   checkout: number | null;
   note: string;
   back_targets: BackTarget[];

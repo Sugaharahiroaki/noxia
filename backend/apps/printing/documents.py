@@ -141,7 +141,9 @@ def _groups(lines) -> list[dict]:
     """
     out: dict[tuple, dict] = {}
     for ln in lines:
-        g = out.setdefault((ln.name, D(ln.unit_price)), {"name": ln.name, "unit": D(ln.unit_price), "qty": ZERO, "amount": ZERO, "casts": {}})
+        # 値引きした商品（単価は値引き後）は「（値引き）」を付けて、値引きしていない同じ商品と分ける
+        name = f"{ln.name}（値引き）" if D(getattr(ln, "unit_discount", None) or 0) > 0 else ln.name
+        g = out.setdefault((name, D(ln.unit_price)), {"name": name, "unit": D(ln.unit_price), "qty": ZERO, "amount": ZERO, "casts": {}})
         g["qty"] += D(ln.quantity)
         g["amount"] += D(ln.amount)
         who = ""

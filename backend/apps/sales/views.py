@@ -339,8 +339,14 @@ class VisitLinesView(APIView):
             line = services.add_discount(request.store, request.user, visit_id, request.data)
         else:
             raise ApiError("validation_error", "明細の種別が不正です。")
-        audit(request, f"line.add.{kind}", target=line.visit, changes={"line_id": line.id, "name": line.name, "amount": line.amount})
+        audit(request, f"line.add.{kind}", target=line.visit, changes={"line_id": line.id, "name": line.name, "amount": line.amount, **_discount_log([line])})
         return _visit_response(request, visit_id, status=201)
+
+
+def _discount_log(lines) -> dict:
+    """値引きした商品の明細（1 つあたりの額・理由）を操作履歴に残す。値引きが無ければ何も足さない。"""
+    rows = [{"line_id": l.id, "name": l.name, "unit_discount": l.unit_discount, "reason": l.discount_reason} for l in lines if l.unit_discount]
+    return {"product_discounts": rows} if rows else {}
 
 
 MAX_BATCH_ITEMS = 50
@@ -376,7 +382,8 @@ class VisitLinesBatchView(APIView):
         with transaction.atomic():
             created = [_add_line(request, visit_id, item) for item in items]
         audit(request, "line.add.batch", target=created[0].visit,
-              changes={"line_ids": [l.id for l in created], "names": [l.name for l in created], "total": sum((l.amount for l in created), ZERO)})
+              changes={"line_ids": [l.id for l in created], "names": [l.name for l in created], "total": sum((l.amount for l in created), ZERO),
+                       **_discount_log(created)})
         resp = _visit_response(request, visit_id, status=201)
         resp.data["created_line_ids"] = [l.id for l in created]
         return resp

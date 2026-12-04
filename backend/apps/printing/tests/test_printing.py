@@ -300,6 +300,16 @@ class StatementTests(PrintBase):
         self.assertEqual(Decimal(self.c.get(f"/api/visits/{v['id']}").json()["quote"]["total"]), Decimal(31920))
         self.assertEqual(Checkout.objects.count(), 0)
 
+    def test_discounted_product_is_its_own_row(self):
+        v = self.open_visit(beers=1)
+        r = self.c.post(f"/api/visits/{v['id']}/lines/batch", {"items": [
+            {"kind": "product", "product_id": self.fx.products["beer"].id, "quantity": 2, "discount": 300, "discount_reason": "サービス"},
+        ]}, format="json", **key())
+        self.assertEqual(r.status_code, 201, r.content)
+        body = texts(self.c.get(f"/api/visits/{v['id']}/print/statement").json()["slip"])
+        self.assertIn("ビール @800 x  1 ¥800", body)            # 値引きしていない分
+        self.assertIn("ビール（値引き） @500 x  2 ¥1,000", body)  # 値引きした分は単価が値引き後
+
     def test_cast_and_no_cast_in_same_product(self):
         v = self.open_visit(beers=1)
         self.add(v["id"], kind="product", product_id=self.fx.products["beer"].id, quantity=2, back_targets=[{"employee_id": self.fx.employees["cast1"].id}])

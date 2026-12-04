@@ -364,6 +364,11 @@ export default function VisitDetailPage() {
                   <span className="flex-1">
                     {l.name}
                     {Number(l.quantity) !== 1 && <span className="num"> ×{Number(l.quantity)}</span>}
+                    {Number(l.unit_discount ?? 0) > 0 && (
+                      <span className="text-sm num ml-1 font-bold" style={{ color: "var(--color-danger)" }} data-testid="line-discount">
+                        値引き {yen(l.unit_discount)} 引き{Number(l.quantity) !== 1 ? "／1つ" : ""}（{l.discount_reason}）
+                      </span>
+                    )}
                     {l.line_type === "product" && l.back_targets.length > 0 && (
                       <span className="text-sm ml-1" style={{ color: "var(--color-muted)" }}>
                         （{l.back_targets.map((t) => t.employee_name).join("・")}）

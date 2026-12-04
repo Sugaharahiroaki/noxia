@@ -26,7 +26,7 @@ class OrderLineSerializer(serializers.ModelSerializer):
         model = OrderLine
         fields = ["id", "visit", "line_type", "line_type_label", "course_entry", "product", "name", "unit_price", "quantity", "amount",
                   "tax_rate", "tax_included", "extension_minutes", "category_kind", "status", "cancel_reason", "cancelled_by_name", "cancelled_at",
-                  "discount_reason", "checkout", "note", "back_targets", "created_at"]
+                  "discount_reason", "unit_discount", "checkout", "note", "back_targets", "created_at"]
 
     def get_cancelled_by_name(self, obj):
         return str(obj.cancelled_by) if obj.cancelled_by else ""
