@@ -84,6 +84,8 @@ export type SlipDetail = SlipRow & {
     total: Money;
     payments: { method: string; method_label: string; amount: Money; tendered: Money | null; change_amount: Money; status: string }[];
     refunds: { amount: Money; method: string; reason: string }[];
+    /** 領収額（現金＋カード。未収は含めない）。0 なら全額ツケで、領収書は出さない */
+    receipt_amount: Money;
   }[];
   cast_sales: {
     employee_id: number;

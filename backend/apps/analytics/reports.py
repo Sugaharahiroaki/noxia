@@ -218,6 +218,8 @@ def slip_list(store, f: date, t: date, *, payment: str = "", discount_only: bool
 
 
 def slip_detail(store, visit_id) -> dict | None:
+    from apps.sales.receipts import receipt_amount
+
     v = visits_for_reports(store, date.min, date.max).filter(id=visit_id).first()
     if v is None:
         return None
@@ -246,6 +248,8 @@ def slip_detail(store, visit_id) -> dict | None:
         "payments": [{"method": p.method, "method_label": p.get_method_display(), "amount": str(p.amount), "tendered": str(p.tendered) if p.tendered is not None else None,
                       "change_amount": str(p.change_amount), "status": p.status} for p in c.payments.all()],
         "refunds": [{"amount": str(r.amount), "method": r.method, "reason": r.reason} for r in c.refunds.all()],
+        # 領収額（現金＋カード。未収は含めない）。0 なら全額ツケで、画面の領収書のボタンを押せなくする
+        "receipt_amount": str(receipt_amount(c)),
     } for c in v.checkouts.all()]
     return {
         **slip_row(s),

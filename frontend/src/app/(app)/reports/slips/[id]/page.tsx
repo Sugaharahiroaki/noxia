@@ -4,9 +4,11 @@ import { Tx } from "@/lib/terms";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { RequireCaps } from "@/components/common";
+import { CheckoutPrintButtons } from "@/components/Printing";
 import { amt, cnt, fmtId, ReportNav, ReportNote, ReportTable } from "@/components/ReportKit";
 import { ErrorBox, PageHeader, Spinner } from "@/components/ui";
 import { fmtDate, fmtTime } from "@/lib/format";
+import { useSession } from "@/lib/session";
 import type { SlipDetail } from "@/lib/types_reports";
 import { useLoad } from "@/lib/useLoad";
 
@@ -20,6 +22,7 @@ export default function SlipDetailPage() {
 
 function Inner() {
   const { id } = useParams<{ id: string }>();
+  const { can } = useSession();
   const q = useLoad<SlipDetail>(`/api/reports/slips/${id}`);
   const d = q.data;
   if (q.loading || !d) return q.error ? <ErrorBox error={q.error} onRetry={() => q.reload(false)} /> : <Spinner />;
@@ -111,10 +114,18 @@ function Inner() {
               <Cell label="返金" value={amt(d.refunds)} />
             </dl>
             {d.checkouts.length > 0 && (
-              <ul className="text-sm mt-2" style={{ color: "var(--color-muted)" }}>
+              <ul className="text-sm mt-2 space-y-1" style={{ color: "var(--color-muted)" }}>
                 {d.checkouts.map((c) => (
-                  <li key={c.id}>
-                    会計ID {fmtId(c.public_id)}（{c.status_label}・{c.kind === "partial" ? "分割" : "全体"}）{fmtTime(c.confirmed_at)} {amt(c.total)} 円 … {c.payments.map((p) => `${p.method_label} ${amt(p.amount)}`).join("、")}
+                  <li key={c.id} className="flex flex-wrap items-center gap-2" data-testid={`slip-checkout-${c.id}`}>
+                    <span className="flex-1 min-w-0">
+                      会計ID {fmtId(c.public_id)}（{c.status_label}・{c.kind === "partial" ? "分割" : "全体"}）{fmtTime(c.confirmed_at)} {amt(c.total)} 円 … {c.payments.map((p) => `${p.method_label} ${amt(p.amount)}`).join("、")}
+                    </span>
+                    {/* レシート・領収書（出し直し・再発行）。取り消した会計と、営業の操作ができない人には出さない */}
+                    {c.status === "confirmed" && can("floor.operate") && (
+                      <span className="flex gap-2">
+                        <CheckoutPrintButtons checkoutId={c.id} receiptAmount={c.receipt_amount} className="btn btn-sm" compact />
+                      </span>
+                    )}
                   </li>
                 ))}
               </ul>

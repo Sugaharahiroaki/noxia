@@ -120,6 +120,18 @@ class SlipDetailTests(Base):
         self.assertEqual((nom["line_type_label"], nom["cast"], Decimal(nom["amount"]), nom["paid"]), ("本指名", ["cast1"], Decimal(1000), True))
         self.assertEqual(Decimal(d["cash"]), Decimal(7600))
 
+    def test_checkouts_carry_receipt_amount(self):
+        """会計ごとに領収額（現金＋カード。未収は含めない）が付く。画面のレシート・領収書のボタンで使い、0（全額ツケ）は領収書を押せなくする。"""
+        v = self.visit(table=1, beer=1)
+        beer = next(l for l in v.lines.all() if l.line_type == "product")
+        t1 = services.quote(v, [beer.id])[0].total
+        services.confirm_checkout(self.store, self.user, v.id, {"line_ids": [beer.id], "payments": [{"method": "receivable", "amount": str(t1), "debtor_name": "山田"}]})
+        rest = services.quote(v)[0].total
+        services.confirm_checkout(self.store, self.user, v.id, {"payments": [{"method": "cash", "amount": "1000", "tendered": "1000"},
+                                                                            {"method": "card", "amount": str(rest - 1000)}]})
+        got = [Decimal(c["receipt_amount"]) for c in sorted(self.detail(v)["checkouts"], key=lambda c: c["id"])]
+        self.assertEqual(got, [Decimal(0), rest])
+
     def test_multiple_casts_split_and_setting_switch(self):
         self.fx.settings.jounai_fee = Decimal(800)
         self.fx.settings.save()
