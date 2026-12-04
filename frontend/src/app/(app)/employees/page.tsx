@@ -3,7 +3,7 @@
 import { useState } from "react";
 import type { BackApiRow } from "@/components/DesignationSettings";
 import { Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Toggle, type SaveState } from "@/components/ui";
-import { api } from "@/lib/api";
+import { api, newIdempotencyKey } from "@/lib/api";
 import { EMPLOYEE_ROLE_LABELS, fmtDate, isOwnerRole, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import { useTx } from "@/lib/terms";
@@ -30,11 +30,46 @@ const BASIS_TEXT: Record<string, string> = { set_extension: "セット＋延長"
 const SPLIT_TEXT: Record<string, string> = { equal: "人数で割る", half_each: "全員に半分", full_each: "全員に全額" };
 const pct = (v: string | null | undefined) => (v === null || v === undefined ? "" : String(Number(v)));
 
+/** 一覧と編集に出す「時給」「支払い方」（/api/staff/employee-setup）。見る権限のない部分は項目ごと来ない */
+type SetupWage = { hourly_wage: string; per_send_amount: string; effective_from: string };
+type SetupPay = { contract_id: number | null; payment_method: string; daily_pay_amount: string | null; contract_type: string | null; start_date: string | null };
+type SetupRow = { employee_id: number; wage?: SetupWage | null; wage_next?: SetupWage | null; pay?: SetupPay };
+type SetupList = { business_date: string; daily_pay_custom: boolean; rows: SetupRow[] };
+type SetupMeta = { ready: boolean; businessDate: string; dailyPayCustom: boolean };
+
+/** 支払い方（契約の支払方法）。契約のまだ無い人は「日払い」と同じ扱い */
+const PAY_METHODS: { value: string; label: string; hint: string }[] = [
+  { value: "daily_cash", label: "日払い", hint: "その日の分を、その日にレジの現金から渡します。" },
+  { value: "monthly_cash", label: "月払い（現金）", hint: "毎日のお渡しはしません。月末に締めて、現金で渡します。" },
+  { value: "monthly_bank", label: "月払い（振込）", hint: "毎日のお渡しはしません。月末に締めて、振り込みます。" },
+  { value: "mixed", label: "日払い＋締め払い", hint: "毎日は決まった額だけ渡し、残りは締めで渡します。" },
+];
+const CUSTOM_DAILY_HINT = "この店舗は「日払いの額をその日に決める」設定です。その日に決めた額を渡し、残りは月末に締めます。";
+const CONTRACT_TYPES: { value: string; label: string }[] = [
+  { value: "outsourcing", label: "業務委託" },
+  { value: "employment", label: "雇用" },
+  { value: "other", label: "その他" },
+];
+const num = (v: string | null | undefined) => (v === null || v === undefined || v === "" ? "" : String(Number(v)));
+
+/** 一覧の「支払い方」の文字 */
+function payText(pay: SetupPay | undefined, custom: boolean): string {
+  const m = pay?.payment_method || "daily_cash";
+  if (m === "mixed") return `日払い＋締め（1日 ${yen(pay?.daily_pay_amount)}）`;
+  if (m === "daily_cash") return custom ? "日払い（額はその日に決める）" : "日払い";
+  return PAY_METHODS.find((p) => p.value === m)?.label ?? "その他";
+}
+
 export default function EmployeesPage() {
   const { can, store } = useSession();
   const tx = useTx();
   const [showCompany, setShowCompany] = useState(false);
-  const list = useLoad<Employee[]>(`/api/staff/employees${showCompany ? "?company=1" : ""}`);
+  const query = showCompany ? "?company=1" : "";
+  const list = useLoad<Employee[]>(`/api/staff/employees${query}`);
+  // 時給・支払い方（見る権限のある部分だけ返ってくる）
+  const setup = useLoad<SetupList>(`/api/staff/employee-setup${query}`);
+  const setupOf = new Map((setup.data?.rows ?? []).map((r) => [r.employee_id, r]));
+  const meta: SetupMeta = { ready: !!setup.data, businessDate: setup.data?.business_date ?? "", dailyPayCustom: setup.data?.daily_pay_custom ?? false };
   const canSeeBacks = can("backs.rules.view");
   const backs = useLoad<{ business_date: string; backs: BackApiRow[] }>(canSeeBacks ? "/api/staff/designation-backs" : null);
   const [editing, setEditing] = useState<Employee | "new" | null>(null);
@@ -42,6 +77,8 @@ export default function EmployeesPage() {
   const [wageFor, setWageFor] = useState<Employee | null>(null);
   const [save, setSave] = useState<SaveState>({ kind: "idle" });
   const canEdit = can("employees.edit");
+  const canWage = can("wages.view");
+  const canPay = can("contracts.edit") || can("tax.view");
   const isOwner = store?.role === "owner" || store?.role === "admin" || store?.role === "operator";
   // 呼びのバック: 店舗の設定（1 回ごと・会計の%）と、従業員ごとに入れた % がある人。
   // 呼びを使う店舗で、店舗共通の会計の%バックがない（なし）か、誰かに % が入っているときだけ一覧に列を出す
@@ -50,12 +87,13 @@ export default function EmployeesPage() {
   const yobiPersonal = new Map((yobiBill?.personal ?? []).map((p) => [p.employee_id, p]));
   const showYobiColumn = !!yobiBill && yobiBill.enabled !== false && (yobiBill.mode === "none" || yobiBill.mode === "per_cast" || yobiPersonal.size > 0);
   const yobiBack = tx("呼び") + "バック";
+  const muted = { color: "var(--color-muted)" };
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="従業員管理"
-        subtitle="在籍情報とログインアカウントは別に管理します。退職者を無効化しても過去の売上・勤怠・支払履歴は残ります。"
+        subtitle="名前・役割・時給・支払い方（日払い／月払い）・バックを、「編集」の 1 画面でまとめて登録します。退職にしても、過去の売上・勤怠・支払いの記録は残ります。"
         actions={
           <>
             <SaveStatus state={save} />
@@ -72,7 +110,7 @@ export default function EmployeesPage() {
           </>
         }
       />
-      <ErrorBox error={list.error} onRetry={() => list.reload(false)} />
+      <ErrorBox error={list.error || setup.error} onRetry={() => Promise.all([list.reload(false), setup.reload(false)])} />
       {list.loading && <Spinner />}
       {list.data?.length === 0 && <Empty>従業員が登録されていません</Empty>}
       <div className="card scroll-x">
@@ -81,62 +119,95 @@ export default function EmployeesPage() {
             <tr>
               <th>表示名</th>
               <th>氏名</th>
-              <th>この店舗の役割</th>
-              <th>配属店舗</th>
-              <th>入店日 / 退職日</th>
+              <th>役割</th>
+              {canWage && <th className="whitespace-nowrap">時給</th>}
+              {canPay && <th className="whitespace-nowrap">支払い方</th>}
+              {showYobiColumn && <th className="whitespace-nowrap">{yobiBack}</th>}
+              {showCompany && <th>配属店舗</th>}
+              <th className="whitespace-nowrap">入店日 / 退職日</th>
               <th>在籍</th>
               <th>ログイン</th>
-              {showYobiColumn && <th className="whitespace-nowrap">{yobiBack}</th>}
               <th></th>
             </tr>
           </thead>
           <tbody>
-            {list.data?.map((e) => (
-              <tr key={e.id} style={{ opacity: e.is_active ? 1 : 0.55 }}>
-                <td className="font-semibold whitespace-nowrap">{e.display_name}</td>
-                <td className="whitespace-nowrap">{e.full_name}</td>
-                <td className="whitespace-nowrap">{e.this_store_role ? (EMPLOYEE_ROLE_LABELS[e.this_store_role] ?? e.this_store_role) : <span style={{ color: "var(--color-muted)" }}>未配属</span>}</td>
-                <td className="text-sm">
-                  {e.assignments
-                    .filter((a) => a.is_active)
-                    .map((a) => `${a.store_name}（${EMPLOYEE_ROLE_LABELS[a.role] ?? a.role}）`)
-                    .join("、") || "—"}
-                </td>
-                <td className="text-sm num">
-                  {fmtDate(e.hired_on)} / {fmtDate(e.left_on)}
-                </td>
-                <td>{e.is_active ? <span className="badge badge-ok">在籍</span> : <span className="badge">退職</span>}</td>
-                <td>{e.user_username ? <span className={`badge ${e.login_enabled ? "badge-accent" : ""}`}>{e.user_username}{e.login_enabled ? "" : "（無効）"}</span> : <span style={{ color: "var(--color-muted)" }}>なし</span>}</td>
-                {showYobiColumn && (
-                  <td className="num whitespace-nowrap" data-testid={`yobi-back-${e.id}`}>
-                    {yobiPersonal.get(e.id) ? (
-                      <span className="badge badge-accent">
-                        {yobiPersonal.get(e.id)!.calc_type === "percent" ? `${pct(yobiPersonal.get(e.id)!.value)}%` : yen(yobiPersonal.get(e.id)!.value)}
-                      </span>
-                    ) : (
-                      <span style={{ color: "var(--color-muted)" }}>{yobiBill?.mode === "percent" || yobiBill?.mode === "fixed" ? "店舗共通" : "なし"}</span>
+            {list.data?.map((e) => {
+              const s = setupOf.get(e.id);
+              const owner = isOwnerRole(e.this_store_role);
+              return (
+                <tr key={e.id} style={{ opacity: e.is_active ? 1 : 0.55 }}>
+                  <td className="font-semibold whitespace-nowrap">{e.display_name}</td>
+                  <td className="whitespace-nowrap">{e.full_name}</td>
+                  <td className="whitespace-nowrap">{e.this_store_role ? (EMPLOYEE_ROLE_LABELS[e.this_store_role] ?? e.this_store_role) : <span style={muted}>未配属</span>}</td>
+                  {canWage && (
+                    <td className="num whitespace-nowrap" data-testid={`wage-${e.id}`}>
+                      {/* 読み込みが済むまでは「未設定」と出さない（追加した直後に一瞬「未設定」と見えないように） */}
+                      {owner || !e.this_store_role || !s ? (
+                        <span style={muted}>—</span>
+                      ) : s.wage ? (
+                        <>
+                          {yen(s.wage.hourly_wage)}
+                          {Number(s.wage.per_send_amount) > 0 && (
+                            <span className="text-xs ml-1" style={muted}>
+                              送り {yen(s.wage.per_send_amount)}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="badge badge-warn">未設定</span>
+                      )}
+                    </td>
+                  )}
+                  {canPay && (
+                    <td className="text-sm whitespace-nowrap" data-testid={`pay-${e.id}`}>
+                      {owner || !s ? <span style={muted}>—</span> : payText(s.pay, meta.dailyPayCustom)}
+                    </td>
+                  )}
+                  {showYobiColumn && (
+                    <td className="num whitespace-nowrap" data-testid={`yobi-back-${e.id}`}>
+                      {yobiPersonal.get(e.id) ? (
+                        <span className="badge badge-accent">
+                          {yobiPersonal.get(e.id)!.calc_type === "percent" ? `${pct(yobiPersonal.get(e.id)!.value)}%` : yen(yobiPersonal.get(e.id)!.value)}
+                        </span>
+                      ) : (
+                        <span style={muted}>{yobiBill?.mode === "percent" || yobiBill?.mode === "fixed" ? "店舗共通" : "なし"}</span>
+                      )}
+                    </td>
+                  )}
+                  {showCompany && (
+                    <td className="text-sm">
+                      {e.assignments
+                        .filter((a) => a.is_active)
+                        .map((a) => `${a.store_name}（${EMPLOYEE_ROLE_LABELS[a.role] ?? a.role}）`)
+                        .join("、") || "—"}
+                    </td>
+                  )}
+                  <td className="text-sm num whitespace-nowrap">
+                    {fmtDate(e.hired_on)} / {fmtDate(e.left_on)}
+                  </td>
+                  <td>{e.is_active ? <span className="badge badge-ok">在籍</span> : <span className="badge">退職</span>}</td>
+                  <td>{e.user_username ? <span className={`badge ${e.login_enabled ? "badge-accent" : ""}`}>{e.user_username}{e.login_enabled ? "" : "（無効）"}</span> : <span style={muted}>なし</span>}</td>
+                  <td className="whitespace-nowrap">
+                    {canEdit && (
+                      <button className="btn btn-sm" onClick={() => setEditing(e)}>
+                        編集
+                      </button>
+                    )}{" "}
+                    {canEdit && (
+                      <button className="btn btn-sm" onClick={() => setLoginFor(e)}>
+                        ログイン
+                      </button>
+                    )}{" "}
+                    {/* 時給は「編集」の中。編集できない人（見るだけ）には、これまでの時給の画面を出す */}
+                    {!canEdit && canWage && (
+                      <button className="btn btn-sm" onClick={() => setWageFor(e)}>
+                        時給
+                      </button>
                     )}
                   </td>
-                )}
-                <td className="whitespace-nowrap">
-                  {canEdit && (
-                    <button className="btn btn-sm" onClick={() => setEditing(e)}>
-                      編集
-                    </button>
-                  )}{" "}
-                  {canEdit && (
-                    <button className="btn btn-sm" onClick={() => setLoginFor(e)}>
-                      ログイン
-                    </button>
-                  )}{" "}
-                  {can("wages.view") && (
-                    <button className="btn btn-sm" onClick={() => setWageFor(e)}>
-                      時給
-                    </button>
-                  )}
-                </td>
-              </tr>
-            ))}
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -144,11 +215,13 @@ export default function EmployeesPage() {
       {editing && (
         <EmployeeModal
           employee={editing === "new" ? null : editing}
+          setup={editing === "new" ? undefined : setupOf.get(editing.id)}
+          meta={meta}
           yobi={canSeeBacks ? { unit: yobiUnit, bill: yobiBill, canEdit: can("backs.rules.edit") } : null}
           onClose={() => setEditing(null)}
           onSaved={async () => {
             setEditing(null);
-            await Promise.all([list.reload(), canSeeBacks ? backs.reload() : Promise.resolve()]);
+            await Promise.all([list.reload(), setup.reload(), canSeeBacks ? backs.reload() : Promise.resolve()]);
           }}
           setSave={setSave}
         />
@@ -181,21 +254,67 @@ function yobiStoreText(yobi: string, unit: BackApiRow | undefined, bill: BackApi
   return `店舗共通のバックはなし。入れた人だけ、この % で付きます${extra}（${cond}）。空欄は付きません。`;
 }
 
+/** 時給の履歴（押したときだけ読む） */
+function WageHistory({ employeeId }: { employeeId: number }) {
+  const [open, setOpen] = useState(false);
+  const q = useLoad<Wages>(open ? `/api/staff/employees/${employeeId}/wages` : null);
+  return (
+    <div>
+      <button type="button" className="btn btn-sm btn-ghost" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+        {open ? "履歴を閉じる" : "これまでの時給を見る"}
+      </button>
+      {open && q.loading && <Spinner />}
+      {open && <ErrorBox error={q.error} onRetry={() => q.reload(false)} />}
+      {open && q.data && (
+        <table className="table num text-sm mt-1" data-testid="wage-history">
+          <thead>
+            <tr>
+              <th>いつから</th>
+              <th>時給</th>
+              <th>送り 1件</th>
+              <th>登録者</th>
+            </tr>
+          </thead>
+          <tbody>
+            {q.data.history.map((h) => (
+              <tr key={h.id}>
+                <td>{fmtDate(h.effective_from)}</td>
+                <td>{yen(h.hourly_wage)}</td>
+                <td>{Number(h.per_send_amount) > 0 ? yen(h.per_send_amount) : "—"}</td>
+                <td>{h.created_by_name}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 従業員 1 人の登録・変更。名前と役割・時給・支払い方・バック・在籍を 1 画面で入れて、「保存」1 回で全部保存する
+ * （/api/staff/employee-setup。変えた部分だけ送る）。時給・支払い方・バックの欄は、見られる人にだけ出す。
+ */
 function EmployeeModal({
   employee,
+  setup,
+  meta,
   yobi,
   onClose,
   onSaved,
   setSave,
 }: {
   employee: Employee | null;
+  /** この人の今の時給・支払い方（追加のときは無い） */
+  setup: SetupRow | undefined;
+  meta: SetupMeta;
   /** 呼びのバックを見られる人だけ（backs.rules.view）。店舗の設定と、変えられるか（backs.rules.edit） */
   yobi: YobiProps;
   onClose: () => void;
   onSaved: () => Promise<void>;
   setSave: (s: SaveState) => void;
 }) {
-  const { store } = useSession();
+  const { store, can } = useSession();
   const tx = useTx();
   const yobiName = tx("呼び");
   const existing = employee?.assignments.find((a) => a.store === store?.id);
@@ -211,9 +330,38 @@ function EmployeeModal({
   });
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
-  // 呼びのバック（この人の「呼びのある会計の%」）。今の値は従業員 1 人の API から読む（追加のときは空）
-  // 役割がオーナーの人にはバックが付かないので、欄を出さない（入っている % は消さない。役割を戻せばまた使われる）
+  // 役割がオーナーの人は出勤・退勤を押さず、バックも付かないので、時給・支払い方・バックの欄を出さない（入っている値は消さない）
   const ownerRole = isOwnerRole(form.role);
+  // 今の値が読めているときだけ、時給・支払い方の欄を出す（読めていないのに上書きしない）
+  const loaded = !employee || meta.ready;
+
+  // --- 時給（この店舗） ---
+  const curWage = setup?.wage ?? null;
+  const showWage = can("wages.view") && !ownerRole && loaded;
+  const canWageEdit = can("wages.edit");
+  const [hourly, setHourly] = useState(num(curWage?.hourly_wage));
+  const [send, setSend] = useState(curWage && Number(curWage.per_send_amount) > 0 ? num(curWage.per_send_amount) : "");
+  const [wageFrom, setWageFrom] = useState("");
+  const wageChanged =
+    showWage && canWageEdit && hourly !== "" && (!curWage || Number(hourly) !== Number(curWage.hourly_wage) || Number(send || 0) !== Number(curWage.per_send_amount));
+
+  // --- 支払い方（契約） ---
+  const curMethod = setup?.pay?.payment_method || "daily_cash";
+  const curType = setup?.pay?.contract_type ?? "outsourcing";
+  const showPay = (can("contracts.edit") || can("tax.view")) && !ownerRole && loaded;
+  const canPayEdit = can("contracts.edit");
+  const [method, setMethod] = useState(curMethod);
+  const [dailyAmount, setDailyAmount] = useState(num(setup?.pay?.daily_pay_amount));
+  const [contractType, setContractType] = useState(curType);
+  const methods = curMethod === "other" ? [...PAY_METHODS, { value: "other", label: "その他", hint: "「キャスト契約・税務区分」の画面で決めた支払方法です。" }] : PAY_METHODS;
+  const mixedMissing = method === "mixed" && !(Number(dailyAmount) > 0);
+  // 新しい人は、支払い方（契約）も一緒に登録する。いる人は、変えたときだけ
+  const payChanged =
+    showPay &&
+    canPayEdit &&
+    (!employee || method !== curMethod || (method === "mixed" && Number(dailyAmount || 0) !== Number(setup?.pay?.daily_pay_amount ?? 0)) || contractType !== curType);
+
+  // --- 呼びのバック（この人の「呼びのある会計の%」）。今の値は従業員 1 人の API から読む（追加のときは空） ---
   const showYobi = !!yobi && (!!employee ? !!existing : true) && !ownerRole;
   const mine = useLoad<{ business_date: string; backs: EmpBackRow[] }>(showYobi && employee ? `/api/staff/employees/${employee.id}/designation-backs` : null);
   const mineRow = mine.data?.backs.find((b) => b.target === "yobi_subtotal");
@@ -226,36 +374,22 @@ function EmployeeModal({
   const yobiReady = !showYobi || yobiLoaded || !!mine.error;
   const yobiChanged = showYobi && !!yobi?.canEdit && yobiLoaded && yobiValue.trim() !== yobiCurrent && !(yobiValue.trim() !== "" && yobiCurrent !== "" && Number(yobiValue) === Number(yobiCurrent));
 
-  async function saveYobi(id: number) {
-    await api(`/api/staff/employees/${id}/designation-backs`, {
-      method: "PUT",
-      body: { backs: [{ target: "yobi_subtotal", value: yobiValue.trim() === "" ? null : yobiValue.trim() }] },
-    });
-  }
-
   async function submit() {
     setBusy(true);
     setErr(null);
     setSave({ kind: "saving" });
     try {
-      const body = { display_name: form.display_name, full_name: form.full_name, hired_on: form.hired_on || null, left_on: form.left_on || null, is_active: form.is_active, note: form.note };
-      if (employee) {
-        await api(`/api/staff/employees/${employee.id}`, { method: "PATCH", body });
-        await api(`/api/staff/employees/${employee.id}/assignment`, { method: "PUT", body: { role: form.role, is_active: form.assigned && form.is_active } });
-        if (yobiChanged) await saveYobi(employee.id);
-      } else {
-        const created = await api<Employee>("/api/staff/employees", { method: "POST", body: { ...body, role: form.role } });
-        if (yobiChanged) {
-          try {
-            await saveYobi(created.id);
-          } catch (e) {
-            // 従業員は追加できている。もう一度「保存」で二重に追加しないよう、画面は閉じて知らせる
-            setSave({ kind: "error", error: e });
-            await onSaved();
-            return;
-          }
-        }
-      }
+      const name = form.display_name.trim();
+      const body: Record<string, unknown> = {
+        employee: { display_name: name, full_name: form.full_name.trim() || name, hired_on: form.hired_on || null, left_on: form.left_on || null, is_active: form.is_active, note: form.note },
+        role: form.role,
+      };
+      if (employee) body.assigned = form.assigned;
+      if (wageChanged) body.wage = { hourly_wage: hourly, per_send_amount: send || "0", ...(wageFrom ? { effective_from: wageFrom } : {}) };
+      if (payChanged) body.pay = { payment_method: method, daily_pay_amount: method === "mixed" ? dailyAmount : null, contract_type: contractType };
+      if (yobiChanged) body.backs = [{ target: "yobi_subtotal", value: yobiValue.trim() === "" ? null : yobiValue.trim() }];
+      if (employee) await api(`/api/staff/employee-setup/${employee.id}`, { method: "PUT", body });
+      else await api("/api/staff/employee-setup", { method: "POST", idempotencyKey: newIdempotencyKey(), body });
       setSave({ kind: "saved" });
       await onSaved();
     } catch (e) {
@@ -266,55 +400,161 @@ function EmployeeModal({
     }
   }
 
+  const muted = { color: "var(--color-muted)" };
+  const methodHint = method === "daily_cash" && meta.dailyPayCustom ? CUSTOM_DAILY_HINT : methods.find((m) => m.value === method)?.hint;
   return (
     <Modal
       title={employee ? `${employee.display_name} を編集` : "従業員を追加"}
       onClose={onClose}
+      wide
       footer={
         <>
           <button className="btn" onClick={onClose}>
             キャンセル
           </button>
-          <button className="btn btn-primary" onClick={submit} disabled={busy || !form.display_name || !form.full_name || yobiTooBig || !yobiReady}>
-            保存
+          <button className="btn btn-primary" onClick={submit} disabled={busy || !form.display_name.trim() || yobiTooBig || !yobiReady || (payChanged && mixedMissing)}>
+            {busy ? "保存中…" : "保存"}
           </button>
         </>
       }
     >
       <ErrorBox error={err} />
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-2">
-        <Field label="表示名（源氏名など）">
-          <input className="input" value={form.display_name} onChange={(e) => setForm({ ...form, display_name: e.target.value })} />
-        </Field>
-        <Field label="氏名">
-          <input className="input" value={form.full_name} onChange={(e) => setForm({ ...form, full_name: e.target.value })} />
-        </Field>
-        <Field label="入店日">
-          <input type="date" className="input" value={form.hired_on} onChange={(e) => setForm({ ...form, hired_on: e.target.value })} />
-        </Field>
-        <Field label="退職日">
-          <input type="date" className="input" value={form.left_on} onChange={(e) => setForm({ ...form, left_on: e.target.value })} />
-        </Field>
-        <Field label={`この店舗（${store?.name}）での役割`}>
-          <select className="input" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
-            <option value="cast">キャスト</option>
-            <option value="staff">スタッフ</option>
-            <option value="manager">店舗管理者</option>
-            <option value="owner">オーナー</option>
-          </select>
-        </Field>
-        <div className="space-y-2">
-          <Toggle checked={form.is_active} onChange={(v) => setForm({ ...form, is_active: v })} label="在籍中" />
-          {employee && <Toggle checked={form.assigned} onChange={(v) => setForm({ ...form, assigned: v })} label="この店舗に配属" />}
+      <div className="space-y-3 mt-2">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <Field label="表示名（源氏名など）">
+            <input className="input" value={form.display_name} onChange={(e) => setForm({ ...form, display_name: e.target.value })} />
+          </Field>
+          <Field label="氏名（空欄なら表示名と同じ）">
+            <input className="input" value={form.full_name} onChange={(e) => setForm({ ...form, full_name: e.target.value })} />
+          </Field>
+          <Field label={`この店舗（${store?.name}）での役割`}>
+            <select className="input" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
+              <option value="cast">キャスト</option>
+              <option value="staff">スタッフ</option>
+              <option value="manager">店舗管理者</option>
+              <option value="owner">オーナー</option>
+            </select>
+          </Field>
+          <Field label="入店日">
+            <input type="date" className="input" value={form.hired_on} onChange={(e) => setForm({ ...form, hired_on: e.target.value })} />
+          </Field>
         </div>
         {ownerRole && (
-          <p className="md:col-span-2 card-2 text-sm" data-testid="owner-role-note">
+          <p className="card-2 text-sm" data-testid="owner-role-note">
             オーナーは、出勤・退勤を押しません（出勤・退勤の一覧に出ません）。ドリンクや指名を付けても、この人にバックは付きません（お客様への料金はこれまでどおり付きます）。
             {employee && !isOwnerRole(existing?.role) && " 保存したあとの注文・会計から変わり、それまでの勤怠とバックはそのまま残ります。"}
           </p>
         )}
+
+        {showWage && (
+          <section className="card-2 space-y-2" data-testid="setup-wage">
+            <div className="font-semibold">
+              時給（この店舗）
+              {!canWageEdit && <span className="badge badge-warn ml-2">見るだけ（変更はオーナー）</span>}
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <Field label="時給（円）">
+                <input
+                  className="input num"
+                  inputMode="numeric"
+                  placeholder="未設定"
+                  value={hourly}
+                  disabled={!canWageEdit || busy}
+                  onChange={(e) => setHourly(e.target.value.replace(/[^\d]/g, ""))}
+                  aria-label="時給（円）"
+                />
+              </Field>
+              <Field label="送り 1件（円・ドライバーだけ）">
+                <input
+                  className="input num"
+                  inputMode="numeric"
+                  placeholder="なし"
+                  value={send}
+                  disabled={!canWageEdit || busy}
+                  onChange={(e) => setSend(e.target.value.replace(/[^\d]/g, ""))}
+                  aria-label="送り 1件（円）"
+                />
+              </Field>
+              {curWage && canWageEdit && (
+                <Field label="いつから（変えるとき）">
+                  <input type="date" className="input" value={wageFrom || meta.businessDate} disabled={busy} onChange={(e) => setWageFrom(e.target.value)} aria-label="時給をいつから変えるか" />
+                </Field>
+              )}
+            </div>
+            <p className="text-sm" style={muted}>
+              {curWage
+                ? `いまの時給は ${fmtDate(curWage.effective_from)} から。変えると、選んだ日からあとの勤務に使われます（それより前の勤務は変わりません）。`
+                : "はじめて入れる時給は、入店日（もう働いた日があれば最初の勤務日）から使われます。"}
+              {send !== "" && Number(send) > 0 && " 送りを入れた人は、退勤のときに送り件数を聞きます。"}
+            </p>
+            {setup?.wage_next && (
+              <p className="text-sm" style={{ color: "var(--color-accent)" }}>
+                {fmtDate(setup.wage_next.effective_from)} から {yen(setup.wage_next.hourly_wage)} に変わる予定です。
+              </p>
+            )}
+            {employee && curWage && <WageHistory employeeId={employee.id} />}
+          </section>
+        )}
+
+        {showPay && (
+          <section className="card-2 space-y-2" data-testid="setup-pay">
+            <div className="font-semibold">
+              支払い方
+              {!canPayEdit && <span className="badge badge-warn ml-2">見るだけ</span>}
+            </div>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+              {methods.map((m) => (
+                <button
+                  key={m.value}
+                  type="button"
+                  className={`btn ${method === m.value ? "btn-primary" : ""}`}
+                  aria-pressed={method === m.value}
+                  disabled={!canPayEdit || busy}
+                  onClick={() => setMethod(m.value)}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            {methodHint && (
+              <p className="text-sm" style={muted}>
+                {methodHint}
+              </p>
+            )}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {method === "mixed" && (
+                <Field label="1日に渡す額（円）" hint={mixedMissing ? "1日に渡す額を入れてください" : "その日の報酬がこの額より少ない日は、全額を渡します。"}>
+                  <input
+                    className="input num"
+                    inputMode="numeric"
+                    placeholder="10000"
+                    value={dailyAmount}
+                    disabled={!canPayEdit || busy}
+                    onChange={(e) => setDailyAmount(e.target.value.replace(/[^\d]/g, ""))}
+                    aria-label="1日に渡す額（円）"
+                  />
+                </Field>
+              )}
+              <Field label="契約の種類">
+                <select className="input" value={contractType} disabled={!canPayEdit || busy} onChange={(e) => setContractType(e.target.value)} aria-label="契約の種類">
+                  {CONTRACT_TYPES.map((t) => (
+                    <option key={t.value} value={t.value}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <p className="text-sm" style={muted}>
+              {employee && !setup?.pay?.contract_id && "いまは契約の登録がなく、日払いの扱いです。変えて保存すると、契約もここで一緒に登録されます。"}
+              {employee && setup?.pay?.contract_id && contractType !== curType && "契約の種類を変えると、税務区分の確認はやり直しになります。"}
+              {" "}税務区分の確認・契約書・控除は「キャスト契約・税務区分」の画面で行います。
+            </p>
+          </section>
+        )}
+
         {showYobi && yobi && (
-          <div className="md:col-span-2 card-2 space-y-1" data-testid="yobi-back-field">
+          <section className="card-2 space-y-1" data-testid="yobi-back-field">
             <Field label={`${yobiName}バック（${yobiName}のある会計の何%か・この店舗）`} hint={yobiTooBig ? "100% 以下にしてください" : undefined}>
               <span className="flex items-center gap-2">
                 <span>会計の</span>
@@ -335,7 +575,7 @@ function EmployeeModal({
             {mine.error ? (
               <ErrorBox error={mine.error} onRetry={() => mine.reload(false)} />
             ) : (
-              <p className="text-sm" style={{ color: "var(--color-muted)" }}>
+              <p className="text-sm" style={muted}>
                 {yobiStoreText(yobiName, yobi.unit, yobi.bill)} 保存した営業日から使われ、それより前の会計は変わりません。
               </p>
             )}
@@ -344,12 +584,22 @@ function EmployeeModal({
                 いまは 1 会計 {yen(mineRow.value)}（バック設定（詳しく）で登録）です。% を入れると置き換わります。
               </p>
             )}
-          </div>
+          </section>
         )}
-        <div className="md:col-span-2">
-          <Field label="メモ">
-            <textarea className="input" value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="space-y-2">
+            <Toggle checked={form.is_active} onChange={(v) => setForm({ ...form, is_active: v })} label="在籍中" />
+            {employee && <Toggle checked={form.assigned} onChange={(v) => setForm({ ...form, assigned: v })} label="この店舗に配属" />}
+          </div>
+          <Field label="退職日">
+            <input type="date" className="input" value={form.left_on} onChange={(e) => setForm({ ...form, left_on: e.target.value })} />
           </Field>
+          <div className="md:col-span-2">
+            <Field label="メモ">
+              <textarea className="input" value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
+            </Field>
+          </div>
         </div>
       </div>
       {employee && !form.is_active && (

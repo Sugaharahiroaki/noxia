@@ -1,12 +1,15 @@
 from django.urls import path
 from rest_framework.routers import SimpleRouter
 
-from . import attendance_views, views
+from . import attendance_views, employee_setup_views, views
 
 router = SimpleRouter(trailing_slash=False)
 router.register("staff/back-rules", views.BackRuleViewSet, basename="back-rule")
 
 urlpatterns = [
+    # 従業員管理: 人・役割・時給・支払い方・個人のバックをまとめて登録・変更する
+    path("staff/employee-setup", employee_setup_views.EmployeeSetupView.as_view()),
+    path("staff/employee-setup/<int:employee_id>", employee_setup_views.EmployeeSetupDetailView.as_view()),
     path("staff/employees", views.EmployeesView.as_view()),
     path("staff/employees/<int:employee_id>", views.EmployeeDetailView.as_view()),
     path("staff/employees/<int:employee_id>/assignment", views.EmployeeAssignmentView.as_view()),

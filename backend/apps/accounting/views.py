@@ -35,7 +35,7 @@ from apps.core.permissions import (
 )
 from apps.staff.models import Employee, EmployeeStoreAssignment
 
-from . import compensation, exports as exports_mod, freee, journals, jp_holidays, pdf, reports, services
+from . import compensation, contracts, exports as exports_mod, freee, journals, jp_holidays, pdf, reports, services
 from .models import (
     AccountingAccessGrant, AccountMapping, CardSettlement, CastContract, Evidence, Expense, FreeeConnection, FreeeSync, FreeeSyncLog, Journal,
     OwnerFundTransfer, PayItemSetting, RemittanceMethod, SalaryWithholdingEntry, StoreTaxProfile, TaxCategory, TaxPayer, TaxRemittance,
@@ -327,10 +327,7 @@ class ContractsView(APIView):
         if new_emp:
             # 契約の登録と同時に、まだ従業員として登録されていない人を作る（同じ取引の中なので、契約が保存できなければ人も作られない）
             data["employee"] = _create_employee_for_contract(request, new_emp, data.get("start_date")).id
-        ser = CastContractSerializer(data=data, context={"request": request})
-        ser.is_valid(raise_exception=True)
-        c = ser.save(company=request.store.company, created_by=request.user)
-        audit(request, "accounting.contract.create", target=c, changes={"employee": c.employee.display_name, "contract_type": c.contract_type})
+        c = contracts.create_contract(request, data)
         return Response(CastContractSerializer(c, context={"request": request}).data, status=201)
 
 
@@ -368,17 +365,7 @@ class ContractDetailView(APIView):
 
     @transaction.atomic
     def patch(self, request, contract_id):
-        c = self._get(request, contract_id)
-        before = {"contract_type": c.contract_type, "calc_period": c.calc_period, "deductions": c.deductions, "start_date": str(c.start_date),
-                  "end_date": str(c.end_date)}
-        ser = CastContractSerializer(c, data=request.data, partial=True, context={"request": request})
-        ser.is_valid(raise_exception=True)
-        ser.save()
-        # 契約区分・計算期間が変わったら、税務区分の確認をやり直す（契約名称だけで区分を決めない）
-        if c.tax_review_status == TaxReviewStatus.CONFIRMED and (before["contract_type"] != c.contract_type or before["calc_period"] != c.calc_period):
-            c.tax_review_status = TaxReviewStatus.UNREVIEWED
-            c.save(update_fields=["tax_review_status", "updated_at"])
-        audit(request, "accounting.contract.update", target=c, changes={"before": before, "after": request.data})
+        c = contracts.update_contract(request, self._get(request, contract_id), request.data)
         return Response(CastContractSerializer(c, context={"request": request}).data)
 
     @transaction.atomic

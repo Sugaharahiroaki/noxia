@@ -23,9 +23,9 @@ from apps.core.permissions import (
     CAP_EMPLOYEES_VIEW, CAP_PAYROLL_PAY, CAP_PAYROLL_VIEW_ALL, CAP_PAYROLL_VIEW_SELF, CAP_WAGES_EDIT, CAP_WAGES_VIEW, StoreCaps,
 )
 
-from . import custom_pay, payroll, roles
+from . import custom_pay, employee_setup, payroll, roles
 from .models import (
-    BackEntry, BackRule, Employee, EmployeePayment, EmployeeRole, EmployeeStoreAssignment, PayPeriod, Shift, ShiftBreak, ShiftCorrection,
+    BackEntry, BackRule, Employee, EmployeePayment, PayPeriod, Shift, ShiftBreak, ShiftCorrection,
     WageSetting,
 )
 from .serializers import (
@@ -85,14 +85,7 @@ class EmployeesView(APIView):
 
     @transaction.atomic
     def post(self, request):
-        ser = EmployeeSerializer(data=request.data, context={"store": request.store})
-        ser.is_valid(raise_exception=True)
-        emp = ser.save(company=request.store.company)
-        role = request.data.get("role") or "cast"
-        if role not in EmployeeRole.values:
-            raise ApiError("validation_error", "役割の値が不正です。")
-        EmployeeStoreAssignment.objects.create(employee=emp, store=request.store, role=role, started_on=emp.hired_on)
-        audit(request, "employee.create", target=emp, changes={"display_name": emp.display_name, "role": role})
+        emp = employee_setup.create_employee(request, request.data, request.data.get("role"))
         return Response(EmployeeSerializer(_employee_qs(request.store).get(pk=emp.pk), context={"store": request.store}).data, status=201)
 
 
@@ -107,17 +100,7 @@ class EmployeeDetailView(APIView):
     @transaction.atomic
     def patch(self, request, employee_id):
         emp = _get_employee(request, employee_id)
-        ser = EmployeeSerializer(emp, data=request.data, partial=True, context={"store": request.store})
-        ser.is_valid(raise_exception=True)
-        ser.save()
-        if "is_active" in request.data and not emp.is_active:
-            # 退職: ログインを無効化し、配属も停止する（過去データは残す）
-            emp.assignments.update(is_active=False)
-            if emp.user_id:
-                emp.user.is_active = False
-                emp.user.save(update_fields=["is_active"])
-                StoreMembership.objects.filter(user=emp.user).update(is_active=False)
-        audit(request, "employee.update", target=emp, changes={k: v for k, v in request.data.items() if k != "note"})
+        employee_setup.update_employee(request, emp, request.data)
         return Response(EmployeeSerializer(_employee_qs(request.store, True).get(pk=emp.pk), context={"store": request.store}).data)
 
 
@@ -132,18 +115,7 @@ class EmployeeAssignmentView(APIView):
         emp = Employee.objects.filter(id=employee_id, company=request.store.company).first()
         if emp is None:
             raise ApiError("not_found", "従業員が見つかりません。", status=404)
-        role = request.data.get("role") or "cast"
-        if role not in EmployeeRole.values:
-            raise ApiError("validation_error", "役割の値が不正です。")
-        is_active = bool(request.data.get("is_active", True))
-        a, _ = EmployeeStoreAssignment.objects.update_or_create(
-            employee=emp, store=request.store, defaults={"role": role, "is_active": is_active, "ended_on": None if is_active else timezone.localdate()}
-        )
-        if emp.user_id:
-            # ログインの店舗権限に「オーナー」は無い（店舗管理者と同じにする）
-            StoreMembership.objects.update_or_create(
-                user=emp.user, store=request.store, defaults={"role": roles.login_role(role), "is_active": is_active and emp.user.is_active})
-        audit(request, "employee.assignment", target=emp, changes={"role": role, "is_active": is_active})
+        employee_setup.set_assignment(request, emp, request.data.get("role"), bool(request.data.get("is_active", True)))
         return Response(EmployeeSerializer(_employee_qs(request.store, True).get(pk=emp.pk), context={"store": request.store}).data)
 
 
