@@ -69,6 +69,109 @@ function order(hm: string, switchTime: string): number {
   return (h * 60 + m - (sh * 60 + sm) + 1440) % 1440;
 }
 
+/** 取り消した勤務（/api/staff/attendance-board/shifts/:id/void の結果。時刻だけ） */
+export type VoidedShift = { id: number; employee_id: number; employee_name: string; business_date: string; date: string; clock_in_time: string; clock_out_time: string | null };
+
+/**
+ * 勤怠を取り消す（押し間違い・二重の出勤など、勤務そのものが無かったとき）。勤務の記録が消え、消した内容は操作履歴に残る。
+ * その日の分をもうお渡ししていて払いすぎになるときは、サーバーが断る（先にお渡しを取り消す）。
+ */
+export function voidShift(shiftId: number, reason = "押し間違い"): Promise<VoidedShift> {
+  return api<VoidedShift>(`/api/staff/attendance-board/shifts/${shiftId}/void`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { reason } });
+}
+
+/** 12/4（金） 20:30〜22:27 ／ 12/4（金） 20:45〜（勤務中） */
+export function shiftSpanText(s: { date: string; clock_in_time: string; clock_out_time: string | null }, switchTime: string): string {
+  return `${fmtDay(s.date)} ${fmtHm(s.clock_in_time, switchTime)}〜${s.clock_out_time ? fmtHm(s.clock_out_time, switchTime) : "（勤務中）"}`;
+}
+
+/** 取り消す前の確かめ（「戻る」と「取り消す」）。ShiftTimeDialog の中と、一覧の「取消」ボタンの両方で使う */
+function VoidConfirm({ shiftId, name, span, onBack, onVoided }: { shiftId: number; name: string; span: string; onBack: () => void; onVoided: (v: VoidedShift) => void | Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <div className="space-y-3" data-testid="shift-void-confirm">
+      <div className="card-2" style={{ borderColor: "var(--color-danger)", borderWidth: 2 }}>
+        <div className="text-2xl font-bold num">
+          {name}さん　{span}
+        </div>
+        <p className="text-lg mt-1">この勤怠を取り消します。出勤していなかったことになります。</p>
+        <p className="text-base mt-1" style={{ color: "var(--color-muted)" }}>
+          時刻が違うだけのときは、取り消さずに「戻る」から時刻を直してください。取り消した内容は操作履歴に残ります。
+        </p>
+      </div>
+      {err && (
+        <p className="text-lg font-bold" role="alert" style={{ color: "var(--color-danger)" }}>
+          {err}
+        </p>
+      )}
+      <div className="pt-3 border-t flex gap-3 justify-end" style={{ borderColor: "var(--color-border)" }}>
+        <button type="button" className="btn btn-lg" onClick={onBack} disabled={busy}>
+          戻る
+        </button>
+        <button
+          type="button"
+          className="btn btn-lg btn-danger"
+          style={{ minWidth: 220 }}
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            setErr(null);
+            try {
+              await onVoided(await voidShift(shiftId));
+            } catch (e) {
+              setErr(errorMessage(e));
+              setBusy(false);
+            }
+          }}
+        >
+          {busy ? "取り消し中…" : "取り消す"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 一覧の「取消」ボタンから開く、勤怠の取り消しの確かめ。
+ * shift を渡さなければ、その勤務を読んでから出す（時刻を見てから取り消せるように）。
+ */
+export function ShiftVoidDialog({
+  shiftId,
+  shift,
+  employeeName,
+  meta,
+  onClose,
+  onVoided,
+}: {
+  shiftId: number;
+  shift?: BoardShift;
+  employeeName?: string;
+  meta?: TimeMeta;
+  onClose: () => void;
+  onVoided: (v: VoidedShift) => void | Promise<void>;
+}) {
+  const metaQ = useLoad<TimeMeta>(meta ? null : "/api/staff/attendance-board?rows=0", [], { refetchOnFocus: false });
+  const shiftQ = useLoad<BoardShift>(shift ? null : `/api/staff/attendance-board/shifts/${shiftId}`, [], { refetchOnFocus: false });
+  const m = meta ?? metaQ.data;
+  const s = shift ?? shiftQ.data;
+  const error = metaQ.error || shiftQ.error;
+  const name = employeeName ?? s?.employee_name ?? "";
+  return (
+    <Modal title={`${name}さんの勤怠を取り消す`} onClose={onClose}>
+      {error ? (
+        <p className="text-lg font-bold" role="alert" style={{ color: "var(--color-danger)" }}>
+          {errorMessage(error)}
+        </p>
+      ) : !m || !s ? (
+        <Spinner />
+      ) : (
+        <VoidConfirm shiftId={shiftId} name={name} span={shiftSpanText(s, m.switch_time)} onBack={onClose} onVoided={onVoided} />
+      )}
+    </Modal>
+  );
+}
+
 /** askSends: 送り件数の欄を出すか（ドライバー）。直すときに省くと、勤務の記録から決める */
 type Editing = { kind: "edit"; shiftId: number; shift?: BoardShift; employeeName?: string; focus?: "in" | "out"; askSends?: boolean };
 type Adding = { kind: "add"; date: string; employeeId?: number; employeeName?: string; employees?: { id: number; display_name: string }[]; askSends?: boolean };
@@ -76,8 +179,21 @@ type Adding = { kind: "add"; date: string; employeeId?: number; employeeName?: s
 /**
  * 勤務の時刻を直す・押し忘れを登録する。
  * 日付と「時」「分」のボタンを押すだけ（キーボードを使わない）。実際の日時はサーバーが決める。
+ * onVoided を渡すと、直す画面の左下に「この勤怠を取り消す」を出す（どの画面の「直す」からでも取り消せる）。
  */
-export function ShiftTimeDialog({ target, meta, onClose, onSaved }: { target: Editing | Adding; meta?: TimeMeta; onClose: () => void; onSaved: (shift: BoardShift) => void | Promise<void> }) {
+export function ShiftTimeDialog({
+  target,
+  meta,
+  onClose,
+  onSaved,
+  onVoided,
+}: {
+  target: Editing | Adding;
+  meta?: TimeMeta;
+  onClose: () => void;
+  onSaved: (shift: BoardShift) => void | Promise<void>;
+  onVoided?: (v: VoidedShift) => void | Promise<void>;
+}) {
   const metaQ = useLoad<TimeMeta>(meta ? null : "/api/staff/attendance-board?rows=0", [], { refetchOnFocus: false });
   const shiftQ = useLoad<BoardShift>(target.kind === "edit" && !target.shift ? `/api/staff/attendance-board/shifts/${target.shiftId}` : null, [], { refetchOnFocus: false });
   const m = meta ?? metaQ.data;
@@ -85,7 +201,17 @@ export function ShiftTimeDialog({ target, meta, onClose, onSaved }: { target: Ed
   const error = metaQ.error || shiftQ.error;
   const ready = !!m && (target.kind === "add" || !!shift);
   const name = target.employeeName ?? shift?.employee_name;
-  const title = target.kind === "edit" ? `${name ?? ""}さんの勤怠を直す` : name ? `${name}さんの勤務を登録（押し忘れ）` : "勤務を登録（押し忘れ）";
+  // 「この勤怠を取り消す」を押したあとの確かめ（時刻の画面と入れ替える）
+  const [voiding, setVoiding] = useState(false);
+  const canVoid = target.kind === "edit" && !!onVoided;
+  const title =
+    target.kind === "edit"
+      ? voiding
+        ? `${name ?? ""}さんの勤怠を取り消す`
+        : `${name ?? ""}さんの勤怠を直す${canVoid ? "・取り消す" : ""}`
+      : name
+        ? `${name}さんの勤務を登録（押し忘れ）`
+        : "勤務を登録（押し忘れ）";
   return (
     <Modal title={title} onClose={onClose} wide>
       {error ? (
@@ -94,14 +220,31 @@ export function ShiftTimeDialog({ target, meta, onClose, onSaved }: { target: Ed
         </p>
       ) : !ready ? (
         <Spinner />
+      ) : voiding && shift && onVoided ? (
+        <VoidConfirm shiftId={shift.id} name={name ?? ""} span={shiftSpanText(shift, m!.switch_time)} onBack={() => setVoiding(false)} onVoided={onVoided} />
       ) : (
-        <Form target={target} shift={shift ?? null} meta={m!} onClose={onClose} onSaved={onSaved} />
+        <Form target={target} shift={shift ?? null} meta={m!} onClose={onClose} onSaved={onSaved} onVoid={canVoid ? () => setVoiding(true) : undefined} />
       )}
     </Modal>
   );
 }
 
-function Form({ target, shift, meta, onClose, onSaved }: { target: Editing | Adding; shift: BoardShift | null; meta: TimeMeta; onClose: () => void; onSaved: (shift: BoardShift) => void | Promise<void> }) {
+function Form({
+  target,
+  shift,
+  meta,
+  onClose,
+  onSaved,
+  onVoid,
+}: {
+  target: Editing | Adding;
+  shift: BoardShift | null;
+  meta: TimeMeta;
+  onClose: () => void;
+  onSaved: (shift: BoardShift) => void | Promise<void>;
+  /** 「この勤怠を取り消す」を押した（確かめの画面へ） */
+  onVoid?: () => void;
+}) {
   const sw = meta.switch_time;
   const adding = target.kind === "add";
   const [date, setDate] = useState(shift ? shift.date : (target as Adding).date);
@@ -317,7 +460,12 @@ function Form({ target, shift, meta, onClose, onSaved }: { target: Editing | Add
         </p>
       )}
 
-      <div className="pt-3 border-t flex gap-3 justify-end" style={{ borderColor: "var(--color-border)" }}>
+      <div className="pt-3 border-t flex flex-wrap gap-3 justify-end" style={{ borderColor: "var(--color-border)" }}>
+        {onVoid && (
+          <button type="button" className="btn btn-lg mr-auto" style={{ color: "var(--color-danger)", borderColor: "var(--color-danger)" }} onClick={onVoid} disabled={busy}>
+            この勤怠を取り消す
+          </button>
+        )}
         <button type="button" className="btn btn-lg" onClick={onClose} disabled={busy}>
           やめる
         </button>

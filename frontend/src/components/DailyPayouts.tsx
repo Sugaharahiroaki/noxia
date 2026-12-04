@@ -7,6 +7,8 @@ import { fmtElapsed, UNDO_REASON } from "@/lib/pos";
 import type { CustomPayMonth, DailyPayout, DailyPayoutList, DailyPayoutNames, PayoutDeductionOption, PayoutDeductionRow } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 import { useNow } from "@/lib/useServerClock";
+import { useSession } from "@/lib/session";
+import { ShiftTimeDialog } from "./ShiftTimeDialog";
 import { useToast } from "./Toast";
 import { ErrorBox, Modal, NumberPad, Spinner } from "./ui";
 
@@ -166,6 +168,10 @@ export function DailyPayoutBoard({ compact, workDate, onChanged, namesOnly }: { 
   const [undoTarget, setUndoTarget] = useState<DailyPayout | null>(null);
   // ドライバー（送り 1 件の額がある人）は退勤のときに送り件数を聞く
   const [sendTarget, setSendTarget] = useState<DailyPayout | null>(null);
+  // 勤怠を直す・取り消す（ほかの人の勤怠を操作できる人だけ）
+  const { can } = useSession();
+  const canFixShifts = can("attendance.manage");
+  const [shiftTarget, setShiftTarget] = useState<{ shiftId: number; employeeName: string } | null>(null);
   const [err, setErr] = useState<unknown>(null);
 
   /** closeDetail: 名前だけの一覧で、開いていた明細を閉じる（渡したあと。次の人に前の人の額を見せない） */
@@ -511,6 +517,21 @@ export function DailyPayoutBoard({ compact, workDate, onChanged, namesOnly }: { 
             </span>
           </div>
         )}
+        {canFixShifts && r.shifts.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {r.shifts.map((s) => (
+              <button
+                key={s.shift_id}
+                type="button"
+                className="btn btn-sm btn-ghost"
+                data-testid="payout-shift-fix"
+                onClick={() => setShiftTarget({ shiftId: s.shift_id, employeeName: r.employee_name })}
+              >
+                {r.shifts.length > 1 ? `${fmtTime(s.clock_in)}〜${s.clock_out ? fmtTime(s.clock_out) : ""} の` : ""}勤怠を直す・取り消す
+              </button>
+            ))}
+          </div>
+        )}
         {onClose && (
           <button type="button" className="btn w-full" onClick={onClose}>
             閉じる
@@ -676,6 +697,23 @@ export function DailyPayoutBoard({ compact, workDate, onChanged, namesOnly }: { 
           onReload={async () => {
             await refresh();
             setPayTarget(null);
+          }}
+        />
+      )}
+      {shiftTarget && (
+        <ShiftTimeDialog
+          target={{ kind: "edit", shiftId: shiftTarget.shiftId, employeeName: shiftTarget.employeeName }}
+          onClose={() => setShiftTarget(null)}
+          onSaved={async () => {
+            const name = shiftTarget.employeeName;
+            setShiftTarget(null);
+            await refresh();
+            toast.show({ message: `${name}さんの勤怠を直しました` });
+          }}
+          onVoided={async (v) => {
+            setShiftTarget(null);
+            await refresh();
+            toast.show({ message: `${v.employee_name}さんの勤怠を取り消しました`, tone: "info" });
           }}
         />
       )}

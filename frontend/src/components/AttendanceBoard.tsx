@@ -7,7 +7,7 @@ import { fmtElapsed } from "@/lib/pos";
 import { useLoad } from "@/lib/useLoad";
 import { syncServerClock, useNow } from "@/lib/useServerClock";
 import { SendCountModal } from "./DailyPayouts";
-import { fmtDay, fmtHm, ShiftTimeDialog, type BoardShift, type TimeMeta } from "./ShiftTimeDialog";
+import { fmtDay, fmtHm, ShiftTimeDialog, voidShift, type BoardShift, type TimeMeta } from "./ShiftTimeDialog";
 import { useToast } from "./Toast";
 import { ErrorBox, Spinner } from "./ui";
 
@@ -70,13 +70,13 @@ export function AttendanceBoard() {
     if (data) syncServerClock(data.server_now);
   }, [data]);
 
-  async function run(row: BoardRow, action: () => Promise<unknown>, done?: () => void) {
+  async function run<T>(row: BoardRow, action: () => Promise<T>, done?: (result: T) => void) {
     setBusy(row.employee_id);
     setErr(null);
     try {
-      await action();
+      const result = await action();
       await q.reload();
-      done?.();
+      done?.(result);
     } catch (e) {
       setErr(e);
       await q.reload();
@@ -88,8 +88,26 @@ export function AttendanceBoard() {
   const clockIn = (row: BoardRow) =>
     run(
       row,
-      () => api("/api/staff/shifts/clock-in", { method: "POST", idempotencyKey: newIdempotencyKey(), body: { employee_id: row.employee_id } }),
-      () => toast.show({ message: `${row.employee_name}さん 出勤しました` }),
+      () => api<{ id: number }>("/api/staff/shifts/clock-in", { method: "POST", idempotencyKey: newIdempotencyKey(), body: { employee_id: row.employee_id } }),
+      (shift) =>
+        toast.show({
+          message: `${row.employee_name}さん 出勤しました`,
+          // 押し間違えたとき（別の人を押した など）は、その場で出勤を取り消せる（ほかの人の勤怠を直せる人だけ）
+          action: data?.can_manage
+            ? {
+                label: "取り消す",
+                onClick: async () => {
+                  try {
+                    await voidShift(shift.id, "出勤の押し間違い");
+                    await q.reload();
+                    toast.show({ message: `${row.employee_name}さんの出勤を取り消しました`, tone: "info" });
+                  } catch (e) {
+                    toast.show({ message: `取り消せませんでした: ${errorMessage(e)}`, tone: "error" });
+                  }
+                },
+              }
+            : undefined,
+        }),
     );
 
   const clockOut = (row: BoardRow, shift: BoardShift, sendCount?: number) =>
@@ -230,7 +248,7 @@ export function AttendanceBoard() {
               {r.shifts
                 .filter((s) => !(working && s.id === open.id))
                 .map((s) => (
-                  <div key={s.id} className="flex items-center justify-between gap-2 num">
+                  <div key={s.id} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 num">
                     <span>
                       <span className="text-xl font-semibold whitespace-nowrap">{span(s)}</span>
                       <span className="block text-sm" style={{ color: "var(--color-muted)" }}>
@@ -241,7 +259,7 @@ export function AttendanceBoard() {
                     </span>
                     {manage && (
                       <button className="btn btn-sm whitespace-nowrap shrink-0" disabled={waiting} onClick={() => setDialog({ kind: "edit", shiftId: s.id, shift: s, employeeName: r.employee_name, focus: s.clock_out ? "in" : "out", askSends: r.asks_send_count })}>
-                        直す
+                        直す・取消
                       </button>
                     )}
                   </div>
@@ -277,7 +295,7 @@ export function AttendanceBoard() {
                     </button>
                     {manage ? (
                       <button className="btn btn-sm btn-ghost" disabled={waiting} onClick={() => setDialog({ kind: "edit", shiftId: open.id, shift: open, employeeName: r.employee_name, focus: "in", askSends: r.asks_send_count })}>
-                        時刻を直す
+                        直す・取消
                       </button>
                     ) : (
                       <span />
@@ -312,6 +330,11 @@ export function AttendanceBoard() {
             setDialog(null);
             await q.reload();
             toast.show({ message: `${name ?? ""}さんの${added ? "勤務を登録しました" : "勤怠を直しました"}` });
+          }}
+          onVoided={async (v) => {
+            setDialog(null);
+            await q.reload();
+            toast.show({ message: `${v.employee_name}さんの勤怠を取り消しました`, tone: "info" });
           }}
         />
       )}

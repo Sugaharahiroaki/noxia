@@ -129,6 +129,32 @@ def fit_breaks(shift: Shift):
             b.save(update_fields=["started_at", "ended_at"])
 
 
+def void_blocker(store, shift: Shift) -> str | None:
+    """
+    この勤務を取り消せない理由（取り消せるなら None）。
+    その営業日の分をもうお渡ししていて、この勤務を消すと渡した額のほうが多くなる（払いすぎになる）ときは断る。
+    同じ日に別の勤務があって、渡した額がそちらの分でまかなえるときは取り消せる（退勤してお渡ししたあとに、間違えてもう一度出勤を押した、など）。
+    月払いの人・その日に額を決める日払いの人は、その日の勤務と渡した額が 1 対 1 で対応しないので、ここでは止めない（支払集計の残額に出る）。
+    金額は画面に返さない（出勤・退勤の画面には金額を出さない）。
+    """
+    from apps.core.money import D
+
+    from . import payroll
+
+    if payroll.pay_plan(shift.employee, shift.business_date, store)["kind"] not in ("daily", "daily_settlement"):
+        return None
+    info = payroll.daily_payout(store, shift.employee, shift.business_date)
+    settled = D(info["settled_amount"])
+    if settled <= 0:
+        return None
+    pay = payroll.shift_pay(shift, payroll.shift_minutes(shift))
+    if D(info["gross_amount"]) - pay["amount"] - pay["send_amount"] >= settled:
+        return None
+    day = shift.business_date
+    return (f"{shift.employee.display_name}さんの {day.month}/{day.day} の分は、もうお渡し済みです。"
+            "この勤怠を取り消すと払いすぎになるので、先に「給与・支払い」でお渡しを取り消してください。")
+
+
 def shift_json(store, shift: Shift, *, today: date, now=None) -> dict:
     """勤務 1 件（時刻だけ。金額は入れない）。"""
     tz = store_tz(store)

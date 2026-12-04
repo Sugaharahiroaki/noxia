@@ -40,4 +40,5 @@ urlpatterns = [
     path("staff/attendance-board/shifts", attendance_views.AttendanceShiftCreateView.as_view()),
     path("staff/attendance-board/shifts/<int:shift_id>", attendance_views.AttendanceShiftView.as_view()),
     path("staff/attendance-board/shifts/<int:shift_id>/times", attendance_views.AttendanceShiftTimesView.as_view()),
+    path("staff/attendance-board/shifts/<int:shift_id>/void", attendance_views.AttendanceShiftVoidView.as_view()),
 ] + router.urls

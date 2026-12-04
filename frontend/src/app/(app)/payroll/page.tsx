@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { DailyPayoutBoard, SendCountModal } from "@/components/DailyPayouts";
 import { DateRangeBar, useDateRange } from "@/components/DateRange";
-import { ShiftTimeDialog, type TimeMeta } from "@/components/ShiftTimeDialog";
+import { ShiftTimeDialog, ShiftVoidDialog, type TimeMeta } from "@/components/ShiftTimeDialog";
 import { useToast } from "@/components/Toast";
 import { Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Stat, type SaveState } from "@/components/ui";
 import { api, ApiError, downloadFile, errorMessage, newIdempotencyKey } from "@/lib/api";
@@ -376,7 +376,7 @@ function MyTab({ setSave }: { setSave: (s: SaveState) => void }) {
   );
 }
 
-function ShiftTable({ shifts, onCorrect }: { shifts: Shift[]; onCorrect?: (s: Shift) => void }) {
+function ShiftTable({ shifts, onCorrect, onVoid }: { shifts: Shift[]; onCorrect?: (s: Shift) => void; onVoid?: (s: Shift) => void }) {
   if (shifts.length === 0) return <Empty>勤怠はありません</Empty>;
   return (
     <div className="scroll-x">
@@ -406,10 +406,15 @@ function ShiftTable({ shifts, onCorrect }: { shifts: Shift[]; onCorrect?: (s: Sh
                 {s.corrections.length > 0 && <span className="badge ml-1" title={s.corrections.map((c) => c.reason).join(" / ")}>修正{s.corrections.length}</span>}
               </td>
               <td>{s.send_rate || s.send_count > 0 ? `${s.send_count}件` : "—"}</td>
-              <td>
+              <td className="whitespace-nowrap">
                 {onCorrect && (
                   <button className="btn btn-sm" onClick={() => onCorrect(s)}>
                     修正
+                  </button>
+                )}{" "}
+                {onVoid && (
+                  <button className="btn btn-sm" style={{ color: "var(--color-danger)" }} onClick={() => onVoid(s)}>
+                    取消
                   </button>
                 )}
               </td>
@@ -467,6 +472,7 @@ function AllShiftsTab() {
   const employees = useLoad<Employee[]>("/api/staff/employees?active=1");
   const meta = useLoad<TimeMeta>("/api/staff/attendance-board?rows=0", [], { refetchOnFocus: false });
   const [correct, setCorrect] = useState<Shift | null>(null);
+  const [voiding, setVoiding] = useState<Shift | null>(null);
   const [manual, setManual] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   return (
@@ -483,10 +489,10 @@ function AllShiftsTab() {
         )}
       </div>
       <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-        出勤・退勤のボタンは、メニューの「出勤・退勤」の画面にあります（そちらでも、日付を戻して時刻・送り件数を直せます）。
+        出勤・退勤のボタンは、メニューの「出勤・退勤」の画面にあります（そちらでも、日付を戻して時刻・送り件数を直せます）。間違えて押した出勤は「取消」で消せます（時刻が違うだけなら「修正」）。
       </p>
       <ErrorBox error={q.error || err || meta.error} />
-      <div className="card">{q.loading ? <Spinner /> : <ShiftTable shifts={q.data?.shifts ?? []} onCorrect={setCorrect} />}</div>
+      <div className="card">{q.loading ? <Spinner /> : <ShiftTable shifts={q.data?.shifts ?? []} onCorrect={setCorrect} onVoid={setVoiding} />}</div>
       {correct && (
         <ShiftTimeDialog
           target={{ kind: "edit", shiftId: correct.id, employeeName: correct.employee_name }}
@@ -496,6 +502,24 @@ function AllShiftsTab() {
             setCorrect(null);
             await q.reload();
             toast.show({ message: `${correct.employee_name}さんの勤怠を直しました` });
+          }}
+          onVoided={async (v) => {
+            setCorrect(null);
+            await q.reload();
+            toast.show({ message: `${v.employee_name}さんの勤怠を取り消しました`, tone: "info" });
+          }}
+        />
+      )}
+      {voiding && (
+        <ShiftVoidDialog
+          shiftId={voiding.id}
+          employeeName={voiding.employee_name}
+          meta={meta.data ?? undefined}
+          onClose={() => setVoiding(null)}
+          onVoided={async (v) => {
+            setVoiding(null);
+            await q.reload();
+            toast.show({ message: `${v.employee_name}さんの勤怠を取り消しました`, tone: "info" });
           }}
         />
       )}

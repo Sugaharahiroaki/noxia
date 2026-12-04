@@ -5,6 +5,7 @@
   POST staff/attendance-board/shifts          押し忘れの登録（日付 ＋ 時:分）
   GET  staff/attendance-board/shifts/<id>     勤務 1 件（時刻を直す画面の初期値）
   POST staff/attendance-board/shifts/<id>/times  時刻を直す（日付 ＋ 時:分。退勤を空にすると勤務中に戻す）
+  POST staff/attendance-board/shifts/<id>/void   勤怠を取り消す（押し間違いなど。勤務の記録を消し、消した内容を操作履歴に残す）
 
 出勤・退勤・休憩のボタンそのものは、これまでの staff/shifts/clock-in・clock-out・break を使う。
 """
@@ -30,6 +31,7 @@ from .payroll import send_rate_for
 from .views import _own_employee, _send_count, _shift_snapshot
 
 DEFAULT_REASON = "押し忘れ"
+DEFAULT_VOID_REASON = "押し間違い"
 
 
 def _entry_date(request) -> date:
@@ -181,3 +183,49 @@ class AttendanceShiftTimesView(APIView):
         ShiftCorrection.objects.create(shift=shift, before=before, after=_shift_snapshot(shift), reason=reason[:200], corrected_by=request.user)
         audit(request, "shift.correct", target=shift, changes={"reason": reason})
         return Response(_board_shift(store, shift))
+
+
+class AttendanceShiftVoidView(APIView):
+    """
+    勤怠の取り消し: {reason?}
+    間違えて押した出勤・二重の出勤・別の人の出勤など、勤務そのものが無かったときに使う（時刻が違うだけなら「直す」）。
+    勤務の記録を消す（休憩・直した履歴も一緒に消える）。消した内容（時刻・休憩・送り件数・理由・消した人）は操作履歴に残す。
+    その日の分をもうお渡ししていて、取り消すと払いすぎになるときは断る（先にお渡しを取り消す）。
+    金額は返さない。
+    """
+
+    def get_permissions(self):
+        return [StoreCaps(CAP_ATTENDANCE_MANAGE)]
+
+    @idempotent
+    @transaction.atomic
+    def post(self, request, shift_id):
+        store = request.store
+        # この店舗の勤務だけ（別の店舗・別の会社の勤務の ID は見つからない扱い）
+        shift = Shift.objects.select_for_update().filter(id=shift_id, store=store).first()
+        if shift is None:
+            raise ApiError("not_found", "勤怠が見つかりません（もう取り消されているかもしれません）。", status=404)
+        shift = Shift.objects.select_related("employee").prefetch_related("breaks", "corrections").get(pk=shift.pk)
+        blocker = attendance.void_blocker(store, shift)
+        if blocker:
+            raise ApiError("shift_paid", blocker, status=409)
+        reason = (request.data.get("reason") or "").strip()[:200] or DEFAULT_VOID_REASON
+        tz = attendance.store_tz(store)
+        result = {
+            "id": shift.id,
+            "employee_id": shift.employee_id,
+            "employee_name": shift.employee.display_name,
+            "business_date": shift.business_date.isoformat(),
+            "date": attendance.anchor_date(store, shift.clock_in).isoformat(),
+            "clock_in_time": attendance.hm(shift.clock_in, tz),
+            "clock_out_time": attendance.hm(shift.clock_out, tz),
+            "voided": True,
+        }
+        changes = {
+            "employee": shift.employee.display_name, "reason": reason, **_shift_snapshot(shift),
+            "corrections": [{"reason": c.reason, "corrected_at": c.corrected_at.isoformat()} for c in shift.corrections.all()],
+        }
+        shift_pk = shift.pk
+        shift.delete()
+        audit(request, "shift.void", target_type="Shift", target_id=shift_pk, changes=changes)
+        return Response(result)
