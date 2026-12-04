@@ -182,19 +182,29 @@ export default function VisitDetailPage() {
         <div className="card space-y-3">
           <p className="text-2xl font-bold">{visit.status === "closed" ? "会計済みです" : "取り消された伝票です"}</p>
           {visit.cancel_reason && <p>取消理由: {visit.cancel_reason}</p>}
+          {/* 会計ごとに、レシート・領収書・手書き用の金額（分割で会計したときは、それぞれの会計の分） */}
           {visit.checkouts.map((c) => (
-            <div key={c.id} className="flex justify-between text-xl num">
-              <span>
-                会計 {fmtId(c.public_id)}
-                {c.status === "voided" && "（取消）"}
-              </span>
-              <span>{yen(c.total)}</span>
+            <div key={c.id} className="space-y-2" data-testid={`closed-checkout-${c.id}`}>
+              <div className="flex justify-between text-xl num">
+                <span>
+                  会計 {fmtId(c.public_id)}
+                  {c.status === "voided" && "（取消）"}
+                </span>
+                <span>{yen(c.total)}</span>
+              </div>
+              {c.status !== "voided" && (
+                <div className="flex flex-wrap gap-2">
+                  <CheckoutPrintButtons checkoutId={c.id} receiptAmount={c.receipt_amount} />
+                  <Link href={`/checkouts/${c.id}/handwrite`} className="btn btn-xl">
+                    手書き用の金額を見る
+                  </Link>
+                </div>
+              )}
             </div>
           ))}
           <div className="flex flex-wrap gap-2">
-            {last && last.status !== "voided" && <CheckoutPrintButtons checkoutId={last.id} />}
-            {last && (
-              <Link href={`/checkouts/${last.id}/handwrite`} className="btn btn-xl btn-primary">
+            {last && last.status === "voided" && (
+              <Link href={`/checkouts/${last.id}/handwrite`} className="btn btn-xl">
                 手書き用の金額を見る
               </Link>
             )}

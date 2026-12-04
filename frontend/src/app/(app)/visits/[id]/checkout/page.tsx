@@ -370,8 +370,9 @@ export default function CheckoutPage() {
             {rec && <div style={{ color: "var(--color-warn)" }}>ツケ（未収） {yen(rec.amount)}</div>}
           </div>
         </div>
-        <div className="flex flex-wrap justify-center gap-3 empty:hidden">
-          <CheckoutPrintButtons checkoutId={result.id} className="btn btn-xl flex-1" />
+        {/* レシート・領収書（プリンターを使わない店でも画面で見せられる） */}
+        <div className="grid grid-cols-2 gap-3" data-testid="checkout-done-slips">
+          <CheckoutPrintButtons checkoutId={result.id} receiptAmount={result.receipt_amount} className="btn btn-xl" />
         </div>
         <div className="grid grid-cols-2 gap-3">
           <Link href={`/checkouts/${result.id}/handwrite`} className="btn btn-xl">

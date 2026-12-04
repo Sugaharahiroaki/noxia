@@ -209,10 +209,15 @@ class RefundSerializer(serializers.ModelSerializer):
 
 class CheckoutBriefSerializer(serializers.ModelSerializer):
     payments = PaymentSerializer(many=True, read_only=True)
+    # 領収額（現金＋カード。未収は含めない）。0 なら全額ツケで、領収書のボタンを押せなくする
+    receipt_amount = serializers.SerializerMethodField()
 
     class Meta:
         model = Checkout
-        fields = ["id", "public_id", "number", "kind", "status", "business_date", "confirmed_at", "total", "payments"]
+        fields = ["id", "public_id", "number", "kind", "status", "business_date", "confirmed_at", "total", "payments", "receipt_amount"]
+
+    def get_receipt_amount(self, obj):
+        return str(receipt_amount(obj))
 
 
 class ReceiptIssueSerializer(serializers.ModelSerializer):

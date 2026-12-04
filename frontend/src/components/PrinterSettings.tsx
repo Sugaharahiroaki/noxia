@@ -114,7 +114,7 @@ export function PrinterSettingsTab() {
             <Toggle checked={form.print_bill} onChange={(v) => !ro && set({ print_bill: v })} label="会計伝票（会計の前・合計だけ）" />
             <Toggle checked={form.print_statement} onChange={(v) => !ro && set({ print_statement: v })} label="精算伝票（会計の前・明細つき）" />
             <Toggle checked={form.print_estimate} onChange={(v) => !ro && set({ print_estimate: v })} label="概算伝票（いま／延長したら）" />
-            <Toggle checked={form.print_receipt} onChange={(v) => !ro && set({ print_receipt: v })} label="精算伝票（会計のあと・入金内訳つき）" />
+            <Toggle checked={form.print_receipt} onChange={(v) => !ro && set({ print_receipt: v })} label="レシート（会計のあとの精算伝票・入金内訳つき）" />
             <Toggle checked={form.print_ryoshusho} onChange={(v) => !ro && set({ print_ryoshusho: v })} label="領収書" />
             <Toggle checked={form.print_closing} onChange={(v) => !ro && set({ print_closing: v })} label="レジ締め伝票（営業日の集計）" />
           </div>
@@ -152,7 +152,7 @@ export function PrinterSettingsTab() {
           <Field label="適格請求書発行事業者の登録番号" hint="インボイスの登録をしている場合だけ。T と 13 桁の数字。">
             <input className="input" value={form.invoice_number} disabled={ro} onChange={(e) => set({ invoice_number: e.target.value })} maxLength={14} placeholder="T1234567890123" />
           </Field>
-          <Field label="精算伝票（会計のあと）の最後に入れる一言">
+          <Field label="レシート（会計のあとの精算伝票）の最後に入れる一言">
             <input className="input" value={form.receipt_message} disabled={ro} onChange={(e) => set({ receipt_message: e.target.value })} maxLength={120} />
           </Field>
         </div>

@@ -302,6 +302,8 @@ export type CheckoutBrief = {
   confirmed_at: string;
   total: Money;
   payments: Payment[];
+  /** 領収額（現金＋カード。未収は含めない）。0 なら全額ツケで、領収書は出さない */
+  receipt_amount: Money;
 };
 
 export type Refund = {

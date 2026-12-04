@@ -5,6 +5,7 @@ import { useState } from "react";
 import { DateRangeBar, useDateRange } from "@/components/DateRange";
 import { ConfirmDialog, Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Stat, type SaveState } from "@/components/ui";
 import { PinPad } from "@/components/PinPad";
+import { CheckoutPrintButtons } from "@/components/Printing";
 import { api, ApiError, downloadFile, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
 import { fmtDate, fmtDateTime, fmtTime, LINE_TYPE_LABELS, todayJst, toInt, yen } from "@/lib/format";
@@ -207,6 +208,10 @@ export default function SalesPage() {
                     会計を取消
                   </button>
                 </>
+              )}
+              {/* レシート・領収書（会計のあとから出し直す。領収書を発行したら一覧の「発行済」を読み直す） */}
+              {detail.status === "confirmed" && can("floor.operate") && (
+                <CheckoutPrintButtons checkoutId={detail.id} receiptAmount={detail.receipt_amount} className="btn" compact onClosed={() => hist.reload()} />
               )}
               <Link href={`/checkouts/${detail.id}/handwrite`} className="btn btn-primary">
                 手書き領収書用の金額

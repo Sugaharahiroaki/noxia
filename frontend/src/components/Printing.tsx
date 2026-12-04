@@ -2,7 +2,7 @@
 
 /**
  * 伝票のプレビューと印刷。
- * 会計の前: 会計伝票（かんたん）・精算伝票（明細つき）・概算伝票（いま／延長したら）。会計のあと: 精算伝票（入金内訳つき）・領収書。レジ締め: レジ締め伝票。
+ * 会計の前: 会計伝票（かんたん）・精算伝票（明細つき）・概算伝票（いま／延長したら）。会計のあと: レシート（精算伝票・入金内訳つき）・領収書。レジ締め: レジ締め伝票。
  * 中身と金額はサーバーが作る（画面では計算しない）。印刷はエプソンのアプリ（TM Print Assistant）に渡す。
  * プリンターを使わない店でも、伝票は画面で見せられる。
  * 領収書は横型（紙を横に使う）。サーバーが決めた配置どおりに絵として描き、プリンターへは 90 度回した画像で渡す（lib/slipCanvas）。
@@ -10,7 +10,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ErrorBox, Field, Modal, Spinner } from "@/components/ui";
 import { api, ApiError, errorMessage, newIdempotencyKey } from "@/lib/api";
-import { fmtTime, yen } from "@/lib/format";
+import { fmtTime, toInt, yen } from "@/lib/format";
 import { sendToPrinter } from "@/lib/printing";
 import { drawSlipCanvas, slipCanvasEposXml } from "@/lib/slipCanvas";
 import type { EstimateTier, PrintResponse, PrintSlip, PrinterConfig, SlipCanvas, SlipCell } from "@/lib/types";
@@ -387,6 +387,11 @@ export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; o
               発行を記録しました。エプソンのアプリで印刷します（終わったら画面左上の「◀」で戻ります）。
             </p>
           )}
+          {preview && !preview.printable && (
+            <p className="text-sm" style={{ color: "var(--color-muted)" }} data-testid="ryoshusho-screen-only">
+              プリンターで出す設定になっていないので、画面で見せるだけです（発行の記録は付きません）。手書きで渡したときは、手書き領収書の金額の画面で記録できます。
+            </p>
+          )}
           {error && (
             <p className="text-base font-bold" role="alert" style={{ color: "var(--color-danger)" }}>
               {error}
@@ -402,25 +407,55 @@ export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; o
   );
 }
 
-/** 会計のあとに出す「精算伝票」（入金内訳つき。これまでの「レシート」）「領収書」ボタン（プリンターで出す設定のものだけ） */
-export function CheckoutPrintButtons({ checkoutId, className = "btn btn-xl" }: { checkoutId: number; className?: string }) {
+/**
+ * 会計のあとに出す「レシート」（精算伝票・入金内訳つき）と「領収書」のボタン。
+ * プリンターの設定に関係なくいつも出す。プリンターで出す設定のものは印刷まで、そうでないものは画面で見せる（お客様に見せる・手書きの元にする）。
+ * receiptAmount（サーバーが出した領収額。現金＋カード）が 0 の会計（全額ツケ）は、領収書を押せない。
+ * compact: 下の小さい説明を出さない（パソコンの一覧の詳細など、ボタンを小さくしたいところ）。
+ */
+export function CheckoutPrintButtons({
+  checkoutId,
+  receiptAmount,
+  className = "btn btn-xl",
+  compact = false,
+  onClosed,
+}: {
+  checkoutId: number;
+  receiptAmount?: string;
+  className?: string;
+  compact?: boolean;
+  /** ダイアログを閉じたとき（領収書を発行したら一覧の「発行済」を読み直す、など） */
+  onClosed?: () => void;
+}) {
   const printer = usePrinter();
   const [open, setOpen] = useState<"receipt" | "ryoshusho" | null>(null);
-  if (!printer.can("receipt") && !printer.can("ryoshusho")) return null;
+  const noRyoshusho = receiptAmount !== undefined && toInt(receiptAmount) <= 0;
+  // 設定を読み込むまでは説明を出さない（読み込み中に「画面で見る」と出して、すぐ「印刷」に変わらないように）
+  const loaded = !!printer.config;
+  const close = () => {
+    setOpen(null);
+    onClosed?.();
+  };
+  const receiptHint = !loaded ? "" : printer.can("receipt") ? "精算伝票を印刷" : "精算伝票を画面で見る";
+  const ryoshushoHint = noRyoshusho ? "全額ツケのため出せません" : !loaded ? "" : printer.can("ryoshusho") ? "宛名を入れて印刷" : "画面で見る";
   return (
     <>
-      {printer.can("receipt") && (
-        <button className={className} onClick={() => setOpen("receipt")} data-testid="print-receipt">
-          🖨 精算伝票
-        </button>
-      )}
-      {printer.can("ryoshusho") && (
-        <button className={className} onClick={() => setOpen("ryoshusho")} data-testid="print-ryoshusho">
-          🖨 領収書
-        </button>
-      )}
-      {open === "receipt" && <PrintDialog title="精算伝票（入金内訳つき）" path={`/api/checkouts/${checkoutId}/print/receipt`} onClose={() => setOpen(null)} />}
-      {open === "ryoshusho" && <RyoshushoDialog checkoutId={checkoutId} onClose={() => setOpen(null)} />}
+      <button className={compact ? className : `${className} flex-col !gap-0`} onClick={() => setOpen("receipt")} data-testid="print-receipt">
+        <span>🧾 レシート</span>
+        {!compact && <span className="text-sm font-normal leading-tight">{receiptHint || " "}</span>}
+      </button>
+      <button
+        className={compact ? className : `${className} flex-col !gap-0`}
+        onClick={() => setOpen("ryoshusho")}
+        disabled={noRyoshusho}
+        title={noRyoshusho ? "全額ツケのため、領収書は出せません" : undefined}
+        data-testid="print-ryoshusho"
+      >
+        <span>📄 領収書</span>
+        {!compact && <span className="text-sm font-normal leading-tight">{ryoshushoHint || " "}</span>}
+      </button>
+      {open === "receipt" && <PrintDialog title="レシート（精算伝票・入金内訳つき）" path={`/api/checkouts/${checkoutId}/print/receipt`} onClose={close} />}
+      {open === "ryoshusho" && <RyoshushoDialog checkoutId={checkoutId} onClose={close} />}
     </>
   );
 }

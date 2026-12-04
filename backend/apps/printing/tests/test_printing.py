@@ -478,6 +478,30 @@ class RyoshushoTests(PrintBase):
         # 宛名の文字は描かない（「領収書」の次が「様」）
         self.assertEqual(body[body.index("領収書") + 1], "様")
 
+    def test_works_without_printer(self):
+        """プリンターを使わない店（設定なし・既定）でも、会計のあとのレシートと領収書は画面で見られる（printable=false、何も記録しない）。"""
+        self.assertFalse(PrinterConfig.objects.filter(store=self.store).exists())
+        v = self.open_visit()
+        co = self.checkout(v["id"], [{"method": "cash", "amount": "5800", "tendered": "6000"}])
+        for path in ("receipt", "ryoshusho"):
+            r = self.c.get(f"/api/checkouts/{co['id']}/print/{path}")
+            self.assertEqual(r.status_code, 200, r.content)
+            self.assertFalse(r.json()["printable"], path)
+        self.assertIn("¥ 5,800.-", texts(self.c.get(f"/api/checkouts/{co['id']}/print/ryoshusho").json()["slip"]))
+        self.assertFalse(ReceiptIssue.objects.exists())
+
+    def test_visit_checkouts_carry_receipt_amount(self):
+        """卓詳細（会計済み）の会計にも領収額（現金＋カード。未収は含めない）が付く。0 の会計は画面で領収書を押せなくする。"""
+        v = self.open_visit()
+        r = self.c.post(f"/api/visits/{v['id']}/checkouts", {"line_ids": [self.c.get(f"/api/visits/{v['id']}").json()["lines"][-1]["id"]],
+                        "payments": [{"method": "receivable", "amount": "800", "debtor_name": "山田"}]}, format="json", **key())
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(Decimal(r.json()["receipt_amount"]), Decimal(0))
+        co = self.checkout(v["id"], [{"method": "cash", "amount": "1000", "tendered": "1000"}, {"method": "card", "amount": "4000"}])
+        self.assertEqual(Decimal(co["receipt_amount"]), Decimal(5000))
+        brief = {c["id"]: Decimal(c["receipt_amount"]) for c in self.c.get(f"/api/visits/{v['id']}").json()["checkouts"]}
+        self.assertEqual(brief, {r.json()["id"]: Decimal(0), co["id"]: Decimal(5000)})
+
     def test_refused_for_voided_or_receivable_only(self):
         v = self.open_visit()
         co = self.checkout(v["id"], [{"method": "receivable", "amount": "5800", "debtor_name": "山田"}])

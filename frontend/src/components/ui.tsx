@@ -80,16 +80,21 @@ export function Modal({
   wide?: boolean;
   footer?: React.ReactNode;
 }) {
+  const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose?.();
+      if (e.key !== "Escape") return;
+      // ダイアログの上にダイアログを開いたときは、いちばん上（あとから開いたもの）だけを閉じる
+      const open = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      if (open.length > 0 && open[open.length - 1] !== ref.current) return;
+      onClose?.();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3" style={{ paddingTop: "calc(0.75rem + var(--safe-top))" }} onMouseDown={(e) => e.target === e.currentTarget && onClose?.()}>
-      <div className={`card w-full ${wide ? "max-w-4xl" : "max-w-xl"} max-h-[92vh] flex flex-col`} role="dialog" aria-modal="true" aria-label={title}>
+      <div ref={ref} className={`card w-full ${wide ? "max-w-4xl" : "max-w-xl"} max-h-[92vh] flex flex-col`} role="dialog" aria-modal="true" aria-label={title}>
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-xl font-bold">{title}</h2>
           {onClose && (
