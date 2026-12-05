@@ -761,6 +761,49 @@ def set_back_targets(store: Store, user, visit_id, line_id, raw_targets) -> Orde
 
 
 @transaction.atomic
+def discount_line(store: Store, user, visit_id, line_id, data: dict) -> tuple[OrderLine, dict]:
+    """
+    注文済みの商品の明細を、あとから値引きする（卓詳細の注文の「値引き」）。注文画面の値引きと同じく 1 つあたりの額で単価そのものを下げる。
+    値引き額 0 = 値引きを外す（売値に戻す）。売値は注文した時点の値（明細の 値引き後の単価 + 値引き額）で、マスタの今の売値は使わない。
+    バックは「担当の変更」と同じく、今のエントリを打ち消して値引き後の金額で付け直す（1 つにつき○円のバックは変わらない）。
+    会計済みの明細・決済端末で処理中の明細は変えられない。戻り値は（明細, 変える前の値）。
+    """
+    visit = _lock_visit(visit_id, store)
+    _require_open(visit)
+    line = OrderLine.objects.select_for_update().filter(id=line_id, visit=visit, status=LineStatus.ACTIVE).first()
+    if line is None:
+        raise ApiError("not_found", "明細が見つかりません。", status=404)
+    if line.checkout_id is not None:
+        raise ApiError("line_checked_out", "会計済みの明細は値引きできません。会計の取消を行ってください。", status=409)
+    if line.line_type != LineType.PRODUCT:
+        raise ApiError("validation_error", "値引きできるのは注文した商品だけです。伝票全体の値引きは「値引き」から入れてください。")
+    _require_no_terminal_payment(visit, line_ids=[line.id])
+    if "discount" not in data:
+        raise ApiError("validation_error", "値引き額を入れてください（外すときは 0）。")
+    price = D(line.unit_price) + D(line.unit_discount)
+    discount, reason = _product_discount(data, price)
+    before = {"unit_discount": line.unit_discount, "reason": line.discount_reason, "unit_price": line.unit_price, "amount": line.amount}
+    if discount == D(line.unit_discount) and reason == line.discount_reason:
+        return line, before
+    unit_price = price - discount
+    amount = unit_price * D(line.quantity)
+    # 折半の手配分（円）の合計は、値引き後の金額まで（注文するときと同じ決まり）
+    fixed_sum = sum((D(t.share_value) for t in line.back_targets.all() if t.share_type == "fixed"), ZERO)
+    if amount != 0 and fixed_sum > amount:
+        raise ApiError("validation_error", f"キャスト折半の手配分（合計 {fixed_sum:,.0f}円）が値引き後の金額（{amount:,.0f}円）を超えます。先に担当を直してください。")
+    label = "値引き" if discount else "値引きを外す"
+    backs_svc.reverse_entries_for_line(line, user=user, reason=label)
+    line.unit_price = unit_price
+    line.unit_discount = discount
+    line.discount_reason = reason
+    line.amount = amount
+    line.save(update_fields=["unit_price", "unit_discount", "discount_reason", "amount", "updated_at"])
+    st = store_settings(store)
+    backs_svc.create_entries_for_line(line, user=user, business_date=visit.business_date, default_timing=st.default_back_confirm_timing)
+    return line, before
+
+
+@transaction.atomic
 def move_table(store: Store, user, visit_id, table_id) -> Visit:
     from apps.catalog.models import Table
 

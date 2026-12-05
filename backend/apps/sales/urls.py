@@ -26,6 +26,7 @@ urlpatterns = router.urls + [
     path("visits/<int:visit_id>/lines/cancel-batch", views.LinesCancelBatchView.as_view()),
     path("visits/<int:visit_id>/lines/<int:line_id>/cancel", views.LineCancelView.as_view()),
     path("visits/<int:visit_id>/lines/<int:line_id>/back-targets", views.LineBackTargetsView.as_view()),
+    path("visits/<int:visit_id>/lines/<int:line_id>/discount", views.LineDiscountView.as_view()),
     path("visits/<int:visit_id>/move-table", views.MoveTableView.as_view()),
     path("visits/<int:visit_id>/cancel", views.VisitCancelView.as_view()),
     path("visits/<int:visit_id>/quote", views.VisitQuoteView.as_view()),

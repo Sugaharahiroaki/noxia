@@ -12,10 +12,10 @@ import { sortByShift, StaffButton, useShiftGuard } from "@/components/ShiftGuard
 import { TagChip, TagPicker } from "@/components/TagPicker";
 import { useToast } from "@/components/Toast";
 import { ConfirmDialog, ErrorBox, Modal, Spinner } from "@/components/ui";
-import { CANCEL_REASONS, DiscountModal, ReasonModal } from "@/components/VisitDialogs";
+import { CANCEL_REASONS, DiscountModal, ProductDiscountModal, ReasonModal } from "@/components/VisitDialogs";
 import { api, ApiError, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
-import { fmtTime, LINE_TYPE_LABELS, yen } from "@/lib/format";
+import { fmtTime, LINE_TYPE_LABELS, toInt, yen } from "@/lib/format";
 import { fmtElapsed, fmtRemainShort, noServiceChargeSetNames, undoLines } from "@/lib/pos";
 import type { CourseEntry, Employee, ExtendOption, OrderLine, StoreSettings, Table, Visit } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
@@ -62,6 +62,9 @@ export default function VisitDetailPage() {
   const [removeTarget, setRemoveTarget] = useState<CourseEntry | null>(null);
   const [fee, setFee] = useState<FeeKind | null>(null);
   const [discount, setDiscount] = useState(false);
+  /** 注文済みの商品の値引き（1 つあたり）。同じダイアログの再送は同じキー */
+  const [discountTarget, setDiscountTarget] = useState<OrderLine | null>(null);
+  const discountIdem = useRef(newIdempotencyKey());
   const [move, setMove] = useState(false);
   const [cancelVisit, setCancelVisit] = useState(false);
   const [tagOpen, setTagOpen] = useState(false);
@@ -347,15 +350,15 @@ export default function VisitDetailPage() {
                 <Tx>セット・指名・同伴・注文</Tx> <span className="num">{otherLines.length}</span>件
               </h2>
               <span className="text-sm" style={{ color: "var(--color-muted)" }}>
-                タップで取り消し{cancelledCount > 0 && ` ・ 取消済 ${cancelledCount}件`}
+                タップで取り消し・右の「値引き」で商品を値引き{cancelledCount > 0 && ` ・ 取消済 ${cancelledCount}件`}
               </span>
             </div>
             {otherLines.length === 0 && <p style={{ color: "var(--color-muted)" }}>まだありません。下の「注文」から入れます。</p>}
             <div className="space-y-1">
               {otherLines.map((l) => (
+                <div key={l.id} className="flex items-stretch gap-1">
                 <button
-                  key={l.id}
-                  className="w-full flex items-center gap-2 rounded-lg px-2 text-left active:scale-[0.99]"
+                  className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 text-left active:scale-[0.99]"
                   style={{ minHeight: 46, background: "var(--color-panel2)", border: "1px solid var(--color-border)" }}
                   onClick={() => l.checkout === null && setCancelTarget(l)}
                   disabled={l.checkout !== null}
@@ -386,6 +389,21 @@ export default function VisitDetailPage() {
                     {yen(l.amount)}
                   </span>
                 </button>
+                {/* 注文した商品は、あとから単価そのものを値引きできる（バックも値引き後の金額で付け直す）。会計済みの明細は出さない */}
+                {l.line_type === "product" && l.checkout === null && (
+                  <button
+                    className={`btn px-3 ${Number(l.unit_discount ?? 0) > 0 ? "btn-primary" : ""}`}
+                    style={{ minHeight: 46 }}
+                    aria-label={`「${l.name}」を値引き`}
+                    onClick={() => {
+                      discountIdem.current = newIdempotencyKey();
+                      setDiscountTarget(l);
+                    }}
+                  >
+                    値引き
+                  </button>
+                )}
+                </div>
               ))}
             </div>
           </section>
@@ -517,6 +535,41 @@ export default function VisitDetailPage() {
           }}
         />
       )}
+
+      {/* --- 注文済みの商品の値引き（単価そのものを下げる。0 = 値引きを外す） --- */}
+      {discountTarget && (() => {
+        const l = discountTarget;
+        const qty = Number(l.quantity);
+        const had = Number(l.unit_discount ?? 0) > 0;
+        const send = async (amount: number, reason: string) => {
+          const v = await api<Visit>(`/api/visits/${visitId}/lines/${l.id}/discount`, {
+            method: "POST",
+            idempotencyKey: discountIdem.current,
+            body: { discount: amount, discount_reason: reason },
+          });
+          visitQ.setData(v);
+          setDiscountTarget(null);
+          reloadFloor();
+        };
+        return (
+          <ProductDiscountModal
+            productName={`${l.name}${qty !== 1 ? ` ×${qty}` : ""}`}
+            price={String(toInt(l.unit_price) + toInt(l.unit_discount ?? "0"))}
+            initial={had ? { amount: toInt(l.unit_discount), reason: l.discount_reason } : null}
+            note={`注文済みの商品の 1 つあたりの値引き額です${qty !== 1 ? `（${qty} つとも同じだけ引きます）` : ""}。売値の % のバックは値引き後の金額で付け直します（1 つにつき○円のバックは変わりません）。`}
+            doneLabel={(n) => `${yen(n)} 引きにする`}
+            onClose={() => setDiscountTarget(null)}
+            onDone={async ({ amount, reason }) => {
+              await send(amount, reason);
+              toast.show({ message: `「${l.name}」を 1 つ ${yen(amount)} 引きにしました（${reason}）` });
+            }}
+            onRemove={had ? async () => {
+              await send(0, "");
+              toast.show({ message: `「${l.name}」の値引きを外しました`, tone: "info" });
+            } : undefined}
+          />
+        );
+      })()}
 
       {move && (
         <MoveModal

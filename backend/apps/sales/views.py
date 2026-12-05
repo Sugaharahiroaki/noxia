@@ -420,6 +420,23 @@ class LineCancelView(APIView):
         return _visit_response(request, visit_id)
 
 
+class LineDiscountView(APIView):
+    """注文済みの商品の明細をあとから値引きする（0 = 値引きを外す）。{discount, discount_reason}"""
+
+    def get_permissions(self):
+        return [StoreCaps(CAP_FLOOR)]
+
+    @idempotent
+    def post(self, request, visit_id, line_id):
+        line, before = services.discount_line(request.store, request.user, visit_id, line_id, request.data)
+        audit(request, "line.discount", target=line.visit, changes={
+            "line_id": line.id, "name": line.name, "quantity": line.quantity,
+            "before": before,
+            "after": {"unit_discount": line.unit_discount, "reason": line.discount_reason, "unit_price": line.unit_price, "amount": line.amount},
+        })
+        return _visit_response(request, visit_id)
+
+
 class LineBackTargetsView(APIView):
     def get_permissions(self):
         return [StoreCaps(CAP_FLOOR)]
