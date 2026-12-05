@@ -247,7 +247,7 @@ export function VisitSlipsDialog({ visitId, tableName, initial = "estimate", onC
       )}
       {q.data && amounts && (
         <p className="text-sm mt-3" style={{ color: "var(--color-muted)" }}>
-          税・サービス料を含む金額です。ご注文を追加すると変わります。延長の分数と料金は「POS 設定 → セット構成」の延長の候補です。
+          税・サービス料を含む金額です。ご注文を追加すると変わります。延長の分数と料金は「店舗設定 → セット構成」の延長の候補です。
         </p>
       )}
     </Modal>

@@ -248,6 +248,12 @@ class StoreSettingsView(APIView):
         ser.save()
         after = ser.data
         changes = {k: {"before": before.get(k), "after": after.get(k)} for k in after if before.get(k) != after.get(k)}
+        if changes.keys() & {"wage_time_unit", "wage_clock_in_rounding", "wage_clock_out_rounding"}:
+            # 時給計算の決まりを変えたら、勤務中の勤務だけ新しい決まりにそろえる（退勤済みの勤務の計算は変えない）
+            from apps.staff.models import apply_pay_rule_to_open_shifts
+
+            store.settings = settings_obj
+            apply_pay_rule_to_open_shifts(store)
         audit(request, "settings.update", target=settings_obj, changes=changes)
         return Response(after)
 

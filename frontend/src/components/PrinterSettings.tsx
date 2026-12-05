@@ -11,7 +11,7 @@ import { useLoad } from "@/lib/useLoad";
 type Editable = Omit<PrinterConfig, "connection" | "shop_name_default" | "updated_at">;
 
 /**
- * レシートプリンターの設定（店舗設定・POS 設定のどちらからも同じ部品）。
+ * レシートプリンターの設定（店舗設定 → プリンター）。
  * Bluetooth の接続（ペアリング・プリンターの選択）は iPad とエプソンのアプリ側で行う。ここでは「何を出すか」と印字する店の情報だけ。
  */
 export function PrinterSettingsTab() {

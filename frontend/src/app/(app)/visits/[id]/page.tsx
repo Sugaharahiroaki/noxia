@@ -26,7 +26,7 @@ type FeeKind = "yobi" | "douhan" | "nomination" | "jounai" | "seat_move" | "catc
 // 並びは設定画面「指名・同伴」と同じ（呼び・同伴・本指名・場内指名・席移動・キャッチ）。席移動・キャッチも名前を選んでその子に付ける
 const FEE_LABELS: Record<FeeKind, string> = { yobi: "呼び", douhan: "同伴", nomination: "本指名", jounai: "場内指名", seat_move: "席移動", catch: "キャッチ" };
 const FEE_FIELD = { yobi: "yobi_fee", douhan: "douhan_fee", nomination: "nomination_fee", jounai: "jounai_fee", seat_move: "seat_move_fee", catch: "catch_fee" } as const;
-/** 店舗設定で使わないことにした種類は出さない（POS 設定「指名・同伴」） */
+/** 店舗設定で使わないことにした種類は出さない（店舗設定「呼び・同伴・指名」） */
 const FEE_ENABLED = {
   yobi: "yobi_enabled",
   douhan: "douhan_enabled",

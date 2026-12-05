@@ -186,6 +186,17 @@ class StoreSettings(TimestampedModel):
     # 入店画面でセットの料金・時間を横にスワイプして選ぶときの刻み
     entry_price_step = models.PositiveIntegerField("入店時の料金の刻み(円)", default=500)
     entry_minutes_step = models.PositiveIntegerField("入店時の時間の刻み(分)", default=30)
+    # 卓の時間
+    # 途中合流した人のセットの時間。table = 卓の時間（最初に入った人の開始〜終了）に合わせる、own = 合流した時刻から数える
+    join_time_mode = models.CharField("途中合流の時間", max_length=10, default="table")
+    # セットの開始時刻をそろえる単位（分）。1 = そろえない（入店した分のまま）。5 なら 10:32 入店 → 10:35（切り上げ）/ 10:30（切り捨て）開始
+    set_time_unit = models.PositiveSmallIntegerField("セットの開始時刻の単位(分)", default=1)
+    set_time_rounding = models.CharField("セットの開始時刻のそろえ方", max_length=10, default="ceil")
+    # 時給の計算（apps/staff/payroll.py）。出勤・退勤の時刻をこの単位にそろえてから勤務時間を出す。1 = そろえない（分単位）。
+    # 勤務を登録した時点の値を Shift に保存するので、変えても退勤済みの勤務の計算は変わらない
+    wage_time_unit = models.PositiveSmallIntegerField("時給計算の時刻の単位(分)", default=1)
+    wage_clock_in_rounding = models.CharField("出勤時刻のそろえ方", max_length=10, default="ceil")
+    wage_clock_out_rounding = models.CharField("退勤時刻のそろえ方", max_length=10, default="floor")
     # 店舗タブレット用アカウントに出す画面（apps/core/tablet.py のキー）。空 = 既定（営業の画面だけ）
     tablet_menu = models.JSONField("タブレットに出す画面", default=list, blank=True)
     # 店舗タブレット用アカウントに許可する操作（apps/core/tablet.py の TABLET_OPS のキー）。None = 既定（これまでの店舗管理者と同じ）

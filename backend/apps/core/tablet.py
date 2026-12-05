@@ -41,10 +41,12 @@ TABLET_MENU_ITEMS: list[tuple[str, str, str]] = [
     ("/accounting/freee", "freee 連携", "経理"),
     ("/accounting/contracts", "キャスト契約・税務区分", "経理"),
     ("/accounting/settings", "会計設定", "経理"),
-    ("/settings/pos", "POS 設定（卓・セット構成・商品・タグ・料金）", "設定"),
-    ("/settings/pricing", "時給・バック・料金", "設定"),
-    ("/settings/store", "店舗設定・権限（営業ルール・プリンター・カード端末・権限の表）", "設定"),
-    ("/settings/reports", "入出金項目・名称変更", "設定"),
+    # 設定は「店舗設定」1 画面にまとめた。キーは以前の 4 画面の URL のまま（保存済みのチェックを活かす）で、
+    # どれかにチェックがあればタブレットで店舗設定を開け、中にはチェックした行の項目だけが出る（画面側 components/settings/sections.ts）
+    ("/settings/pos", "店舗設定: メニュー（卓・セット構成・カテゴリー・商品・タグ・指名）と料金計算・卓の時間・プリンター", "設定"),
+    ("/settings/pricing", "店舗設定: セット構成・指名・無制限への変更・バック設定・時給の計算", "設定"),
+    ("/settings/store", "店舗設定: 営業の決まり（営業日・卓の時間・料金計算・会計の取消）・日払い・プリンター・カード端末・権限の表", "設定"),
+    ("/settings/reports", "店舗設定: 入出金項目・名称変更", "設定"),
 ]
 # 経理の画面はパソコンだけ（タブレットには出せない。表では「—」で固定）
 PC_ONLY_GROUPS = frozenset({"経理"})

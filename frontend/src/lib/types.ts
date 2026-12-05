@@ -122,6 +122,15 @@ export type StoreSettings = {
   seat_move_enabled: boolean;
   catch_enabled: boolean;
   alarm_mode: "10" | "5" | "both";
+  /** 途中合流した人の時間。table = 卓の時間（最初に入った人の開始・終了）に合わせる、own = 合流した時刻から別に数える */
+  join_time_mode: "table" | "own";
+  /** セットの開始時刻をそろえる単位（分）。1 = そろえない（入店した時刻のまま） */
+  set_time_unit: number;
+  set_time_rounding: "floor" | "ceil";
+  /** 時給計算で出勤・退勤の時刻をそろえる単位（分）。1 = そろえない（分給） */
+  wage_time_unit: number;
+  wage_clock_in_rounding: "floor" | "ceil";
+  wage_clock_out_rounding: "floor" | "ceil";
   business_day_switch_time: string;
   default_opening_float: Money;
   receivable_allowed: boolean;
@@ -555,8 +564,10 @@ export type DailyPayout = {
   working: boolean;
   on_break: boolean;
   open_shift_id: number | null;
-  shifts: { shift_id: number; clock_in: string; clock_out: string | null; minutes: number; hourly_wage: Money | null; amount: Money; send_count: number; send_amount: Money }[];
+  shifts: { shift_id: number; clock_in: string; clock_out: string | null; minutes: number; pay_minutes?: number; hourly_wage: Money | null; amount: Money; send_count: number; send_amount: Money }[];
   worked_minutes: number;
+  /** 時給の計算に使った勤務時間（出勤・退勤の時刻を店舗設定の単位にそろえた分）。worked_minutes と同じなら分給 */
+  pay_minutes?: number;
   wage_amount: Money;
   /** ドライバーの送り（件数・金額） */
   send_count: number;

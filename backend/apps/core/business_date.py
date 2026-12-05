@@ -29,6 +29,23 @@ def business_date_for(dt: datetime, switch_time: time, tz: ZoneInfo = TOKYO) -> 
     return local.date()
 
 
+def align_to_unit(dt: datetime, unit, mode: str, tz: ZoneInfo = TOKYO) -> datetime:
+    """
+    時刻を unit 分単位（:00 :05 :10 … 店舗の時刻で）にそろえる。mode: "ceil" = 切り上げ、それ以外 = 切り捨て。
+    秒は先に切り捨てる（20:00:30 は 20:00 ちょうどとして扱い、切り上げでも 20:00 のまま）。
+    unit が 1 以下なら何もしない（秒もそのまま）。unit は 60 を割り切れる分（5・10・15・30）を渡す。
+    """
+    unit = int(unit or 1)
+    if unit <= 1:
+        return dt
+    local = dt.astimezone(tz).replace(second=0, microsecond=0)
+    over = local.minute % unit
+    if over == 0:
+        return local
+    local -= timedelta(minutes=over)
+    return local + timedelta(minutes=unit) if mode == "ceil" else local
+
+
 def business_date_now(store) -> date:
     settings = getattr(store, "settings", None)
     switch = settings.business_day_switch_time if settings else time(6, 0)

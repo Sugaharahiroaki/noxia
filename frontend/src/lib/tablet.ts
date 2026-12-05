@@ -17,6 +17,11 @@ const IMPLIED: Record<string, string[]> = {
   "/sales": ["/checkouts"],
   "/receipts": ["/receipts"],
 };
+/**
+ * 設定は「店舗設定」1 画面（/settings/store）にまとめた。権限の表の設定の行（以前の 4 画面の URL がそのままキー）の
+ * どれか 1 つでもチェックがあれば店舗設定を開ける。中に出す項目はチェックした分だけ（components/settings/sections.ts）。
+ */
+export const SETTINGS_KEYS = ["/settings/pos", "/settings/pricing", "/settings/store", "/settings/reports"];
 /** 常に開ける（ログイン・店舗選択） */
 const ALWAYS = ["/", "/login", "/select-store", "/invite"];
 
@@ -26,6 +31,8 @@ export type TabletMenu = {
   keys: string[];
   /** メニューの項目（URL）を出すか */
   allows: (href: string) => boolean;
+  /** 店舗設定（1 画面）を開けるか。タブレットは、設定の行のどれかにチェックがあるとき */
+  allowsSettings: boolean;
   /** その URL を開いてよいか */
   allowsPath: (pathname: string) => boolean;
 };
@@ -36,12 +43,14 @@ export function useTabletMenu(): TabletMenu {
   const joined = (store?.tablet_menu ?? []).join("|");
   return useMemo(() => {
     const keys = joined ? joined.split("|") : [];
-    const prefixes = keys.flatMap((k) => [k, ...(IMPLIED[k] ?? [])]);
+    const settings = keys.some((k) => SETTINGS_KEYS.includes(k));
+    const prefixes = [...keys.flatMap((k) => [k, ...(IMPLIED[k] ?? [])]), ...(settings ? SETTINGS_KEYS : [])];
     const hit = (pathname: string, p: string) => pathname === p || pathname.startsWith(`${p}/`);
     return {
       tablet,
       keys,
       allows: (href: string) => !tablet || keys.includes(href),
+      allowsSettings: !tablet || settings,
       allowsPath: (pathname: string) => !tablet || ALWAYS.includes(pathname) || prefixes.some((p) => hit(pathname, p)),
     };
   }, [tablet, joined]);

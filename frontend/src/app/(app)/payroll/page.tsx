@@ -8,7 +8,7 @@ import { useToast } from "@/components/Toast";
 import { Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Stat, type SaveState } from "@/components/ui";
 import { api, ApiError, downloadFile, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
-import { addDays, fmtDate, fmtDateTime, fmtMinutes, fmtTime, isOwnerRole, monthStart, todayJst, toInt, yen } from "@/lib/format";
+import { addDays, fmtDate, fmtDateTime, fmtMinutes, fmtTime, fmtWorked, isOwnerRole, monthStart, todayJst, toInt, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import type { DailyPayout, Employee, PayoutDeductionOption, PayoutDeductionRow } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
@@ -29,6 +29,11 @@ type Shift = {
   corrections: { id: number; reason: string; corrected_by_name: string; corrected_at: string }[];
   worked_minutes: number;
 };
+/** 時給の計算に使った時間が記録した勤務時間と違うときの小さい表示 */
+function payTimeSub(s: { worked_minutes: number; pay_minutes?: number }): string | undefined {
+  return s.pay_minutes !== undefined && s.pay_minutes !== s.worked_minutes ? `時給の計算は ${fmtMinutes(s.pay_minutes)}` : undefined;
+}
+
 type ShiftsRes = { from: string; to: string; shifts: Shift[]; open_shifts: Shift[] };
 type BackEntry = { id: number; employee_name: string; visit_slip_number: number | null; visit_public_id: string | null; line_name: string | null; kind: string; business_date: string; amount: string; status: string; status_label: string; reason: string };
 type Statement = {
@@ -37,6 +42,8 @@ type Statement = {
   start_date: string;
   end_date: string;
   worked_minutes: number;
+  /** 時給の計算に使った勤務時間（集計し直した分だけ返る。保存済みの締めには無い） */
+  pay_minutes?: number;
   wage_amount: string;
   back_amount: string;
   gross_amount: string;
@@ -162,7 +169,7 @@ export default function PayrollPage() {
       {visible.length === 0 && <div className="card">この画面を見る権限がありません。</div>}
       {store?.is_tablet && !can("payroll.view_all") && (
         <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-          「支払集計・締め払い」は、パソコンの「店舗設定・権限」でタブレットに「全員の支払集計・締め払い」を許可すると、ここに出ます。
+          「支払集計・締め払い」は、パソコンの「店舗設定 → 権限」でタブレットに「全員の支払集計・締め払い」を許可すると、ここに出ます。
         </p>
       )}
       {tab === "today" && <DailyPayoutBoard namesOnly />}
@@ -326,7 +333,7 @@ function MyTab({ setSave }: { setSave: (s: SaveState) => void }) {
               {d.today_payout.working && "（退勤したら確定）"}
             </div>
             <div className="text-sm num" style={{ color: "var(--color-muted)" }}>
-              勤務 {fmtMinutes(d.today_payout.worked_minutes)} {yen(d.today_payout.wage_amount)}
+              勤務 {fmtWorked(d.today_payout.worked_minutes, d.today_payout.pay_minutes)} {yen(d.today_payout.wage_amount)}
               {d.today_payout.send_count > 0 && ` ＋ 送り ${d.today_payout.send_count}件 ${yen(d.today_payout.send_amount)}`} ＋ バック {yen(d.today_payout.back_confirmed)}
             </div>
           </div>
@@ -355,7 +362,7 @@ function MyTab({ setSave }: { setSave: (s: SaveState) => void }) {
       )}
       {d.statement && (
         <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
-          <Stat label="勤務時間" value={fmtMinutes(d.statement.worked_minutes)} />
+          <Stat label="勤務時間" value={fmtMinutes(d.statement.worked_minutes)} sub={payTimeSub(d.statement)} />
           <Stat label="時給分" value={yen(d.statement.wage_amount)} sub={d.statement.missing_wage_setting ? "時給未設定の勤務あり" : undefined} accent={d.statement.missing_wage_setting ? "warn" : undefined} />
           <Stat label="確定バック" value={yen(d.statement.back_amount)} sub={d.statement.send_count > 0 ? `送り ${d.statement.send_count}件 ${yen(d.statement.send_amount)}` : undefined} />
           <Stat label="支給対象額" value={yen(d.statement.gross_amount)} />
@@ -709,7 +716,7 @@ function PayTab({ setSave }: { setSave: (s: SaveState) => void }) {
                   <Stat
                     label="勤務時間"
                     value={fmtMinutes(s.worked_minutes)}
-                    sub={s.missing_wage_setting ? "時給未設定の勤務あり" : `${s.worked_days}日`}
+                    sub={s.missing_wage_setting ? "時給未設定の勤務あり" : [`${s.worked_days}日`, payTimeSub(s)].filter(Boolean).join("・")}
                     accent={s.missing_wage_setting ? "warn" : undefined}
                   />
                   <Stat label="時給分" value={yen(s.wage_amount)} />
@@ -884,7 +891,7 @@ function StatementDaysModal({ statement, onClose }: { statement: Statement; onCl
       {q.data && st && (
         <div className="space-y-3">
           <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-            <Stat label="報酬の累計" value={yen(st.gross_amount)} sub={`${st.worked_days}日・${fmtMinutes(st.worked_minutes)}`} />
+            <Stat label="報酬の累計" value={yen(st.gross_amount)} sub={`${st.worked_days}日・${fmtWorked(st.worked_minutes, st.pay_minutes)}`} />
             <Stat label="渡した額" value={yen(st.paid_amount)} sub={toInt(st.withheld_amount) + toInt(st.deducted_amount) > 0 ? `源泉・控除 ${yen(toInt(st.withheld_amount) + toInt(st.deducted_amount))}` : undefined} />
             <Stat label="残り" value={yen(st.balance_amount)} accent={toInt(st.balance_amount) > 0 ? "warn" : undefined} />
             <Stat label="支払方法" value={<span className="text-base">{st.payment_method_label}</span>} />

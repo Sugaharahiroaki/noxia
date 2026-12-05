@@ -4,7 +4,8 @@ import { useState } from "react";
 import { api, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
 import { fmtTime, yen } from "@/lib/format";
-import type { FloorTable, Visit, VisitBrief } from "@/lib/types";
+import type { FloorTable, StoreSettings, Visit, VisitBrief } from "@/lib/types";
+import { useLoad } from "@/lib/useLoad";
 import { useToast } from "./Toast";
 import { Modal } from "./ui";
 
@@ -219,6 +220,12 @@ function TimeChange({
   const [entryId, setEntryId] = useState<number | null>(entries[0]?.id ?? null);
   const [shift, setShift] = useState(0); // 分（マイナス = 開始を早める）
   const entry = entries.find((e) => e.id === entryId) ?? null;
+  // 途中合流を「卓の時間に合わせる」にしている店は、同じ開始・終了のセット（合流した人）もサーバーが一緒にずらす
+  const settings = useLoad<StoreSettings>("/api/store/settings", [], { refetchOnFocus: false });
+  const together =
+    entry && entry.planned_end_at && settings.data?.join_time_mode === "table"
+      ? entries.filter((e) => e.id !== entry.id && !e.is_unlimited && e.started_at === entry.started_at && e.planned_end_at === entry.planned_end_at)
+      : [];
   const startMs = entry ? new Date(entry.started_at).getTime() + shift * 60000 : 0;
   const endMs = entry?.planned_end_at ? new Date(entry.planned_end_at).getTime() + shift * 60000 : null;
   const iso = (ms: number) => new Date(ms).toISOString();
@@ -290,6 +297,11 @@ function TimeChange({
           <p className="text-sm" style={{ color: "var(--color-muted)" }}>
             開始時刻をずらすと、終了予定も同じ分だけずれます。料金は変わりません。未来の時刻にはできません。
           </p>
+          {together.length > 0 && (
+            <p className="text-sm font-semibold" data-testid="time-change-together">
+              同じ時間のセット（{together.map((e) => `${e.label || e.course_name} ${e.guest_count}名`).join("、")}）も一緒にずれます。
+            </p>
+          )}
         </div>
       )}
       {errorLine}

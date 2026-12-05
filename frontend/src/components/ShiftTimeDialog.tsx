@@ -278,6 +278,12 @@ function Form({
 
   const minutes = inTime && outTime ? ((order(outTime, sw) - order(inTime, sw) + 1440) % 1440 || 1440) : null;
   const same = !!inTime && !!outTime && inTime === outTime;
+  // いまより先の時刻（見込み）も入れられる。レジを締める前に、退勤の見込みの時刻を入れておけるようにするため
+  const nowOrder = order(nowHm(), sw);
+  const ahead = (hm: string | null) => isToday && !!hm && order(hm, sw) > nowOrder;
+  // 案内は時刻の箱の中に出す（下に足すと、iPad 横で「保存する」が画面の外に出るため）
+  const inAhead = ahead(inTime) ? "いまより先の時刻（見込み）です" : undefined;
+  const outAhead = ahead(outTime) ? `いまより先の時刻（見込み）。${fmtHm(outTime, sw)} まで出勤は押せません` : undefined;
   // 直すときは、どこかを変えるまで保存できない（開いてそのまま保存して、直した履歴だけが増えないように）
   const changed = !shift || date !== shift.date || inTime !== shift.clock_in_time || outTime !== shift.clock_out_time || sends !== shift.send_count;
   const canSave = !busy && !!inTime && outTime !== "" && !same && changed && (!adding || employeeId !== null);
@@ -298,7 +304,7 @@ function Form({
     }
   }
 
-  const box = (which: "in" | "out", label: string, text: string, sub?: string) => (
+  const box = (which: "in" | "out", label: string, text: string, sub?: string, note?: string) => (
     <button
       type="button"
       className="card-2 text-left flex-1"
@@ -316,6 +322,11 @@ function Form({
       {sub && (
         <div className="text-sm" style={{ color: "var(--color-muted)" }}>
           {sub}
+        </div>
+      )}
+      {note && (
+        <div className="text-sm font-semibold" style={{ color: "var(--color-warn)" }} data-testid={which === "out" ? "shift-ahead-note" : "shift-ahead-in-note"}>
+          ⏱ {note}
         </div>
       )}
     </button>
@@ -350,12 +361,13 @@ function Form({
       </div>
 
       <div className="flex gap-2">
-        {box("in", "出勤", inTime ? fmtHm(inTime, sw) : "時刻を選ぶ")}
+        {box("in", "出勤", inTime ? fmtHm(inTime, sw) : "時刻を選ぶ", undefined, inAhead)}
         {box(
           "out",
           "退勤",
           outTime === null ? "勤務中" : outTime ? fmtHm(outTime, sw) : "時刻を選ぶ",
           outTime === null ? "退勤はまだ（下で時刻を選ぶと退勤済みにします）" : undefined,
+          outAhead,
         )}
       </div>
 

@@ -122,7 +122,7 @@ function Inner() {
             </ReportTable>
             {d.rows.length === 0 && <Empty>この期間にタグの付いた伝票はありません。</Empty>}
             <ReportNote>
-              {d.note} この期間でタグの付いた伝票は {d.tagged_slips} 件です。タグの追加・色・ホールへの表示は POS 設定の「タグ」で行います。
+              {d.note} この期間でタグの付いた伝票は {d.tagged_slips} 件です。タグの追加・色・ホールへの表示は 店舗設定の「タグ」で行います。
             </ReportNote>
           </>
         )}

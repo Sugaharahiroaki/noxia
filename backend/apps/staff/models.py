@@ -253,6 +253,13 @@ class Shift(TimestampedModel):
     clock_out = models.DateTimeField(null=True, blank=True)
     # ドライバーの送りの件数（退勤のとき・勤怠の修正で入れる）。報酬 = 件数 × その営業日に有効な WageSetting.per_send_amount
     send_count = models.PositiveSmallIntegerField("送り件数", default=0)
+    # 時給の計算で出勤・退勤の時刻をそろえる単位（分）と、そろえ方（ceil = 切り上げ / floor = 切り捨て）。
+    # 勤務を登録した時点の店舗設定を保存する（下の save）。店舗設定を変えても、退勤済みの勤務の計算は変わらない
+    # （勤務中の勤務だけ、設定を変えたときに新しい値にそろえる: apply_pay_rule_to_open_shifts）。
+    # null = そろえない（分単位。この項目ができる前の勤務もこれ）。計算は payroll.pay_minutes
+    pay_time_unit = models.PositiveSmallIntegerField("時給計算の時刻の単位(分)", null=True, blank=True)
+    pay_in_rounding = models.CharField("出勤時刻のそろえ方", max_length=10, blank=True, default="")
+    pay_out_rounding = models.CharField("退勤時刻のそろえ方", max_length=10, blank=True, default="")
     note = models.CharField(max_length=200, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
 
@@ -263,6 +270,25 @@ class Shift(TimestampedModel):
     @property
     def is_open(self) -> bool:
         return self.clock_out is None
+
+    def save(self, *args, **kwargs):
+        if self._state.adding and self.pay_time_unit is None:
+            self.pay_time_unit, self.pay_in_rounding, self.pay_out_rounding = store_pay_rule(self.store)
+        super().save(*args, **kwargs)
+
+
+def store_pay_rule(store) -> tuple[int, str, str]:
+    """店舗設定の時給計算の決まり（時刻の単位・出勤のそろえ方・退勤のそろえ方）。設定が無ければ分単位。"""
+    st = getattr(store, "settings", None)
+    if st is None:
+        return 1, "ceil", "floor"
+    return int(st.wage_time_unit or 1), st.wage_clock_in_rounding or "ceil", st.wage_clock_out_rounding or "floor"
+
+
+def apply_pay_rule_to_open_shifts(store) -> int:
+    """店舗設定の時給計算の決まりを変えたとき、勤務中（まだ退勤していない）の勤務を新しい決まりにそろえる。退勤済みは変えない。"""
+    unit, rin, rout = store_pay_rule(store)
+    return Shift.objects.filter(store=store, clock_out__isnull=True).update(pay_time_unit=unit, pay_in_rounding=rin, pay_out_rounding=rout)
 
 
 class ShiftBreak(models.Model):

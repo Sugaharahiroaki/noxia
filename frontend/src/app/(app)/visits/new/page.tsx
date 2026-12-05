@@ -234,7 +234,7 @@ function NewVisitInner() {
   ];
   const stepIndex = steps.findIndex((s) => s.key === step);
   const fee = (d: (typeof DESIGNATIONS)[number]) => settings.data?.[d.fee] ?? null;
-  // 店舗設定で使わないことにした種類は出さない（POS 設定「指名・同伴」）
+  // 店舗設定で使わないことにした種類は出さない（店舗設定「呼び・同伴・指名」）
   const designations = DESIGNATIONS.filter((d) => settings.data?.[d.enabled] !== false);
   const goBack = () => (stepIndex <= 0 ? router.push("/floor") : setStep(steps[stepIndex - 1].key));
   const goNext = () => setStep(steps[stepIndex + 1].key);

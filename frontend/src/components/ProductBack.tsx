@@ -9,7 +9,7 @@ import type { Money } from "@/lib/types";
  * - 中身は /api/staff/product-backs（サーバーが BackRule の店舗共通ルール・対象「商品」に保存する。キャスト個人別のルールはそのまま）。
  * - 見るのは backs.rules.view、変えるのは backs.rules.edit（商品の編集 catalog.edit とは別の権限）。
  * - 金額の計算はしない（入力をそのまま送り、バックの計算はサーバー）。
- * PC の「商品・在庫・棚卸し → 商品マスタ」とタブレットの「POS 設定 → 商品」の両方で使う。
+ * 「商品・在庫・棚卸し → 商品マスタ」と「店舗設定 → 商品」の両方で使う。
  */
 
 export const PRODUCT_BACKS_URL = "/api/staff/product-backs";
@@ -104,7 +104,7 @@ export function ProductBackField({ draft, onChange, row, canEdit, disabled, larg
       </p>
       {row?.detailed && draft.mode !== "none" && (
         <p className="text-xs" style={muted}>
-          計算の細かい条件（基準にする金額・サービス料など）は、「時給・バック・料金 → バック設定（詳しく）」で決めたものを引き継ぎます。
+          計算の細かい条件（基準にする金額・サービス料など）は、「店舗設定 → バック設定（詳しく）」で決めたものを引き継ぎます。
         </p>
       )}
       {!!row?.personal_rules && (

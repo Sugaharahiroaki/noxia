@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { api, ApiError, downloadFile, errorMessage, newIdempotencyKey } from "@/lib/api";
-import { fmtMinutes, fmtTime, toInt, yen } from "@/lib/format";
+import { fmtMinutes, fmtTime, fmtWorked, toInt, yen } from "@/lib/format";
 import { fmtElapsed, UNDO_REASON } from "@/lib/pos";
 import type { CustomPayMonth, DailyPayout, DailyPayoutList, DailyPayoutNames, PayoutDeductionOption, PayoutDeductionRow } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
@@ -364,7 +364,7 @@ export function DailyPayoutBoard({ compact, workDate, onChanged, namesOnly }: { 
           <div className="text-lg num space-y-0.5">
             <div className="flex justify-between">
               <span>
-                勤務 {fmtMinutes(r.worked_minutes)}
+                勤務 {fmtWorked(r.worked_minutes, r.pay_minutes)}
                 {r.shifts.length > 0 && (
                   <span className="text-base ml-1" style={{ color: "var(--color-muted)" }}>
                     （{r.shifts.map((s) => `${fmtTime(s.clock_in)}〜${fmtTime(s.clock_out)}`).join("、")}）
@@ -836,7 +836,7 @@ function PayConfirm({ row, greeting, onClose, onPay, onReload }: { row: DailyPay
           {yen(d.payNow)}
         </div>
         <div className="text-lg num" style={{ color: "var(--color-muted)" }}>
-          勤務 {fmtMinutes(row.worked_minutes)} {yen(row.wage_amount)}
+          勤務 {fmtWorked(row.worked_minutes, row.pay_minutes)} {yen(row.wage_amount)}
           {(row.send_rate || row.send_count > 0) && ` ＋ 送り ${row.send_count}件 ${yen(row.send_amount)}`} ＋ バック {yen(row.back_confirmed)}
           {toInt(row.settled_amount) > 0 && ` − 精算済み ${yen(row.settled_amount)}`}
           {tax > 0 && ` − 源泉所得税 ${yen(tax)}`}

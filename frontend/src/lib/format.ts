@@ -53,6 +53,14 @@ export function fmtMinutes(min: number): string {
   return h ? `${h}時間${m ? m + "分" : ""}` : `${m}分`;
 }
 
+/**
+ * 勤務時間。時給の計算に使った時間（店舗設定「勤怠・時給の計算」で出勤・退勤の時刻をそろえた時間）が
+ * 記録した勤務時間と違うときだけ、「5時間7分（計算は 4時間45分）」と両方出す。
+ */
+export function fmtWorked(worked: number, pay?: number | null): string {
+  return pay === undefined || pay === null || pay === worked ? fmtMinutes(worked) : `${fmtMinutes(worked)}（計算は ${fmtMinutes(pay)}）`;
+}
+
 export function fmtRemaining(seconds: number): string {
   const s = Math.abs(Math.trunc(seconds));
   const m = Math.floor(s / 60);

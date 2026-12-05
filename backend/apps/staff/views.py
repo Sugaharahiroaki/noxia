@@ -461,6 +461,10 @@ class ClockInView(APIView):
         if Shift.objects.filter(employee=emp, clock_out__isnull=True).exists():
             raise ApiError("already_clocked_in", "既に出勤中です。", status=409)
         now = timezone.now()
+        # 見込みの時刻で先に退勤にした勤務（退勤がいまより先）があるうちは、重ねて出勤にしない
+        from . import attendance
+
+        attendance.check_no_conflict(request.store, emp, now, None)
         shift = Shift.objects.create(employee=emp, store=request.store, business_date=current_business_date(request.store), clock_in=now, created_by=request.user)
         audit(request, "shift.clock_in", target=shift, changes={"employee": emp.display_name})
         return Response(ShiftSerializer(shift).data, status=201)

@@ -15,10 +15,11 @@ import { useLoad } from "@/lib/useLoad";
 import { computeAlarm, syncServerClock, useNow } from "@/lib/useServerClock";
 import { CourseActionDialog, type CourseActionKind } from "./CourseActionDialog";
 import { PosHeader } from "./PosHeader";
+import { SETTINGS_HREF } from "./settings/sections";
 
-/** POS テーマ・POS ヘッダーにする画面（ホール・卓・注文・会計・POS 設定）。経理・管理の画面は今の見た目のまま */
+/** POS テーマ・POS ヘッダーにする画面（ホール・卓・注文・会計・店舗設定）。経理・管理の画面は今の見た目のまま */
 export function isPosPath(pathname: string): boolean {
-  return pathname === "/floor" || pathname.startsWith("/visits") || pathname.startsWith("/settings/pos");
+  return pathname === "/floor" || pathname.startsWith("/visits") || pathname.startsWith("/settings");
 }
 import { ToastProvider, useToast } from "./Toast";
 
@@ -53,9 +54,8 @@ const NAV: NavItem[] = [
   { href: "/accounting/freee", label: "freee 連携（CSV・接続）", caps: ["accounting.view"], group: "経理" },
   { href: "/accounting/contracts", label: "キャスト契約・税務区分", anyCaps: ["contracts.edit", "tax.view"], group: "経理" },
   { href: "/accounting/settings", label: "会計設定（事業者・科目・権限）", anyCaps: ["accounting.settings", "tax.view"], group: "経理" },
-  { href: "/settings/pricing", label: "時給・バック・料金", caps: ["settings.view"], group: "設定" },
-  { href: "/settings/store", label: "店舗設定・権限", caps: ["settings.view"], group: "設定" },
-  { href: "/settings/reports", label: "入出金項目・名称変更", caps: ["settings.view"], group: "設定" },
+  // 設定は 1 画面にまとめた（料金・バック・入出金項目・名称変更・権限もこの中）
+  { href: SETTINGS_HREF, label: "店舗設定（料金・スタッフ・機器・権限）", caps: ["settings.view"], group: "設定" },
 ];
 
 type FloorCtx = {
@@ -153,7 +153,7 @@ function ShellInner({ children }: { children: React.ReactNode }) {
 
   // 申告方法が freee の事業者では、銀行照合・固定資産・年間決算・確定申告は freee 側で行うのでメニューに出さない
   const freeeFiling = store?.taxpayer?.filing_method === "freee";
-  const nav = NAV.filter((n) => (n.caps ? can(...n.caps) : true) && (n.anyCaps ? n.anyCaps.some((c) => can(c)) : true) && !(n.freeeHandles && freeeFiling) && tabletMenu.allows(n.href));
+  const nav = NAV.filter((n) => (n.caps ? can(...n.caps) : true) && (n.anyCaps ? n.anyCaps.some((c) => can(c)) : true) && !(n.freeeHandles && freeeFiling) && (n.href === SETTINGS_HREF ? tabletMenu.allowsSettings : tabletMenu.allows(n.href)));
   const groups: NavItem["group"][] = ["営業", "管理", "経理", "設定"];
   const platform = me?.user.is_platform_operator;
   const ownerCompanies = me?.companies.filter((c) => c.role === "owner" || c.role === "admin" || c.role === "operator") ?? [];
@@ -340,7 +340,7 @@ function extendLabel(minutes: number): string {
 }
 
 /**
- * 通知の延長ボタン。延長の候補（POS 設定 → セット構成 → 延長の候補）ごとに 1 つ出す（30分・1時間 など）。
+ * 通知の延長ボタン。延長の候補（店舗設定 → セット構成 → 延長の候補）ごとに 1 つ出す（30分・1時間 など）。
  * 候補の無いセットは、セットに保存した延長の 1 つ。読み込み中は押せない「延長」、読めなかったときは従来の延長 1 つ。
  */
 function AlarmExtendButtons({ alarm, onPick }: { alarm: FloorAlarm; onPick: (option: ExtendOption | null) => void }) {

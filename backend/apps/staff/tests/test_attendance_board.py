@@ -217,9 +217,6 @@ class ForgottenPunchTests(AttendanceBoardBase):
 
     def test_validation(self):
         emp = self.e["cast1"]
-        # まだ来ていない時刻
-        self.assertEqual(self.create(emp, date="2026-11-20", clock_in_time="23:55").status_code, 400)
-        self.assertEqual(self.create(emp, date="2026-11-20", clock_in_time="20:00", clock_out_time="02:00").status_code, 400)
         # 今日より先の日付
         self.assertEqual(self.create(emp, date="2026-11-21", clock_in_time="20:00").status_code, 400)
         # 前の日は退勤も要る
@@ -233,8 +230,51 @@ class ForgottenPunchTests(AttendanceBoardBase):
             r = self.manager.post(f"{BOARD}/shifts", {"employee_id": bad, "date": "2026-11-20", "clock_in_time": "20:00"}, format="json", **key())
             self.assertEqual(r.status_code, 400, r.content)
         self.assertFalse(Shift.objects.filter(employee=emp).exists())
-        # 5 分刻みで少し先を選んだくらいは受け付ける
-        self.assertEqual(self.create(emp, date="2026-11-20", clock_in_time="23:35").status_code, 201)
+
+    def test_times_ahead_of_now_are_accepted(self):
+        """いまより先の時刻でも登録できる（閉店の見込みの時刻で先に退勤にして、お渡し・レジ締めを済ませる）。"""
+        # 23:30 のいま、退勤を翌 5:00 の見込みで登録
+        r = self.create(self.e["cast1"], date="2026-11-20", clock_in_time="20:00", clock_out_time="05:00")
+        self.assertEqual(r.status_code, 201, r.content)
+        s = Shift.objects.get(employee=self.e["cast1"])
+        self.assertEqual((s.clock_in, s.clock_out), (at(2026, 11, 20, 20), at(2026, 11, 21, 5)))
+        row = self.row("cast1")
+        self.assertEqual((row["status"], row["shifts"][0]["clock_out_time"], row["shifts"][0]["worked_minutes"]), ("left", "05:00", 540))
+        # 出勤も先の時刻で登録できる
+        self.assertEqual(self.create(self.e["cast2"], date="2026-11-20", clock_in_time="23:55").status_code, 201)
+
+    def test_times_more_than_a_day_ahead_are_rejected(self):
+        self.set_now(at(2026, 11, 20, 6, 30))
+        # 出勤 翌 5:50 → 退勤 5:40 は翌々日の 5:40（47 時間先）になるので断る
+        r = self.create(self.e["cast1"], date="2026-11-20", clock_in_time="05:50", clock_out_time="05:40")
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertIn("24 時間", r.json()["error"]["message"])
+        self.assertFalse(Shift.objects.filter(employee=self.e["cast1"]).exists())
+
+    def test_fix_clock_out_to_a_time_ahead_and_pay_for_the_planned_time(self):
+        """出勤中の人の退勤を見込みの時刻（いまより先）にすると、退勤済みになり、その時刻までの勤務時間で計算する。"""
+        from apps.staff import payroll
+
+        emp = self.e["cast1"]
+        s = Shift.objects.create(employee=emp, store=self.store, business_date=self.TODAY, clock_in=at(2026, 11, 20, 20))
+        r = self.times(s.id, date="2026-11-20", clock_in_time="20:00", clock_out_time="01:00", reason="時間の訂正")
+        self.assertEqual(r.status_code, 200, r.content)
+        s.refresh_from_db()
+        self.assertEqual(s.clock_out, at(2026, 11, 21, 1))
+        self.assertEqual(self.row("cast1")["status"], "left")
+        d = payroll.daily_payout(self.store, emp, self.TODAY)
+        self.assertEqual((d["status"], d["worked_minutes"], d["wage_amount"]), ("ready", 300, "7500"))   # 5 時間 × 1,500
+
+    def test_clock_in_button_is_blocked_until_the_planned_clock_out(self):
+        emp = self.e["cast1"]
+        Shift.objects.create(employee=emp, store=self.store, business_date=self.TODAY, clock_in=at(2026, 11, 20, 20), clock_out=at(2026, 11, 21, 1))
+        r = self.manager.post("/api/staff/shifts/clock-in", {"employee_id": emp.id}, format="json", **key())
+        self.assertEqual((r.status_code, r.json()["error"]["code"]), (409, "shift_overlap"))
+        self.assertEqual(Shift.objects.filter(employee=emp).count(), 1)
+        # 見込みの退勤の時刻を過ぎたら、出勤できる
+        self.set_now(at(2026, 11, 21, 1, 5))
+        r = self.manager.post("/api/staff/shifts/clock-in", {"employee_id": emp.id}, format="json", **key())
+        self.assertEqual(r.status_code, 201, r.content)
 
     def test_overlapping_shift_is_rejected(self):
         emp = self.e["cast1"]

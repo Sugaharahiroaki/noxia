@@ -153,7 +153,7 @@ function CashHistoryTab() {
             </tbody>
           </ReportTable>
           {d.rows.length === 0 && <Empty>この月の入出金はありません。</Empty>}
-          <ReportNote>取り消した入出金は明細に薄く出しますが、合計には入れていません。{d.profit_kind_note} 入出金項目は「設定 → 入出金項目・名称変更」で決めます。</ReportNote>
+          <ReportNote>取り消した入出金は明細に薄く出しますが、合計には入れていません。{d.profit_kind_note} 入出金項目は「店舗設定 → 入出金項目」で決めます。</ReportNote>
         </>
       )}
     </div>

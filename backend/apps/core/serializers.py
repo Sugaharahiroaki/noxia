@@ -31,6 +31,11 @@ class StoreSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "company", "company_name", "created_at"]
 
 
+# セットの開始時刻・時給計算で時刻をそろえる単位（分）。1 = そろえない
+SET_TIME_UNITS = (1, 5, 10, 15)
+WAGE_TIME_UNITS = (1, 5, 10, 15, 30)
+
+
 class StoreSettingsSerializer(serializers.ModelSerializer):
     default_unlimited_course_name = serializers.CharField(source="default_unlimited_course.name", read_only=True, default=None)
     void_pin_set = serializers.SerializerMethodField()
@@ -164,6 +169,15 @@ class StoreSettingsSerializer(serializers.ModelSerializer):
         minutes = attrs.get("entry_minutes_step", getattr(self.instance, "entry_minutes_step", 30))
         if not (5 <= minutes <= 180):
             raise serializers.ValidationError({"entry_minutes_step": "時間の刻みは 5〜180 分で入力してください。"})
+        # 卓の時間・時給計算の単位（60 を割り切れる分だけ。時刻を :00 :05 … にそろえるため）
+        if attrs.get("join_time_mode", "table") not in ("table", "own"):
+            raise serializers.ValidationError({"join_time_mode": "途中合流の時間は table か own を指定してください。"})
+        for key, allowed, label in (("set_time_unit", SET_TIME_UNITS, "セットの開始時刻の単位"), ("wage_time_unit", WAGE_TIME_UNITS, "時給計算の単位")):
+            if attrs.get(key, 1) not in allowed:
+                raise serializers.ValidationError({key: f"{label}は {'・'.join(str(u) for u in allowed)} 分のいずれかを指定してください。"})
+        for key in ("set_time_rounding", "wage_clock_in_rounding", "wage_clock_out_rounding"):
+            if attrs.get(key, "floor") not in ("floor", "ceil"):
+                raise serializers.ValidationError({key: "切り上げ（ceil）か切り捨て（floor）を指定してください。"})
         return attrs
 
 

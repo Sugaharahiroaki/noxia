@@ -1,7 +1,10 @@
 """
 勤務・バックに基づく支払集計（給与の法定控除・割増賃金は未対応。正式な給与計算ではない）。
 
-- 支給対象額 = 時給 × 勤務時間（休憩除く、分単位・円未満切り捨て） + 送り件数 × 送り 1 件の額 + 確定バック
+- 支給対象額 = 時給 × 勤務時間（休憩除く、円未満切り捨て） + 送り件数 × 送り 1 件の額 + 確定バック
+  時給を計算する勤務時間（pay_minutes）は、店舗設定「時給の計算」の単位（分単位・5 分・15 分など）で出勤・退勤の時刻をそろえてから出す
+  （出勤 20:03 → 20:15、退勤 1:10 → 1:00 など。そろえ方は出勤・退勤それぞれ切り上げ／切り捨て）。勤務を登録した時点の設定を Shift に保存して使う。
+  画面に出す勤務時間（shift_minutes）は、記録した時刻のままの分数。
 - 実支払額 = 期間内の EmployeePayment（日払い・前払い・締め支払い）の合計（取消分を除く）
   締め払いの対象期間（period_end）がある支払いは、払った日ではなく period_end の期間に数える
 - 精算済み = 実支払額 + 源泉所得税（預り金）+ その他控除
@@ -21,6 +24,7 @@ from decimal import Decimal
 from django.db.models import Q, Sum
 from django.utils import timezone
 
+from apps.core.business_date import align_to_unit, store_tz
 from apps.core.money import D, ZERO, round_yen
 
 from .models import BackEntry, BackEntryStatus, EmployeePayment, PayStatement, Shift, WageSetting
@@ -50,6 +54,27 @@ def shift_minutes(shift: Shift, now=None) -> int:
     return max(total, 0)
 
 
+def pay_minutes(shift: Shift, now=None, *, tz=None, actual: int | None = None) -> int:
+    """
+    時給を計算する勤務時間（分）。勤務に保存した単位（pay_time_unit）で出勤・退勤の時刻をそろえてから、休憩を引く。
+    単位が 1 分（または未設定 = 以前の勤務）なら、記録した時刻のままの勤務時間（shift_minutes。actual を渡せばそれ）。
+    勤務中は、いまの時刻を退勤と同じそろえ方でそろえる。休憩は記録した分数のまま引く。
+    tz: 店舗の時刻（渡さなければ勤務の店舗から読む）。
+    """
+    unit = int(shift.pay_time_unit or 1)
+    if unit <= 1:
+        return actual if actual is not None else shift_minutes(shift, now)
+    tz = tz or store_tz(shift.store)
+    end = shift.clock_out or now or timezone.now()
+    start_at = align_to_unit(shift.clock_in, unit, shift.pay_in_rounding or "ceil", tz)
+    end_at = align_to_unit(end, unit, shift.pay_out_rounding or "floor", tz)
+    total = int((end_at - start_at).total_seconds() // 60)
+    for b in shift.breaks.all():
+        b_end = b.ended_at or end
+        total -= int((b_end - b.started_at).total_seconds() // 60)
+    return max(total, 0)
+
+
 def shift_wage(shift: Shift, minutes: int) -> tuple[Decimal | None, Decimal]:
     wage = wage_for(shift.employee, shift.store, shift.business_date)
     if wage is None:
@@ -69,20 +94,24 @@ def _wage_lookup(employee, store):
     return lambda on_date: next((w for w in rows if w.effective_from <= on_date), None)
 
 
-def shift_pay(shift: Shift, minutes: int, ws=_UNSET) -> dict:
+def shift_pay(shift: Shift, minutes: int, ws=_UNSET, *, tz=None) -> dict:
     """
     1 回の勤務の報酬（バックを除く）。時給分と送りの分を分けて返す。
       wage: 時給（未設定なら None）、amount: 時給分、send_rate: 送り 1 件の額（0 = なし）、send_count: 送り件数、send_amount: 送りの分
+      pay_minutes: 時給を計算した勤務時間（分）。出勤・退勤の時刻をそろえる店舗では、記録した時刻のままの minutes と違うことがある
     送り件数が入っていても、送り 1 件の額が 0 の人は 0 円（send_count はそのまま返す）。
-    ws: その営業日に有効な時給設定を呼び出し側が渡すとき（_wage_lookup）。渡さなければここで読む。
+    minutes: 記録した時刻のままの勤務時間（shift_minutes）。
+    ws: その営業日に有効な時給設定を呼び出し側が渡すとき（_wage_lookup）。渡さなければここで読む。tz: 店舗の時刻（pay_minutes に渡す）。
     """
     if ws is _UNSET:
         ws = _wage_setting(shift.employee, shift.store, shift.business_date)
     wage = D(ws.hourly_wage) if ws is not None else None
-    amount = round_yen(wage * Decimal(minutes) / Decimal(60), "floor") if wage is not None else ZERO
+    paid = pay_minutes(shift, tz=tz, actual=minutes)
+    amount = round_yen(wage * Decimal(paid) / Decimal(60), "floor") if wage is not None else ZERO
     rate = D(ws.per_send_amount) if ws is not None else ZERO
     count = int(shift.send_count or 0)
-    return {"wage": wage, "amount": amount, "send_rate": rate, "send_count": count, "send_amount": rate * count if rate > 0 else ZERO}
+    return {"wage": wage, "amount": amount, "send_rate": rate, "send_count": count, "send_amount": rate * count if rate > 0 else ZERO,
+            "pay_minutes": paid}
 
 
 def back_total(store, employee, start: date, end: date) -> Decimal:
@@ -182,25 +211,28 @@ def compute_statement(store, employee, start: date, end: date, pay_period=None) 
     shifts = Shift.objects.filter(store=store, employee=employee, business_date__gte=start, business_date__lte=end).prefetch_related("breaks").order_by("clock_in")
     rows = []
     total_minutes = 0
+    total_pay_minutes = 0
     wage_amount = ZERO
     send_count = 0
     send_amount = ZERO
     missing_wage = False
     days = set()
     wage_at = _wage_lookup(employee, store)
+    tz = store_tz(store)
     for s in shifts:
         minutes = shift_minutes(s)
-        p = shift_pay(s, minutes, wage_at(s.business_date))
+        p = shift_pay(s, minutes, wage_at(s.business_date), tz=tz)
         if p["wage"] is None:
             missing_wage = True
         total_minutes += minutes
+        total_pay_minutes += p["pay_minutes"]
         wage_amount += p["amount"]
         send_count += p["send_count"]
         send_amount += p["send_amount"]
         days.add(s.business_date)
         rows.append({
             "shift_id": s.id, "business_date": s.business_date.isoformat(), "clock_in": s.clock_in.isoformat(),
-            "clock_out": s.clock_out.isoformat() if s.clock_out else None, "minutes": minutes,
+            "clock_out": s.clock_out.isoformat() if s.clock_out else None, "minutes": minutes, "pay_minutes": p["pay_minutes"],
             "hourly_wage": str(p["wage"]) if p["wage"] is not None else None, "amount": str(p["amount"]), "open": s.clock_out is None,
             "send_count": p["send_count"], "send_rate": str(p["send_rate"]) if p["send_rate"] > 0 else None, "send_amount": str(p["send_amount"]),
         })
@@ -223,6 +255,8 @@ def compute_statement(store, employee, start: date, end: date, pay_period=None) 
         "monthly": plan["monthly"],
         "daily_fixed_amount": str(plan["daily_fixed"]) if plan["daily_fixed"] is not None else None,
         "worked_minutes": total_minutes,
+        # 時給を計算した勤務時間（出勤・退勤の時刻をそろえる店舗では worked_minutes と違う）
+        "pay_minutes": total_pay_minutes,
         "worked_days": len(days),
         "wage_amount": str(wage_amount),
         "send_count": send_count,
@@ -342,6 +376,7 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
     )
     rows = []
     minutes_total = 0
+    pay_minutes_total = 0
     wage_total = ZERO
     send_count = 0
     send_total = ZERO
@@ -360,12 +395,14 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
         if wage is None:
             missing_wage = True
         minutes_total += minutes
+        pay_minutes_total += p["pay_minutes"]
         wage_total += amount
         send_count += p["send_count"]
         send_total += p["send_amount"]
         rows.append({
             "shift_id": s.id, "clock_in": s.clock_in.isoformat(), "clock_out": s.clock_out.isoformat() if s.clock_out else None,
-            "minutes": minutes, "hourly_wage": (str(wage) if wage is not None else None) if include_rate else None, "amount": str(amount),
+            "minutes": minutes, "pay_minutes": p["pay_minutes"],
+            "hourly_wage": (str(wage) if wage is not None else None) if include_rate else None, "amount": str(amount),
             "send_count": p["send_count"], "send_amount": str(p["send_amount"]),
         })
     backs = BackEntry.objects.filter(store=store, employee=employee, business_date=work_date)
@@ -436,6 +473,7 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
         "open_shift_id": open_shift_id,
         "shifts": rows,
         "worked_minutes": minutes_total,
+        "pay_minutes": pay_minutes_total,
         "wage_amount": str(wage_total),
         "send_count": send_count,
         "send_amount": str(send_total),

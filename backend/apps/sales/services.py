@@ -10,6 +10,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.cash.services import require_open_business_day
+from apps.core.business_date import align_to_unit, store_tz
 from apps.core.exceptions import ApiError
 from apps.core.ids import format_public_id
 from apps.core.models import Store
@@ -46,6 +47,19 @@ def course_amount(st, course_price: Decimal, guest_count: int) -> Decimal:
     if st.price_basis == "per_person":
         return D(course_price) * Decimal(guest_count)
     return D(course_price)
+
+
+def set_start_time(st, store: Store, at):
+    """
+    セットの開始時刻。店舗設定の単位（5 分など）にそろえる（10:32 入店 → 切り上げ 10:35 ／ 切り捨て 10:30）。
+    単位が 1 分（既定）なら入店した時刻のまま。
+    """
+    return align_to_unit(at, st.set_time_unit, st.set_time_rounding, store_tz(store))
+
+
+def table_time_base(visit: Visit) -> CourseEntry | None:
+    """卓の時間のもとになるセット: 会計前の時間制のセットのうち、最初に始まったもの（無ければ None）。"""
+    return visit.course_entries.filter(is_active=True, is_unlimited=False, planned_end_at__isnull=False).order_by("started_at", "id").first()
 
 
 def _employee_in_store(store: Store, employee_id) -> Employee | None:
@@ -94,8 +108,8 @@ def open_visit(store: Store, user, data: dict) -> Visit:
     if not entries_in:
         raise ApiError("validation_error", "コースを1つ以上選択してください。")
     day = require_open_business_day(store)
-    now = timezone.now()
-    opened_at = data.get("opened_at") or now
+    # 入店時刻 = セットの開始時刻（店舗設定で 5 分単位などにそろえる。経過時間もここから数える）
+    opened_at = data.get("opened_at") or set_start_time(st, store, timezone.now())
     primary = _employee_in_store(store, data.get("primary_employee_id"))
     customer = None
     if data.get("customer_id"):
@@ -158,7 +172,8 @@ def _parse_guests(store: Store, st, raw, entries_in: list) -> list[dict]:
     return out
 
 
-def _create_guests(visit: Visit, st, user, guests_in: list[dict], entries: list, *, start_seq: int) -> list:
+def _create_guests(visit: Visit, st, user, guests_in: list[dict], entries: list, *, start_seq: int, joined_at=None) -> list:
+    """joined_at: 途中合流の人が実際に来た時刻（セットの時間を卓に合わせても、来た時刻は残す）。省くとセットの開始時刻。"""
     from .models import VisitGuest
 
     created = []
@@ -168,7 +183,7 @@ def _create_guests(visit: Visit, st, user, guests_in: list[dict], entries: list,
         fee_line = _create_fee_line(visit, st, user, g["designation"], g["employee"]) if g["designation"] else None
         created.append(VisitGuest.objects.create(
             visit=visit, store=visit.store, seq=seq, label=g["label"], course_entry=entry, employee=g["employee"],
-            designation=g["designation"], fee_line=fee_line, joined_at=entry.started_at,
+            designation=g["designation"], fee_line=fee_line, joined_at=joined_at or entry.started_at,
         ))
         seq += 1
     return created
@@ -258,7 +273,11 @@ def _minutes_text(minutes: int | None) -> str:
     return "無制限" if minutes is None else f"{minutes}分"
 
 
-def _add_entry(visit: Visit, st, course, e: dict, user, default_started_at) -> CourseEntry:
+def _add_entry(visit: Visit, st, course, e: dict, user, default_started_at, *, align_to: CourseEntry | None = None, joined_at=None) -> CourseEntry:
+    """
+    align_to: 途中合流で、時間を合わせる先のセット（卓の時間）。時間制のセットなら、開始・終了予定をこのセットと同じにする
+    （11:00 に合流しても、卓が 10:32〜11:32 なら 10:32〜11:32。料金はセット料金のまま）。時間無制限のセットは合わせない。
+    """
     guest_count = int(e.get("guest_count") or 1)
     if guest_count < 1:
         raise ApiError("validation_error", "人数は1以上で入力してください。")
@@ -266,6 +285,9 @@ def _add_entry(visit: Visit, st, course, e: dict, user, default_started_at) -> C
     started_at = e.get("started_at") or default_started_at
     employee = _employee_in_store(visit.store, e.get("employee_id"))
     planned_end = None if minutes is None else started_at + timedelta(minutes=minutes)
+    aligned = align_to is not None and minutes is not None and not e.get("started_at") and align_to.planned_end_at is not None
+    if aligned:
+        started_at, planned_end = align_to.started_at, align_to.planned_end_at
     entry = CourseEntry.objects.create(
         visit=visit, store=visit.store, label=(e.get("label") or "")[:60], guest_count=guest_count, course=course,
         course_name=course.name, course_price=price, extension_price=course.extension_price,
@@ -289,6 +311,10 @@ def _add_entry(visit: Visit, st, course, e: dict, user, default_started_at) -> C
     if minutes != course.duration_minutes:
         changed.append(f"時間 {_minutes_text(course.duration_minutes)} → {_minutes_text(minutes)}")
     note = ("入店時に変更: " + "・".join(changed)) if changed else ""
+    if aligned:
+        hm = lambda d: timezone.localtime(d).strftime("%H:%M")  # noqa: E731
+        joined = f"途中合流 {hm(joined_at)}・" if joined_at else ""
+        note = f"{joined}卓の時間 {hm(started_at)}〜{hm(planned_end)} に合わせた" + (f"／{note}" if note else "")
     CourseEvent.objects.create(course_entry=entry, kind="start", performed_by=user, to_planned_end_at=planned_end, amount=amount, note=note[:200])
     if charge:
         # 1 人 1 行（チャージカットは 1 人分ずつ明細の取消）。セットごと外したときに一緒に取り消せるよう、セットに紐づける
@@ -314,7 +340,10 @@ def add_course_entry(store: Store, user, visit_id, data: dict) -> CourseEntry:
         raise ApiError("validation_error", "この店舗で利用できないコースが指定されました。")
     has_guests = visit.guests.exists()
     guests_in = _parse_guests(store, st, data.get("guests"), [data])
-    entry = _add_entry(visit, st, course, data, user, default_started_at=timezone.now())
+    now = timezone.now()
+    # 店舗設定「途中合流の時間」: 卓の時間に合わせる（既定。最初に入った人の開始〜終了と同じ）か、合流した時刻から数えるか
+    base = table_time_base(visit) if st.join_time_mode == "table" else None
+    entry = _add_entry(visit, st, course, data, user, default_started_at=set_start_time(st, store, now), align_to=base, joined_at=now)
     visit.guest_count = sum(ce.guest_count for ce in visit.course_entries.filter(is_active=True))
     visit.save(update_fields=["guest_count"])
     if has_guests or guests_in:
@@ -322,7 +351,7 @@ def add_course_entry(store: Store, user, visit_id, data: dict) -> CourseEntry:
         if not guests_in:
             guests_in = [{"entry_index": 0, "label": "", "employee": None, "designation": ""} for _ in range(entry.guest_count)]
         last = visit.guests.order_by("-seq").values_list("seq", flat=True).first() or 0
-        _create_guests(visit, st, user, guests_in, [entry], start_seq=last + 1)
+        _create_guests(visit, st, user, guests_in, [entry], start_seq=last + 1, joined_at=now)
     return entry
 
 
@@ -830,6 +859,9 @@ def change_entry_time(store: Store, user, visit_id, entry_id, started_at) -> Cou
     - 時間制: 終了予定を同じ分だけずらす（延長した分はそのまま残る）。
     - 無制限: 開始時刻だけ変える（終了予定は無いまま）。
     - 会計済み・終了済みのセット、会計済み／取消済みの伝票は変更できない。
+    - 店舗設定「途中合流の時間」が卓の時間に合わせる店舗では、同じ時間（開始・終了予定が同じ）のほかのセットも一緒にずらす
+      （卓の時間を直したら、合流した人の時間も同じになるように）。
+    - 開始時刻を 5 分単位などにそろえる店舗では、その単位の分だけ先の時刻（10:32 入店 → 10:35 開始）まで受け付ける。
     """
     from django.utils.dateparse import parse_datetime
 
@@ -847,7 +879,9 @@ def change_entry_time(store: Store, user, visit_id, entry_id, started_at) -> Cou
         new_start = timezone.make_aware(new_start, timezone.get_current_timezone())
     new_start = new_start.replace(second=0, microsecond=0)
     now = timezone.now()
-    if new_start > now:
+    st = store_settings(store)
+    ahead = timedelta(minutes=st.set_time_unit) if st.set_time_unit > 1 else timedelta(0)
+    if new_start > now + ahead:
         raise ApiError("validation_error", "開始時刻に未来の時刻は指定できません。")
     if new_start < now - timedelta(hours=CHANGE_TIME_MAX_BACK_HOURS):
         raise ApiError("validation_error", f"開始時刻は {CHANGE_TIME_MAX_BACK_HOURS} 時間前までの範囲で指定してください。")
@@ -857,12 +891,17 @@ def change_entry_time(store: Store, user, visit_id, entry_id, started_at) -> Cou
     from_end = entry.planned_end_at
     to_end = None if from_end is None else from_end + (new_start - old_start)
     was_first = visit.opened_at == old_start
-    entry.started_at = new_start
-    entry.planned_end_at = to_end
-    entry.save(update_fields=["started_at", "planned_end_at", "updated_at"])
+    targets = [entry]
+    if st.join_time_mode == "table" and from_end is not None:
+        targets += list(CourseEntry.objects.select_for_update().filter(
+            visit=visit, is_active=True, is_unlimited=False, started_at=old_start, planned_end_at=from_end).exclude(id=entry.id))
     fmt = lambda d: timezone.localtime(d).strftime("%H:%M")  # noqa: E731
-    CourseEvent.objects.create(course_entry=entry, kind="change_time", performed_by=user, from_planned_end_at=from_end, to_planned_end_at=to_end,
-                               note=f"開始 {fmt(old_start)} → {fmt(new_start)}")
+    for t in targets:
+        t.started_at = new_start
+        t.planned_end_at = to_end
+        t.save(update_fields=["started_at", "planned_end_at", "updated_at"])
+        CourseEvent.objects.create(course_entry=t, kind="change_time", performed_by=user, from_planned_end_at=from_end, to_planned_end_at=to_end,
+                                   note=f"開始 {fmt(old_start)} → {fmt(new_start)}")
     if was_first:
         # 伝票の経過時間は入店時刻から数えるので、最初のセットの開始を直したら入店時刻もそろえる（営業日は変えない）
         visit.opened_at = new_start

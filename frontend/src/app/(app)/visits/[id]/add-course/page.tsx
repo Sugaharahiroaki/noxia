@@ -8,7 +8,7 @@ import { useToast } from "@/components/Toast";
 import { ErrorBox, Field, PageHeader, SaveStatus, Spinner, type SaveState } from "@/components/ui";
 import { api, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
-import { fmtMinutes, yen } from "@/lib/format";
+import { fmtMinutes, fmtTime, yen } from "@/lib/format";
 import type { Course, Employee, StoreSettings, Visit } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
@@ -31,6 +31,23 @@ export default function AddCoursePage() {
 
   if (visit.loading || courses.loading) return <Spinner />;
 
+  // 合流した人の時間（店舗設定「卓の時間・アラート」）。卓の時間 = いちばん早く始まった、時間のあるセット（サーバーと同じ決まり。決めるのはサーバー）
+  const tableMode = settings.data ? settings.data.join_time_mode !== "own" : null;
+  const base = [...(visit.data?.course_entries ?? [])]
+    .filter((e) => e.is_active && !e.is_unlimited && !!e.planned_end_at)
+    .sort((a, b) => a.started_at.localeCompare(b.started_at) || a.id - b.id)[0];
+  const course = courses.data?.find((c) => c.id === courseId) ?? null;
+  const timeNote =
+    tableMode === null
+      ? null
+      : !tableMode
+        ? "合流した人は、いまの時刻から自分のセットの時間を数えます（卓の人とは別の終了時刻になります）。"
+        : !base
+          ? "この卓には時間のあるセットが無いので、合流した人はいまの時刻から数えます。"
+          : course && course.duration_minutes === null
+            ? "時間無制限のセットは、卓の時間に合わせません。"
+            : `卓の時間（${fmtTime(base.started_at)}〜${fmtTime(base.planned_end_at as string)}）に合わせます。合流した人も ${fmtTime(base.planned_end_at as string)} に終了です（セット料金は 1 人分そのまま）。`;
+
   async function submit() {
     if (!courseId) return;
     setSave({ kind: "saving" });
@@ -47,7 +64,7 @@ export default function AddCoursePage() {
 
   return (
     <div className="max-w-3xl mx-auto space-y-4">
-      <PageHeader title={`伝票 ${fmtId(visit.data?.public_id)} に途中合流・コース追加`} subtitle="合流した人・グループは今の時刻から別のコース・終了予定を持ちます。" />
+      <PageHeader title={`伝票 ${fmtId(visit.data?.public_id)} に途中合流・コース追加`} subtitle="あとから同じ卓に入った人・グループのセットを足します。" />
       <ErrorBox error={visit.error || courses.error} />
       <div className="card space-y-3">
         <Field label="対象の名前（任意）">
@@ -81,6 +98,11 @@ export default function AddCoursePage() {
             ))}
           </div>
         </div>
+        {timeNote && (
+          <p className="rounded-xl px-3 py-2 font-semibold" style={{ background: "var(--color-panel2)", border: "1px solid var(--color-border)" }} data-testid="join-time-note">
+            ⏱ {timeNote}
+          </p>
+        )}
         <Field label="担当（任意）">
           <select className="input" value={emp ?? ""} onChange={(e) => setEmp(e.target.value ? Number(e.target.value) : null)}>
             <option value="">なし</option>

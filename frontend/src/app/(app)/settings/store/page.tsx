@@ -1,531 +1,275 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { TabletPermissionsTab, TabletSettingsTab } from "@/components/TabletSettings";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useRef, useState } from "react";
+import { RequireCaps } from "@/components/common";
+import { DesignationSettings } from "@/components/DesignationSettings";
 import { PrinterSettingsTab } from "@/components/PrinterSettings";
+import { AuditTab } from "@/components/settings/AuditLog";
+import { BacksTab } from "@/components/settings/BackRules";
+import { CashItemsCard, TermsCard } from "@/components/settings/CashItemsTerms";
+import { MASTER_SECTIONS, MasterEditor, type Ctx } from "@/components/settings/MasterEditor";
+import { HUB_GROUPS, HUB_SECTIONS, settingsHref, type HubSection } from "@/components/settings/sections";
+import {
+  BackTimingCard,
+  HOURS_FORM,
+  PANE,
+  PRICING_FORM,
+  PayoutPane,
+  ScrollPane,
+  SettingsFormPane,
+  TABLE_TIME_FORM,
+  UnlimitedPane,
+  VoidPinSection,
+  WAGE_TIME_FORM,
+  WageTimeNotes,
+} from "@/components/settings/SettingsPanes";
+import { TabletPermissionsTab, TabletSettingsTab } from "@/components/TabletSettings";
 import { TerminalSettingsTab } from "@/components/TerminalSettings";
-import { Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Toggle, type SaveState } from "@/components/ui";
-import { api } from "@/lib/api";
-import { fmtDateTime } from "@/lib/format";
+import { useToast } from "@/components/Toast";
+import { ConfirmDialog, Empty, Spinner, type SaveState } from "@/components/ui";
+import { errorMessage } from "@/lib/api";
 import { useSession } from "@/lib/session";
-import type { PayoutDeductionItem, StoreSettings, Table } from "@/lib/types";
+import { useTabletMenu } from "@/lib/tablet";
+import type { Category } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
+/**
+ * 店舗設定（PC もタブレットも同じ 1 画面）: 左＝設定項目（分類ごと・探せる）｜右＝その項目の中身。
+ * 以前の「店舗設定・権限」「時給・バック・料金」「入出金項目・名称変更」「POS 設定」をここにまとめた（古い URL はここへ転送する）。
+ * 卓・セット構成・料金計算・プリンター・指名は、2 か所にあったものを 1 つにした。
+ * 開く項目は URL の ?s=（項目のキー）で決まる。読むのは settings.view、書くのは項目ごとの権限（settings.edit・catalog.edit・backs.rules.edit）。
+ * タブレット用アカウントには、権限の表でチェックした分の項目だけを出す（components/settings/sections.ts の tabletKeys）。
+ */
 export default function StoreSettingsPage() {
+  return (
+    <RequireCaps caps={["settings.view"]}>
+      <Suspense fallback={<Spinner />}>
+        <Hub />
+      </Suspense>
+    </RequireCaps>
+  );
+}
+
+const RELATED: { href: string; label: string; anyCaps: string[] }[] = [
+  { href: "/employees", label: "従業員管理（時給・ログイン）", anyCaps: ["employees.view"] },
+  { href: "/inventory", label: "商品・在庫・棚卸し", anyCaps: ["inventory.view"] },
+  { href: "/accounting/contracts", label: "キャスト契約・税務区分", anyCaps: ["contracts.edit", "tax.view"] },
+  { href: "/accounting/settings", label: "会計設定", anyCaps: ["accounting.settings", "tax.view"] },
+];
+
+function Hub() {
   const { can, store } = useSession();
-  const q = useLoad<StoreSettings>("/api/store/settings");
-  const tables = useLoad<Table[]>("/api/store/tables");
-  const [form, setForm] = useState<StoreSettings | null>(null);
-  const [save, setSave] = useState<SaveState>({ kind: "idle" });
-  const [tab, setTab] = useState<"settings" | "tables" | "terminal" | "printer" | "tablet" | "roles" | "audit">("settings");
-  const canEdit = can("settings.edit");
+  const tabletMenu = useTabletMenu();
+  const router = useRouter();
+  const params = useSearchParams();
+  const toast = useToast();
+  const [q, setQ] = useState("");
+  // 保存していない変更がある項目から移るときは、先に確かめる
+  const dirty = useRef(false);
+  const onDirty = useCallback((d: boolean) => {
+    dirty.current = d;
+  }, []);
+  const [pending, setPending] = useState<string | null>(null);
+  const categories = useLoad<Category[]>("/api/store/categories");
+  const ctx: Ctx = { categories: categories.data ?? [] };
 
-  useEffect(() => {
-    if (q.data && !form) setForm(q.data);
-  }, [q.data, form]);
+  const sections = HUB_SECTIONS.filter((s) => (!s.anyCaps || s.anyCaps.some((c) => can(c))) && (!tabletMenu.tablet || s.tabletKeys.some((k) => tabletMenu.keys.includes(k))));
+  const section = sections.find((s) => s.key === params.get("s")) ?? sections[0];
+  const word = q.trim();
+  const shown = word ? sections.filter((s) => `${s.label} ${s.sub ?? ""} ${s.keywords} ${s.group}`.includes(word)) : sections;
+  const related = RELATED.filter((r) => r.anyCaps.some((c) => can(c)) && tabletMenu.allows(r.href));
 
-  async function submit() {
-    if (!form) return;
-    setSave({ kind: "saving" });
-    try {
-      const d = await api<StoreSettings>("/api/store/settings", { method: "PUT", body: form });
-      setForm(d);
-      q.setData(d);
-      setSave({ kind: "saved" });
-    } catch (e) {
-      setSave({ kind: "error", error: e });
-    }
+  function move(key: string) {
+    dirty.current = false;
+    setPending(null);
+    router.replace(settingsHref(key), { scroll: false });
   }
-
-  const f = form;
-  const set = (patch: Partial<StoreSettings>) => setForm((prev) => (prev ? { ...prev, ...patch } : prev));
-
-  return (
-    <div className="space-y-4">
-      <PageHeader
-        title="店舗設定・権限設定"
-        subtitle={`${store?.company.name} / ${store?.name}。設定は店舗ごとに保持されます。`}
-        actions={
-          <>
-            <SaveStatus state={save} />
-            {(["settings", "tables", "terminal", "printer", "roles", "tablet", "audit"] as const)
-              // タブレット用アカウントの作成・印はパソコンの会社オーナーが行うので、タブレットには出さない（権限の表は見られる）
-              .filter((t) => (t !== "audit" || can("audit.view")) && (t !== "tablet" || !store?.is_tablet))
-              .map((t) => (
-                <button key={t} className={`btn btn-sm ${tab === t ? "btn-primary" : ""}`} onClick={() => setTab(t)}>
-                  {{ settings: "営業ルール", tables: "卓", terminal: "カード端末", printer: "プリンター", roles: "権限", tablet: "タブレット", audit: "操作履歴" }[t]}
-                </button>
-              ))}
-          </>
-        }
-      />
-      <ErrorBox error={q.error} onRetry={() => q.reload(false)} />
-      {tab === "settings" && (!f ? (
-        <Spinner />
-      ) : (
-        <div className="space-y-4">
-          {f.settings_note && (
-            <div className="card-2" style={{ borderColor: "var(--color-warn)" }}>
-              <div className="font-semibold">設定メモ</div>
-              <div className="text-sm whitespace-pre-wrap">{f.settings_note}</div>
-            </div>
-          )}
-          <section className="card space-y-3">
-            <h2 className="font-bold">営業日・アラーム・会計</h2>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <Field label="営業日の切替時刻" hint="この時刻より前は前日の営業分として集計します（深夜0時をまたいでも同じ営業日）">
-                <input type="time" className="input" value={f.business_day_switch_time.slice(0, 5)} onChange={(e) => set({ business_day_switch_time: e.target.value })} disabled={!canEdit} />
-              </Field>
-              <Field label="終了時間アラーム">
-                <select className="input" value={f.alarm_mode} onChange={(e) => set({ alarm_mode: e.target.value as StoreSettings["alarm_mode"] })} disabled={!canEdit}>
-                  <option value="both">10分前と5分前の両方</option>
-                  <option value="10">10分前のみ</option>
-                  <option value="5">5分前のみ</option>
-                </select>
-              </Field>
-              <Field label="既定の釣銭準備金（円）">
-                <input className="input" inputMode="numeric" value={f.default_opening_float} onChange={(e) => set({ default_opening_float: e.target.value })} disabled={!canEdit} />
-              </Field>
-              <Toggle checked={f.receivable_allowed} onChange={(v) => set({ receivable_allowed: v })} label="ツケ・未収を許可する" />
-            </div>
-          </section>
-          <section className="card space-y-3">
-            <h2 className="font-bold">料金の単位・税</h2>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <Field label="コース料金の単位">
-                <select className="input" value={f.price_basis} onChange={(e) => set({ price_basis: e.target.value as StoreSettings["price_basis"] })} disabled={!canEdit}>
-                  <option value="per_person">1人単位（人数分）</option>
-                  <option value="per_group">1組単位</option>
-                </select>
-              </Field>
-              <Toggle checked={f.prices_include_tax} onChange={(v) => set({ prices_include_tax: v })} label="価格は税込（内税）" />
-              <Field label="標準税率（%）">
-                <input className="input" inputMode="decimal" value={f.default_tax_rate} onChange={(e) => set({ default_tax_rate: e.target.value })} disabled={!canEdit} />
-              </Field>
-            </div>
-          </section>
-          <section className="card space-y-3">
-            <h2 className="font-bold">サービス料</h2>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <Toggle checked={f.service_charge_enabled} onChange={(v) => set({ service_charge_enabled: v })} label="サービス料を加算する" />
-              <Field label="料率（%・標準）" hint="支払方法を選ぶ前の金額（ホール・卓詳細）とバックの計算に使います。下の支払方法別が空欄のときもこの料率です。">
-                <input className="input" inputMode="decimal" value={f.service_charge_rate} onChange={(e) => set({ service_charge_rate: e.target.value })} disabled={!canEdit} />
-              </Field>
-              {(
-                [
-                  ["service_charge_rate_cash", "現金で払うときの料率（%）", ""],
-                  ["service_charge_rate_card", "カードで払うときの料率（%）", "現金＋カードもこの料率です。"],
-                  ["service_charge_rate_receivable", "ツケのときの料率（%）", ""],
-                ] as const
-              ).map(([key, label, hint]) => (
-                <Field key={key} label={label} hint={hint || undefined}>
-                  <input
-                    className="input"
-                    inputMode="decimal"
-                    value={f[key] ?? ""}
-                    placeholder="空欄 = 標準の料率"
-                    onChange={(e) => set({ [key]: e.target.value.trim() === "" ? null : e.target.value })}
-                    disabled={!canEdit}
-                  />
-                </Field>
-              ))}
-              <Field label="計算対象">
-                <select className="input" value={f.service_charge_target} onChange={(e) => set({ service_charge_target: e.target.value })} disabled={!canEdit}>
-                  <option value="all">全明細</option>
-                  <option value="course_only">セット・延長・コース変更のみ</option>
-                  <option value="products_only">商品のみ</option>
-                </select>
-              </Field>
-              <Field label="計算順序（外税のときに影響）">
-                <select className="input" value={f.service_charge_order} onChange={(e) => set({ service_charge_order: e.target.value })} disabled={!canEdit}>
-                  <option value="before_tax">税抜金額にかけ、サービス料にも消費税をかける</option>
-                  <option value="after_tax">税込金額にかけ、サービス料には消費税をかけない</option>
-                </select>
-              </Field>
-              <Toggle checked={f.service_charge_after_discount} onChange={(v) => set({ service_charge_after_discount: v })} label="値引き後の金額にかける" />
-            </div>
-          </section>
-          <section className="card space-y-3">
-            <h2 className="font-bold">カード払いの手数料</h2>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <Field
-                label="カード払いの手数料（%）"
-                hint="TAX・サービス料込みの請求額に上乗せします（例: 12,000円 → 10% で 13,200円）。現金＋カードはカードで払う分だけ。会計画面の「手数料を外す」で会計ごとに外せます。0 = 手数料なし。"
-              >
-                <input
-                  className="input"
-                  inputMode="decimal"
-                  value={f.card_fee_rate ?? "0"}
-                  onChange={(e) => set({ card_fee_rate: e.target.value.trim() === "" ? "0" : e.target.value })}
-                  disabled={!canEdit}
-                  data-testid="card-fee-rate"
-                />
-              </Field>
-            </div>
-          </section>
-          <section className="card space-y-3">
-            <h2 className="font-bold">端数処理</h2>
-            <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-              それぞれ「何円単位で」「切り捨て・切り上げ・四捨五入」するかを決めます。1円単位は 1円未満の端数の処理です（合計の 1円単位は丸めない）。
-            </p>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <Field label="消費税の端数">
-                <div className="flex gap-2">
-                  <RoundingUnitSelect value={f.tax_rounding_unit} onChange={(v) => set({ tax_rounding_unit: v })} disabled={!canEdit} />
-                  <RoundingSelect value={f.tax_rounding} onChange={(v) => set({ tax_rounding: v })} disabled={!canEdit} />
-                </div>
-              </Field>
-              <Field label="サービス料の端数">
-                <div className="flex gap-2">
-                  <RoundingUnitSelect value={f.service_charge_rounding_unit} onChange={(v) => set({ service_charge_rounding_unit: v })} disabled={!canEdit} />
-                  <RoundingSelect value={f.service_charge_rounding} onChange={(v) => set({ service_charge_rounding: v })} disabled={!canEdit} />
-                </div>
-              </Field>
-              <Field label="合計の丸め（単位・丸め方）">
-                <div className="flex gap-2">
-                  <RoundingUnitSelect value={f.total_rounding_unit} onChange={(v) => set({ total_rounding_unit: v })} disabled={!canEdit} />
-                  <RoundingSelect value={f.total_rounding_mode} onChange={(v) => set({ total_rounding_mode: v })} disabled={!canEdit} />
-                </div>
-              </Field>
-            </div>
-          </section>
-          <section className="card space-y-3">
-            <h2 className="font-bold">バック</h2>
-            <Field label="バック確定の既定タイミング（個別ルールで上書き可）">
-              <select className="input" value={f.default_back_confirm_timing} onChange={(e) => set({ default_back_confirm_timing: e.target.value })} disabled={!canEdit}>
-                <option value="order">注文時</option>
-                <option value="checkout">会計確定時</option>
-                <option value="payment">入金完了時（未収回収まで未確定）</option>
-              </select>
-            </Field>
-          </section>
-          <PayoutSection f={f} set={set} canEdit={canEdit} canDecideTax={can("tax.decide")} />
-          <VoidPinSection isSet={!!f.void_pin_set} tabletLogged={!!f.tablet_void_logged} onChanged={(v) => { set({ void_pin_set: v }); q.setData({ ...(q.data as StoreSettings), void_pin_set: v }); }} />
-          <section className="card space-y-3">
-            <Field label="設定メモ（仮設定の明示など）">
-              <textarea className="input" value={f.settings_note} onChange={(e) => set({ settings_note: e.target.value })} disabled={!canEdit} />
-            </Field>
-          </section>
-          <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-            コース料金・無制限変更料金・指名/同伴料・バック設定は「時給・バック・料金」で設定します。
-          </p>
-          {canEdit && (
-            <button className="btn btn-primary btn-lg" onClick={submit} disabled={save.kind === "saving"}>
-              設定を保存
-            </button>
-          )}
-        </div>
-      ))}
-
-      {tab === "tables" && <TablesTab tables={tables} canEdit={can("catalog.edit")} setSave={setSave} />}
-
-      {tab === "terminal" && <TerminalSettingsTab />}
-      {tab === "printer" && <PrinterSettingsTab />}
-
-      {tab === "tablet" && !store?.is_tablet && <TabletSettingsTab />}
-      {tab === "roles" && <TabletPermissionsTab />}
-
-      {tab === "audit" && can("audit.view") && <AuditTab />}
-    </div>
-  );
-}
-
-/** 会計取消の 4 桁の暗証番号。店舗タブレットは店長の共有アカウントなので、設定・変更はオーナーだけ */
-function VoidPinSection({ isSet, tabletLogged, onChanged }: { isSet: boolean; tabletLogged: boolean; onChanged: (v: boolean) => void }) {
-  const { store } = useSession();
-  const isOwner = !!store && ["owner", "admin", "operator"].includes(store.role);
-  const [pin, setPin] = useState("");
-  const [pin2, setPin2] = useState("");
-  const [err, setErr] = useState<unknown>(null);
-  const [msg, setMsg] = useState("");
-  const [busy, setBusy] = useState(false);
-  async function put(value: string) {
-    setBusy(true);
-    setErr(null);
-    setMsg("");
-    try {
-      const r = await api<{ void_pin_set: boolean }>("/api/store/void-pin", { method: "PUT", body: { pin: value } });
-      onChanged(r.void_pin_set);
-      setMsg(r.void_pin_set ? "暗証番号を設定しました" : "暗証番号を解除しました");
-      setPin("");
-      setPin2("");
-    } catch (e) {
-      setErr(e);
-    } finally {
-      setBusy(false);
-    }
+  function go(key: string) {
+    if (key === section?.key) return;
+    if (dirty.current) setPending(key);
+    else move(key);
   }
-  const ok = /^\d{4}$/.test(pin) && pin === pin2;
-  return (
-    <section className="card space-y-3">
-      <h2 className="font-bold">会計の取消（暗証番号）</h2>
-      <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-        「売上・会計履歴」で会計を取り消すときに入れる 4 桁の番号です。取消は理由を聞かず、会計の記録ごと消して伝票を会計前に戻します。
-        {tabletLogged
-          ? "PC からの取消は操作履歴にも削除履歴にも残しません。タブレットからの取消は操作履歴と削除履歴に残ります（卓からの取消も残ります）。"
-          : "この取消は操作履歴にも削除履歴にも残しません（卓からの取消は残ります）。"}
-        5 回続けて間違えると 10 分間取消できなくなります。番号が未設定の間は取消できません。
-      </p>
-      <div className="card-2">状態: {isSet ? "設定済み" : "未設定（取消できません）"}</div>
-      {isOwner ? (
-        <div className="flex flex-wrap items-end gap-3">
-          <Field label={isSet ? "新しい暗証番号（4 桁）" : "暗証番号（4 桁）"}>
-            <input className="input num" style={{ maxWidth: 140 }} type="password" inputMode="numeric" autoComplete="new-password" maxLength={4} value={pin} onChange={(e) => setPin(e.target.value.replace(/[^0-9]/g, ""))} />
-          </Field>
-          <Field label="確認のためもう一度">
-            <input className="input num" style={{ maxWidth: 140 }} type="password" inputMode="numeric" autoComplete="new-password" maxLength={4} value={pin2} onChange={(e) => setPin2(e.target.value.replace(/[^0-9]/g, ""))} />
-          </Field>
-          <button className="btn btn-primary" disabled={busy || !ok} onClick={() => put(pin)}>
-            {isSet ? "変更する" : "設定する"}
-          </button>
-          {isSet && (
-            <button className="btn btn-ghost" disabled={busy} onClick={() => put("")}>
-              解除する
-            </button>
-          )}
-        </div>
-      ) : (
-        <p className="text-sm">設定・変更はオーナーだけができます。</p>
-      )}
-      {pin2.length === 4 && pin !== pin2 && <p className="text-sm" style={{ color: "var(--color-danger)" }}>2 つの番号が一致しません。</p>}
-      {msg && <p className="text-sm font-semibold">{msg}</p>}
-      <ErrorBox error={err} />
-    </section>
+  // 部品が自分で保存するもの（バック設定など）の結果は、通知で知らせる
+  const setSave = useCallback(
+    (s: SaveState) => {
+      if (s.kind === "saved") toast.show({ message: s.label ?? "保存しました" });
+      if (s.kind === "error") toast.show({ message: errorMessage(s.error), tone: "error" });
+    },
+    [toast],
   );
-}
 
-/** 日払い（お渡し）: 源泉所得税を差し引くか、お渡しのときにチェックして引く控除（備品代など） */
-function PayoutSection({ f, set, canEdit, canDecideTax }: { f: StoreSettings; set: (patch: Partial<StoreSettings>) => void; canEdit: boolean; canDecideTax: boolean }) {
-  const items = f.payout_deductions;
-  const update = (i: number, patch: Partial<PayoutDeductionItem>) => set({ payout_deductions: items.map((x, j) => (j === i ? { ...x, ...patch } : x)) });
+  if (!section) return <Empty>このアカウントで開ける設定はありません。</Empty>;
+  const bar = can("floor.operate") ? "var(--pos-bar-h)" : "var(--app-bar-h)";
+
   return (
-    <section className="card space-y-3">
-      <h2 className="font-bold">日払い（お渡し）</h2>
-      {canDecideTax ? (
-        <Toggle checked={f.withholding_enabled} onChange={(v) => set({ withholding_enabled: v })} label="源泉所得税を差し引く" />
-      ) : (
-        <div className="card-2">源泉所得税: {f.withholding_enabled ? "差し引く" : "差し引かない"}（変更は経営者のみ）</div>
-      )}
-      <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-        オフの間は、お渡しのときに源泉所得税を計算・差し引きせず、報酬をそのまま渡します（税務区分の確認待ちの表示も出ません）。オンにすると、それ以降のお渡しから「キャスト契約・税務区分」の設定に従って差し引きます。
-      </p>
-      {canEdit ? (
-        <Toggle checked={f.daily_pay_custom} onChange={(v) => set({ daily_pay_custom: v })} label="日払いの額を、その日に決める（残りは月末に締めて翌月に渡す）" />
-      ) : (
-        <div className="card-2">日払いの額: {f.daily_pay_custom ? "その日に決める（残りは月末締め）" : "その日の全額を渡す"}</div>
-      )}
-      <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-        オフ（これまでどおり）は、退勤した人にその日の報酬の全額を渡します。オンにすると、「給与・支払い」の「本日のお渡し」で、その日に渡す額を入れて渡します。
-        渡さない日があってもかまいません（お渡し待ち・レジ締めの「未渡し」に出ません）。渡せるのは今月の残り（報酬の累計 − 渡した額）までで、数日分をまとめて渡すこともできます。
-        月末の残りは、翌月に「支払集計・締め払い」で期間を「先月」にして渡します。キャスト契約で「月払い」「日払い＋締め払い（1日の額を決める）」にしている人は、契約のままです。
-      </p>
-      <div className="flex items-center gap-2 pt-2">
-        <h3 className="font-semibold">お渡しのときに引く控除</h3>
-        {canEdit && items.length < 10 && (
-          <button className="btn btn-sm ml-auto" onClick={() => set({ payout_deductions: [...items, { code: "", label: "", percent: "", default_on: false }] })}>
-            ＋ 控除を追加
-          </button>
+    <div className="flex flex-col gap-2" style={{ height: `calc(100dvh - ${bar} - 34px)`, minHeight: 420 }}>
+      <div className="flex items-center gap-3">
+        <h1 className="text-2xl font-bold whitespace-nowrap">店舗設定</h1>
+        <span className="text-sm min-w-0" style={{ color: "var(--color-muted)" }}>
+          {store?.name}。設定はここにまとめてあります。変更は次の新しい伝票・注文から反映され、確定済みの明細の単価やバックは変わりません。
+        </span>
+        {can("floor.operate") && tabletMenu.allows("/floor") && (
+          <Link href="/floor" className="btn btn-sm ml-auto whitespace-nowrap">
+            ← ホールへ
+          </Link>
         )}
       </div>
-      <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-        備品代・厚生費など、報酬（時給×勤務時間＋送り＋バック）に対する割合で引く項目です。日払いはその日の報酬、月払いの人の締め払いは期間の報酬にかかります。
-        お渡し・締め払いの画面にチェック欄が出て、チェックを入れたときだけ引きます。「最初からチェック」にすると、チェックが入った状態で表示します（外せます）。
-      </p>
-      {items.length === 0 && <p style={{ color: "var(--color-muted)" }}>控除の項目はありません。</p>}
-      {items.map((d, i) => (
-        <div key={d.code || `new-${i}`} className="grid grid-cols-1 md:grid-cols-[2fr_1fr_1.5fr_auto] gap-2 items-end">
-          <Field label="名目">
-            <input className="input" placeholder="備品代" maxLength={20} value={d.label} onChange={(e) => update(i, { label: e.target.value })} disabled={!canEdit} />
-          </Field>
-          <Field label="割合（%）">
-            <input
-              className="input num"
-              inputMode="decimal"
-              placeholder="10"
-              value={d.percent}
-              onChange={(e) => update(i, { percent: e.target.value.replace(/[^0-9.]/g, "") })}
-              disabled={!canEdit}
-            />
-          </Field>
-          <Toggle checked={d.default_on} onChange={(v) => canEdit && update(i, { default_on: v })} label="最初からチェック" />
-          {canEdit && (
-            <button className="btn btn-sm btn-ghost" onClick={() => set({ payout_deductions: items.filter((_, j) => j !== i) })}>
-              削除
-            </button>
-          )}
-        </div>
-      ))}
-    </section>
-  );
-}
-
-/** 端数を何円単位で処理するか（サーバーが受け付けるのは 1 / 10 / 100 / 1000） */
-function RoundingUnitSelect({ value, onChange, disabled }: { value: number; onChange: (v: number) => void; disabled?: boolean }) {
-  return (
-    <select className="input" value={value} onChange={(e) => onChange(Number(e.target.value))} disabled={disabled} aria-label="何円単位で">
-      {[1, 10, 100, 1000].map((u) => (
-        <option key={u} value={u}>
-          {u}円単位
-        </option>
-      ))}
-    </select>
-  );
-}
-
-function RoundingSelect({ value, onChange, disabled }: { value: string; onChange: (v: string) => void; disabled?: boolean }) {
-  return (
-    <select className="input" value={value} onChange={(e) => onChange(e.target.value)} disabled={disabled}>
-      <option value="floor">切り捨て</option>
-      <option value="ceil">切り上げ</option>
-      <option value="half_up">四捨五入</option>
-    </select>
-  );
-}
-
-function TablesTab({ tables, canEdit, setSave }: { tables: ReturnType<typeof useLoad<Table[]>>; canEdit: boolean; setSave: (s: SaveState) => void }) {
-  const [editing, setEditing] = useState<Table | "new" | null>(null);
-  const [name, setName] = useState("");
-  const [capacity, setCapacity] = useState("4");
-  const [sort, setSort] = useState("0");
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<unknown>(null);
-  function open(t: Table | "new") {
-    setEditing(t);
-    setName(t === "new" ? "" : t.name);
-    setCapacity(t === "new" ? "4" : String(t.capacity));
-    setSort(t === "new" ? String((tables.data?.length ?? 0) + 1) : String(t.sort_order));
-  }
-  return (
-    <div className="card space-y-2">
-      <div className="flex items-center justify-between">
-        <h2 className="font-bold">卓</h2>
-        {canEdit && (
-          <button className="btn btn-sm btn-primary" onClick={() => open("new")}>
-            ＋ 卓を追加
-          </button>
-        )}
-      </div>
-      <ErrorBox error={tables.error || err} />
-      {tables.data?.length === 0 && <Empty>卓がありません</Empty>}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-        {tables.data?.map((t) => (
-          <button key={t.id} className="btn justify-between" onClick={() => canEdit && open(t)} style={{ opacity: t.is_active ? 1 : 0.5 }}>
-            <span>
-              {t.name} <span className="text-xs opacity-70">定員{t.capacity}</span>
-            </span>
-            {!t.is_active && <span className="badge">停止</span>}
-          </button>
-        ))}
-      </div>
-      {editing && (
-        <Modal
-          title={editing === "new" ? "卓を追加" : `${editing.name} を編集`}
-          onClose={() => setEditing(null)}
-          footer={
-            <>
-              {editing !== "new" && editing.is_active && (
-                <button
-                  className="btn btn-danger"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      await api(`/api/store/tables/${editing.id}`, { method: "DELETE" });
-                      setEditing(null);
-                      await tables.reload();
-                    } catch (e) {
-                      setErr(e);
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  停止
-                </button>
-              )}
-              <button className="btn" onClick={() => setEditing(null)}>
-                キャンセル
-              </button>
-              <button
-                className="btn btn-primary"
-                disabled={busy || !name}
-                onClick={async () => {
-                  setBusy(true);
-                  setSave({ kind: "saving" });
-                  try {
-                    const body = { name, capacity: Number(capacity), sort_order: Number(sort), is_active: true };
-                    if (editing === "new") await api("/api/store/tables", { method: "POST", body });
-                    else await api(`/api/store/tables/${editing.id}`, { method: "PATCH", body });
-                    setSave({ kind: "saved" });
-                    setEditing(null);
-                    await tables.reload();
-                  } catch (e) {
-                    setErr(e);
-                    setSave({ kind: "error", error: e });
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                保存
-              </button>
-            </>
-          }
-        >
-          <div className="space-y-3">
-            <Field label="卓名">
-              <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
-            </Field>
-            <Field label="定員">
-              <input className="input" inputMode="numeric" value={capacity} onChange={(e) => setCapacity(e.target.value.replace(/[^\d]/g, ""))} />
-            </Field>
-            <Field label="表示順">
-              <input className="input" inputMode="numeric" value={sort} onChange={(e) => setSort(e.target.value.replace(/[^\d]/g, ""))} />
-            </Field>
+      <div className="grid gap-2 flex-1 min-h-0" style={{ gridTemplateColumns: "236px minmax(0, 1fr)" }}>
+        <nav className="flex flex-col min-h-0" style={PANE} aria-label="設定項目">
+          <h2 className="pos-bar px-3 py-1.5 font-bold text-base rounded-t-[12px]">設定項目</h2>
+          <div className="p-1.5 pb-0">
+            <input className="input" style={{ minHeight: 44 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="設定を探す" aria-label="設定を探す" type="search" />
           </div>
-        </Modal>
+          <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
+            {shown.length === 0 && <Empty>「{word}」に合う設定は見つかりません。</Empty>}
+            {HUB_GROUPS.map((g) => {
+              const items = shown.filter((s) => s.group === g);
+              if (!items.length) return null;
+              return (
+                <div key={g} role="group" aria-label={g} className="space-y-1">
+                  <div className="text-xs font-bold px-1 pt-2" style={{ color: "var(--color-muted)" }}>
+                    {g}
+                  </div>
+                  {items.map((s) => (
+                    <NavButton key={s.key} section={s} on={s.key === section.key} onClick={() => go(s.key)} />
+                  ))}
+                </div>
+              );
+            })}
+            {!word && related.length > 0 && (
+              <div className="space-y-1 pt-2">
+                <div className="text-xs font-bold px-1" style={{ color: "var(--color-muted)" }}>
+                  関連する画面
+                </div>
+                {related.map((r) => (
+                  <Link key={r.href} href={r.href} className="btn btn-sm w-full" style={{ justifyContent: "flex-start" }}>
+                    {r.label} →
+                  </Link>
+                ))}
+              </div>
+            )}
+          </div>
+        </nav>
+        <SectionBody key={section.key} section={section} ctx={ctx} onCategoriesChanged={() => categories.reload()} onDirty={onDirty} setSave={setSave} />
+      </div>
+      {pending && (
+        <ConfirmDialog title="保存していない変更があります" confirmLabel="保存せずに移る" danger onCancel={() => setPending(null)} onConfirm={() => move(pending)}>
+          <p>
+            「{section.label}」で入れた変更は、まだ保存していません。保存するときは「キャンセル」で戻って「決定」を押してください。
+          </p>
+        </ConfirmDialog>
       )}
     </div>
   );
 }
 
-type AuditRow = {
-  id: number; user_name: string; action: string; action_label: string; target_type: string; target_label: string; target_id: string;
-  changes: Record<string, unknown>; summary: string; created_at: string;
-};
-
-function AuditTab() {
-  const q = useLoad<AuditRow[]>("/api/audit/logs");
-  if (q.loading) return <Spinner />;
+function NavButton({ section, on, onClick }: { section: HubSection; on: boolean; onClick: () => void }) {
   return (
-    <div className="card scroll-x">
-      <ErrorBox error={q.error} />
-      <table className="table">
-        <thead>
-          <tr>
-            <th>日時</th>
-            <th>ユーザー</th>
-            <th>操作</th>
-            <th>対象</th>
-            <th>内容</th>
-          </tr>
-        </thead>
-        <tbody>
-          {q.data?.map((r) => (
-            <tr key={r.id}>
-              <td className="whitespace-nowrap">{fmtDateTime(r.created_at)}</td>
-              <td className="whitespace-nowrap">{r.user_name}</td>
-              <td className="whitespace-nowrap" title={r.action}>
-                {r.action_label || r.action}
-              </td>
-              <td className="whitespace-nowrap">{r.target_type ? `${r.target_label || r.target_type} #${r.target_id}` : "--"}</td>
-              <td className="text-sm" style={{ color: "var(--color-muted)" }} title={JSON.stringify(r.changes)}>
-                {r.summary || "--"}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+    <button
+      className={`w-full rounded-xl px-2 py-1 text-left ${on ? "pos-selected" : ""}`}
+      style={{ minHeight: 46, ...(on ? {} : { background: "var(--color-panel2)", border: "1px solid var(--color-border)" }) }}
+      onClick={onClick}
+      aria-current={on ? "page" : undefined}
+    >
+      <span className="block font-bold leading-tight">{section.label}</span>
+      {section.sub && (
+        <span className="block text-xs leading-tight truncate" style={{ opacity: 0.75 }}>
+          {section.sub}
+        </span>
+      )}
+    </button>
   );
+}
+
+function SectionBody({
+  section,
+  ctx,
+  onCategoriesChanged,
+  onDirty,
+  setSave,
+}: {
+  section: HubSection;
+  ctx: Ctx;
+  onCategoriesChanged: () => void;
+  onDirty: (dirty: boolean) => void;
+  setSave: (s: SaveState) => void;
+}) {
+  const { can } = useSession();
+  const master = MASTER_SECTIONS.find((m) => m.key === section.key);
+  if (master) return <MasterEditor section={master} ctx={ctx} onCategoriesChanged={onCategoriesChanged} pane={PANE} />;
+  switch (section.key) {
+    case "hours":
+      return <SettingsFormPane def={HOURS_FORM} onDirty={onDirty} />;
+    case "table-time":
+      return <SettingsFormPane def={TABLE_TIME_FORM} onDirty={onDirty} />;
+    case "pricing":
+      return <SettingsFormPane def={PRICING_FORM} onDirty={onDirty} />;
+    case "void-pin":
+      return (
+        <ScrollPane label="会計の取消">
+          <VoidPinSection />
+        </ScrollPane>
+      );
+    case "fees":
+      return <DesignationSettings variant="pane" title="呼び・同伴・指名（料金・バック）" />;
+    case "unlimited":
+      return <UnlimitedPane onDirty={onDirty} />;
+    case "wage-time":
+      return <SettingsFormPane def={WAGE_TIME_FORM} onDirty={onDirty} after={<WageTimeNotes />} />;
+    case "payout":
+      return <PayoutPane onDirty={onDirty} />;
+    case "backs":
+      return (
+        <ScrollPane label="バック設定">
+          <BackTimingCard onDirty={onDirty} />
+          {can("backs.rules.view") ? <BacksTab canEdit={can("backs.rules.edit")} setSave={setSave} /> : <Empty>バックのルールを見る権限がありません。</Empty>}
+        </ScrollPane>
+      );
+    case "cash-items":
+      return (
+        <ScrollPane label="入出金項目の設定">
+          <CashItemsCard />
+        </ScrollPane>
+      );
+    case "terms":
+      return (
+        <ScrollPane label="名称変更の設定">
+          <TermsCard />
+        </ScrollPane>
+      );
+    case "printer":
+      return (
+        <ScrollPane label="プリンターの設定">
+          <PrinterSettingsTab />
+        </ScrollPane>
+      );
+    case "terminal":
+      return (
+        <ScrollPane label="カード端末の設定">
+          <TerminalSettingsTab />
+        </ScrollPane>
+      );
+    case "roles":
+      return (
+        <ScrollPane label="権限の表">
+          <TabletPermissionsTab />
+        </ScrollPane>
+      );
+    case "tablet":
+      return (
+        <ScrollPane label="タブレット用アカウント">
+          <TabletSettingsTab />
+        </ScrollPane>
+      );
+    case "audit":
+      return (
+        <ScrollPane label="操作履歴の一覧">
+          <AuditTab />
+        </ScrollPane>
+      );
+    default:
+      return <Empty>この項目は開けません。</Empty>;
+  }
 }

@@ -18,7 +18,7 @@ import { useLoad } from "@/lib/useLoad";
  * - 使う・料金は店舗設定（settings.edit）、名前は名称変更（同じく settings.edit）、バックは店舗共通のバックルール（backs.rules.edit。見るのは backs.rules.view）。
  * - バックの中身は /api/staff/designation-backs（サーバーが BackRule の店舗共通ルールに保存する。キャスト個人別のルールの % はそのまま）。
  * - 金額の計算はしない（入力をそのまま送り、計算はサーバー）。
- * PC の「時給・バック・料金」とタブレットの「POS 設定」の両方で使う。
+ * 「店舗設定 → 呼び・同伴・指名」で使う（PC もタブレットも同じ画面）。
  */
 
 type Kind = "yobi" | "douhan" | "nomination" | "jounai" | "seat_move" | "catch";
@@ -402,7 +402,7 @@ export function DesignationSettings({ variant, title = "指名・同伴（呼び
                     </>
                   ) : (
                     <div className="text-sm self-center" style={{ gridColumn: "span 4", color: "var(--color-muted)" }}>
-                      キャストのバックはオーナーが「時給・バック・料金」で設定します。
+                      キャストのバックはオーナーが「店舗設定 → 呼び・同伴・指名」で設定します。
                     </div>
                   )}
                 </div>

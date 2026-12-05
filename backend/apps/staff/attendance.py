@@ -20,8 +20,9 @@ from apps.core.exceptions import ApiError
 from .models import Employee, EmployeeRole, EmployeeStoreAssignment, Shift
 from .payroll import send_rate_for, shift_minutes
 
-# 少し先の時刻（5 分刻みで切り上げて選んだ、端末の時計が少し進んでいる）は受け付ける
-FUTURE_TOLERANCE = timedelta(minutes=10)
+# いまより先の時刻も受け付ける（閉店の見込みの時刻で先に退勤にして、お渡し・レジ締めを済ませる、など）。
+# 選び間違い（日付の選び違いなど）を止めるため、いまからこの時間より先は断る
+FUTURE_LIMIT = timedelta(hours=24)
 ROLE_ORDER = {"cast": 0, "staff": 1, "manager": 2, "owner": 3}
 _TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
@@ -57,6 +58,7 @@ def resolve_times(store, day: date, in_time: time, out_time: time | None, *, kee
     """
     日付 ＋ 出勤・退勤の時:分 から実際の日時を決める。
     keep_in / keep_out: いまの記録。時:分が同じなら秒まで元のまま残す（退勤だけ直したときに出勤を動かさない）。
+    いまより先の時刻でもよい（見込みの退勤）。24 時間より先だけ断る。
     """
     tz = store_tz(store)
     clock_in = resolve_at(store, day, in_time)
@@ -72,11 +74,11 @@ def resolve_times(store, day: date, in_time: time, out_time: time | None, *, kee
             clock_out += timedelta(days=1)
         if keep_out is not None and hm(keep_out, tz) == out_time.strftime("%H:%M") and abs(keep_out - clock_out) < timedelta(minutes=1):
             clock_out = keep_out
-    limit = timezone.now() + FUTURE_TOLERANCE
+    limit = timezone.now() + FUTURE_LIMIT
     if clock_in > limit:
-        raise ApiError("validation_error", "出勤の時刻がまだ来ていません。日付と時刻を確かめてください。")
+        raise ApiError("validation_error", "出勤の時刻が 24 時間より先です。日付と時刻を確かめてください。")
     if clock_out is not None and clock_out > limit:
-        raise ApiError("validation_error", "退勤の時刻がまだ来ていません。まだ勤務中なら「勤務中」を選んでください。")
+        raise ApiError("validation_error", "退勤の時刻が 24 時間より先です。日付と時刻を確かめてください。")
     return clock_in, clock_out
 
 

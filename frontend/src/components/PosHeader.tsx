@@ -10,11 +10,12 @@ import type { Employee, FloorState } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 import { useNow } from "@/lib/useServerClock";
 import { ReceiptCameraButton } from "./ReceiptCameraButton";
+import { SETTINGS_HREF } from "./settings/sections";
 import { isOnShift, SHIFT_LABEL } from "./ShiftGuard";
 import { Empty, ErrorBox, Modal, Spinner } from "./ui";
 
-/** POS の設定画面の場所（ヘッダーの「設定」） */
-export const POS_SETTINGS_HREF = "/settings/pos";
+/** 設定画面の場所（ヘッダーの「設定」）。店舗設定 1 画面 */
+export const POS_SETTINGS_HREF = SETTINGS_HREF;
 
 const WEEK = ["日", "月", "火", "水", "木", "金", "土"];
 
@@ -98,7 +99,7 @@ export function PosHeader({
               レシート
             </ReceiptCameraButton>
           )}
-          {can("settings.view") && tabletMenu.allows(POS_SETTINGS_HREF) && (
+          {can("settings.view") && tabletMenu.allowsSettings && (
             <Link href={POS_SETTINGS_HREF} className="pos-bar-btn" aria-current={pathname.startsWith("/settings") ? "page" : undefined}>
               <span className="pos-bar-icon" aria-hidden>
                 ⚙
