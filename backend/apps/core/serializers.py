@@ -144,7 +144,7 @@ class StoreSettingsSerializer(serializers.ModelSerializer):
             if not (Decimal("0") < percent <= Decimal("100")):
                 raise serializers.ValidationError(f"{label}: 割合は0より大きく100以下で入力してください。")
             code = str(row.get("code") or "").strip()[:20] or secrets.token_hex(4)
-            if code in codes:
+            if code in codes or code.startswith("_"):  # "_" で始まるコードは端数（_rounding）用に空けておく
                 code = secrets.token_hex(4)
             codes.add(code)
             out.append({"code": code, "label": label, "percent": str(percent), "default_on": bool(row.get("default_on"))})
@@ -163,6 +163,8 @@ class StoreSettingsSerializer(serializers.ModelSerializer):
             unit = attrs.get(key, getattr(self.instance, key, 1))
             if unit not in (1, 10, 100, 1000):
                 raise serializers.ValidationError({key: "1, 10, 100, 1000 のいずれかを指定してください。"})
+        if attrs.get("payout_rounding_unit", getattr(self.instance, "payout_rounding_unit", 1)) not in (1, 10, 100):
+            raise serializers.ValidationError({"payout_rounding_unit": "1, 10, 100 のいずれかを指定してください。"})
         step = attrs.get("entry_price_step", getattr(self.instance, "entry_price_step", 500))
         if not (10 <= step <= 100000):
             raise serializers.ValidationError({"entry_price_step": "料金の刻みは 10〜100,000 円で入力してください。"})

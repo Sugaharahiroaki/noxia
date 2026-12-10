@@ -40,7 +40,7 @@ export const HUB_SECTIONS: HubSection[] = [
   { key: "unlimited", label: "無制限への変更", sub: "変更料金", group: "メニュー・料金", keywords: "無制限 変更 料金 差額 固定額 延長後", tabletKeys: [PRICING] },
 
   { key: "wage-time", label: "勤怠・時給の計算", sub: "分給・5分・15分単位", group: "スタッフ", keywords: "時給 分給 勤怠 出勤 退勤 5分 15分 30分 単位 切り上げ 切り捨て 勤務時間", tabletKeys: [STORE, PRICING] },
-  { key: "payout", label: "日払い・控除", sub: "源泉・お渡しの額・備品代", group: "スタッフ", keywords: "日払い お渡し 源泉 所得税 控除 備品代 厚生費 月末 締め払い", tabletKeys: [STORE] },
+  { key: "payout", label: "日払い・控除", sub: "源泉・お渡しの額・備品代", group: "スタッフ", keywords: "日払い お渡し 源泉 所得税 控除 備品代 厚生費 月末 締め払い 端数 切り捨て 10円", tabletKeys: [STORE] },
   { key: "backs", label: "バック設定（詳しく）", sub: "共通・個人別のルール", group: "スタッフ", keywords: "バック ルール 個人別 店舗共通 確定 タイミング 割合 固定額", tabletKeys: [PRICING] },
 
   { key: "cash-items", label: "入出金項目", group: "レジ・表示", keywords: "入金 出金 項目 両替 立替 粗利 レジ", tabletKeys: [REPORTS] },

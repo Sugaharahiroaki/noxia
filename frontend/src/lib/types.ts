@@ -141,6 +141,8 @@ export type StoreSettings = {
   payout_deductions: PayoutDeductionItem[];
   /** 日払いの額をその日に決める（渡さない日があってもよい。月の残りは月末に締めて翌月に渡す）。既定はオフ = その日の全額を渡す */
   daily_pay_custom: boolean;
+  /** お渡し額の端数を切り捨てる単位（円）。1 = 切り捨てない、10 = 10円未満を切り捨てる */
+  payout_rounding_unit: number;
   /** 会計取消の 4 桁の暗証番号が設定済みか（番号そのものは返らない） */
   void_pin_set?: boolean;
   /** タブレットからの会計の取消を履歴に残す会社か（見るだけ。NOXIA 側が会社ごとに決める） */
@@ -645,9 +647,14 @@ export type PayoutTax = {
   other_deductions: PayoutDeductionRow[];
   other_deduction_amount: Money;
   deduction_options: PayoutDeductionOption[];
+  /** お渡し額（店舗設定の単位で端数を切り捨てたあと） */
   net_amount: Money;
-  /** 店舗の控除項目をどれもチェックしないときのお渡し額 */
+  /** 店舗の控除項目をどれもチェックしないときのお渡し額（端数を切り捨てる前） */
   net_without_options: Money;
+  /** お渡し額の端数を切り捨てる単位（店舗設定。1 = 切り捨てない） */
+  rounding_unit: number;
+  /** net_amount で切り捨てた端数 */
+  rounding_amount: Money;
 };
 
 /** その日に額を決める日払い: その月（1 日〜その営業日）の累計・渡した額・残り（サーバー計算） */

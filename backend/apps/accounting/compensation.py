@@ -89,6 +89,36 @@ def store_deduction_items(store) -> list[dict]:
     return list(s.payout_deductions or []) if s else []
 
 
+# お渡し額の端数（店舗設定 payout_rounding_unit）を切り捨てたときの控除の行のコード。店舗の控除項目のコードは "_" で始めない（core.serializers）
+ROUNDING_CODE = "_rounding"
+
+
+def payout_rounding_unit(store) -> int:
+    """お渡し額の端数を切り捨てる単位（円）。1 = 切り捨てない。"""
+    s = _store_settings(store)
+    unit = int(getattr(s, "payout_rounding_unit", 1) or 1) if s else 1
+    return unit if unit > 1 else 1
+
+
+def round_payout(store, net: Decimal) -> tuple[Decimal, dict | None]:
+    """
+    お渡し額（源泉所得税・控除を引いたあとの手渡し額）の端数を、店舗設定の単位で切り捨てる。
+    戻り値: (切り捨てたあとのお渡し額, 切り捨てた分の「端数」の控除の行。切り捨てないときは None)。
+    切り捨てた分は控除として記録するので、その日（期間）の未精算は 0 になる（端数がお渡し待ちに残らない）。
+    切り捨てると 0 円以下になるとき（単位より少ない額だけが残っているとき）は切り捨てない。
+    """
+    unit = payout_rounding_unit(store)
+    net = D(net)
+    if unit <= 1 or net <= 0:
+        return net, None
+    cut = net % unit
+    if cut <= 0 or net - cut <= 0:
+        return net, None
+    if cut == cut.to_integral_value():
+        cut = cut.quantize(Decimal(1))  # ほかの控除の行（"872"）と同じく円の整数で記録する
+    return net - cut, {"code": ROUNDING_CODE, "label": f"端数（{unit}円未満）", "calc": "rounding", "value": str(unit), "amount": str(cut)}
+
+
 def tax_profile(employee, store, on_date: date) -> dict:
     """
     支払いに使う税務区分。確認済みの契約がなければ undetermined（要確認）。

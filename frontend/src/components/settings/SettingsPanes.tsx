@@ -453,7 +453,7 @@ export function WageTimeNotes() {
 
 // ---- 日払い・控除 ---------------------------------------------------------------
 
-const PAYOUT_KEYS = ["withholding_enabled", "daily_pay_custom", "payout_deductions"] as const;
+const PAYOUT_KEYS = ["withholding_enabled", "daily_pay_custom", "payout_rounding_unit", "payout_deductions"] as const;
 
 /** 日払い（お渡し）: 源泉所得税を差し引くか、その日に額を決めるか、お渡しのときにチェックして引く控除（備品代など） */
 export function PayoutPane({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
@@ -488,6 +488,17 @@ export function PayoutPane({ onDirty }: { onDirty?: (dirty: boolean) => void }) 
               オフ（これまでどおり）は、退勤した人にその日の報酬の全額を渡します。オンにすると、「給与・支払い」の「本日のお渡し」で、その日に渡す額を入れて渡します。
               渡さない日があってもかまいません（お渡し待ち・レジ締めの「未渡し」に出ません）。渡せるのは今月の残り（報酬の累計 − 渡した額）までで、数日分をまとめて渡すこともできます。
               月末の残りは、翌月に「支払集計・締め払い」で期間を「先月」にして渡します。キャスト契約で「月払い」「日払い＋締め払い（1日の額を決める）」にしている人は、契約のままです。
+            </p>
+            <Field label="お渡し額の端数">
+              <select className="input" value={String(f.payout_rounding_unit)} onChange={(e) => set({ payout_rounding_unit: Number(e.target.value) })} disabled={!canEdit}>
+                <option value="1">切り捨てない（1円単位で渡す）</option>
+                <option value="10">10円未満を切り捨てる</option>
+                <option value="100">100円未満を切り捨てる</option>
+              </select>
+            </Field>
+            <p className="text-sm" style={{ color: "var(--color-muted)" }}>
+              源泉所得税・控除を引いたあとのお渡し額の端数です。「10円未満を切り捨てる」にすると、控除を引いて 7,848円になる人には 7,840円を渡し、切り捨てた 8円は「端数」として控除の記録に残ります（お渡し待ちに残りません）。
+              日払いの「渡した」と締め払いにかかります。「金額を変えて渡す」で額を打ったとき・その日に額を決める日払いは、打った額のまま渡します。
             </p>
           </div>
           <div className="card-2 space-y-3">

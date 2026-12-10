@@ -53,17 +53,22 @@ function deductionLabels(r: DailyPayout) {
 
 /**
  * 店舗の控除項目（備品代など）のチェック。
- * お渡し額 = サーバーが出した「どれもチェックしないときの額」− チェックした項目の額（サーバーも同じ計算をして照合する）
+ * お渡し額 = サーバーが出した「どれもチェックしないときの額」− チェックした項目の額 − 端数（店舗設定の単位未満を切り捨て。
+ * 切り捨てると 0 円以下になるときは切り捨てない）。サーバーも同じ計算をして、送った expected_amount と照合する（違えば渡さない）
  */
 function useDeductionChecks(row: DailyPayout) {
   const options = (row.tax?.deduction_options ?? []).filter((o) => !o.done);
   const [checked, setChecked] = useState<string[]>(() => options.filter((o) => o.checked).map((o) => o.code));
   const picked = options.filter((o) => checked.includes(o.code));
-  const net = row.tax ? toInt(row.tax.net_without_options) - picked.reduce((s, o) => s + toInt(o.amount), 0) : toInt(row.remaining_amount);
+  const before = row.tax ? toInt(row.tax.net_without_options) - picked.reduce((s, o) => s + toInt(o.amount), 0) : toInt(row.remaining_amount);
+  const unit = row.tax && toInt(row.remaining_gross) > 0 ? row.tax.rounding_unit || 1 : 1;
+  const cutRaw = unit > 1 && before > 0 ? before % unit : 0;
+  const cut = before - cutRaw > 0 ? cutRaw : 0;
+  const net = before - cut;
   const fixed = toInt(row.remaining_gross) > 0 ? (row.tax?.other_deductions ?? []).filter((d) => !d.optional) : [];
   // 今日渡す額: 日払い＋締め払いの人は 1日の日払いの額まで（サーバーも同じ計算で渡す）。残りは締めに回す
   const payNow = settlementPlan(row) ? Math.max(0, Math.min(toInt(row.daily_fixed_remaining), net)) : net;
-  return { options, checked, setChecked, picked, fixed, net, payNow, carry: Math.max(0, net - payNow) };
+  return { options, checked, setChecked, picked, fixed, cut, unit, net, payNow, carry: Math.max(0, net - payNow) };
 }
 
 /** 日払い＋締め払いの人か */
@@ -841,6 +846,7 @@ function PayConfirm({ row, greeting, onClose, onPay, onReload }: { row: DailyPay
           {toInt(row.settled_amount) > 0 && ` − 精算済み ${yen(row.settled_amount)}`}
           {tax > 0 && ` − 源泉所得税 ${yen(tax)}`}
           {[...d.fixed, ...d.picked].map((x) => ` − ${x.label} ${yen(x.amount)}`).join("")}
+          {d.cut > 0 && ` − 端数（${d.unit}円未満） ${yen(d.cut)}`}
           {settlementPlan(row) && ` = ${yen(d.net)}`}
         </div>
         {settlementPlan(row) && (

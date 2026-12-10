@@ -84,8 +84,11 @@ def payout_tax_preview(store, employee, work_date: date, *, items: list[dict], g
         "other_deduction_amount": str(ded_remaining),
         "deduction_options": options,
         "net_amount": str(remaining_gross - ded_remaining),
-        # 店舗の控除項目をどれもチェックしないときの額（画面でチェックを付け外ししたときの計算に使う）
+        # 店舗の控除項目をどれもチェックしないときの額（画面でチェックを付け外ししたときの計算に使う）。端数を切り捨てる前の額
         "net_without_options": str(remaining_gross - ded_remaining + optional),
+        # お渡し額の端数を切り捨てる単位（店舗設定）と、net_amount で切り捨てた額
+        "rounding_unit": compensation.payout_rounding_unit(store),
+        "rounding_amount": "0",
     }
     if remaining_gross <= 0:
         result["status"] = "settled"
@@ -94,7 +97,7 @@ def payout_tax_preview(store, employee, work_date: date, *, items: list[dict], g
     if not enabled:
         result["status"] = "disabled"
         result["explanation"] = "この店舗は源泉所得税を差し引かない設定です（店舗設定）。"
-        return result
+        return _round_preview(store, result)
     calc = None
     if profile["category"] == TaxCategory.HOSTESS_FEE:
         period = calc_period_for(profile["period_type"], work_date)
@@ -121,6 +124,15 @@ def payout_tax_preview(store, employee, work_date: date, *, items: list[dict], g
                 "net_amount": str(remaining_gross - calc.withholding_amount - ded_remaining),
                 "net_without_options": str(remaining_gross - calc.withholding_amount - ded_remaining + optional),
             })
+    return _round_preview(store, result)
+
+
+def _round_preview(store, result: dict) -> dict:
+    """お渡し額（net_amount）の端数を店舗設定の単位で切り捨てる。net_without_options は切り捨てる前のまま。"""
+    net, row = compensation.round_payout(store, D(result["net_amount"]))
+    if row is not None:
+        result["net_amount"] = str(net)
+        result["rounding_amount"] = row["amount"]
     return result
 
 
@@ -164,7 +176,9 @@ def settle_daily_payment(store, employee, work_date: date, info: dict, *, cash_a
     hostess = enabled and profile["category"] == TaxCategory.HOSTESS_FEE
     period = calc_period_for(profile["period_type"], work_date) if hostess else None
     gross = remaining_gross
-    if cash_amount is not None and D(cash_amount) != D(pv["net_amount"]):
+    # 未渡しの全額を渡すとき（金額を打たない・打った額が全額と同じ）だけ、お渡し額の端数を切り捨てる
+    partial = cash_amount is not None and D(cash_amount) != D(pv["net_amount"])
+    if partial:
         cash = D(cash_amount)
         if pv["status"] == "calculated":
             g = solve_gross_for_net(cash + ded_remaining, D(pv["deduction_available"]), D(pv["rate_percent"]),
@@ -186,11 +200,17 @@ def settle_daily_payment(store, employee, work_date: date, info: dict, *, cash_a
         if calc.status == "calculated":
             withholding = calc.withholding_amount
     net = gross - withholding - ded_remaining
+    rows = list(pv["other_deductions"])
+    if not partial:
+        net, cut = compensation.round_payout(store, net)
+        if cut is not None:
+            rows.append(cut)
+            ded_remaining += D(cut["amount"])
     if net <= 0:
         raise ApiError("validation_error", "差引支給額が0円以下になるため渡せません。控除の設定を確認してください。")
     return Settlement(
         gross=gross, target=target, withholding=withholding, other_deduction=ded_remaining, net=net, category=profile["category"],
-        status=status, reasons=reasons, calc=calc, items=items, deduction_rows=pv["other_deductions"],
+        status=status, reasons=reasons, calc=calc, items=items, deduction_rows=rows,
         contract_id=pv["contract_id"], period=period, taxpayer=taxpayer,
     )
 
@@ -240,7 +260,7 @@ def settle_simple(store, employee, *, amount: Decimal, on_date: date, paid_on: d
 
 def settle_period_payment(store, employee, *, start: date, end: date, remaining_gross: Decimal, period_gross: Decimal, worked_days: int,
                           deducted: dict[str, Decimal], selected: list[str] | None, paid_on: date, manual_withholding: Decimal | None = None,
-                          lock: bool = True) -> tuple[Settlement, list[dict]]:
+                          lock: bool = True, round_net: bool = False) -> tuple[Settlement, list[dict]]:
     """
     締め払い（月払い・日払い＋締め払いの人に、期間の残額をまとめて渡す）。
       報酬（gross）     = 期間の残額（支給対象額 − 渡した額 − 源泉所得税 − その他控除）
@@ -250,6 +270,8 @@ def settle_period_payment(store, employee, *, start: date, end: date, remaining_
                           ホステス報酬（確認済み）はこの期間で計算する。それ以外は計算せず要確認
       差引支給額（net） = 報酬 − 源泉所得税 − その他控除
     戻り値: (Settlement, 店舗の控除項目の選択肢)。lock=False はプレビュー用（事業者の行をロックしない）。
+    round_net=True: 残額を全部渡す締め払いで、差引支給額の端数を店舗設定の単位で切り捨てる（切り捨てた分は「端数」の控除）。
+      その日に額を決める日払い（custom_pay）は打った額で渡すので切り捨てない。
     """
     profile = compensation.tax_profile(employee, store, end)
     contract = profile["contract"]
@@ -284,6 +306,11 @@ def settle_period_payment(store, employee, *, start: date, end: date, remaining_
         else:
             status = "needs_review"
     net = gross - withholding - other
+    if round_net and gross > 0:
+        net, cut = compensation.round_payout(store, net)
+        if cut is not None:
+            rows = [*rows, cut]
+            other += D(cut["amount"])
     st = Settlement(
         gross=gross, target=gross, withholding=withholding, other_deduction=other, net=net, category=category, status=status, reasons=reasons,
         calc=calc, items=items, deduction_rows=rows, contract_id=contract.id if contract else None, period=(start, end), taxpayer=taxpayer,

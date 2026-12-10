@@ -685,6 +685,7 @@ def _settlement(store, emp, start, end, *, selected, manual_withholding=None, lo
     st, options = accounting.settle_period_payment(
         store, emp, start=start, end=end, remaining_gross=D(stmt["balance_amount"]), period_gross=D(stmt["gross_amount"]),
         worked_days=stmt["worked_days"], deducted=deducted, selected=selected, paid_on=timezone.localdate(), manual_withholding=manual_withholding, lock=lock,
+        round_net=True,
     )
     return stmt, st, options
 

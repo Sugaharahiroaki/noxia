@@ -230,6 +230,10 @@ class StoreSettings(TimestampedModel):
     # その月の報酬の累計 − 渡した額 = 残り。月末の残りは翌月に締め払いで渡す（apps/staff/custom_pay.py）。
     # 契約で月払い・1 日の日払いの額を決めている人は契約のまま
     daily_pay_custom = models.BooleanField("日払いの額をその日に決める（残りは月末締め・翌月払い）", default=False)
+    # お渡し額（源泉所得税・控除を引いたあとの手渡し額）の端数を切り捨てる単位（円）。1 = 切り捨てない。
+    # 10 なら 7,848 円 → 7,840 円で渡し、切り捨てた 8 円は「端数」の控除として記録する（apps/accounting/compensation.py の round_payout）。
+    # 全額を渡すとき（日払いの「渡した」・締め払い）だけにかけ、金額を打って渡す一部払い・その日に額を決める日払いにはかけない
+    payout_rounding_unit = models.PositiveIntegerField("お渡し額の端数を切り捨てる単位(円)", default=1)
 
     # 領収書・経費登録（店舗タブレット）
     receipt_capture_enabled = models.BooleanField("店舗タブレットで領収書を登録できる", default=True)
