@@ -25,6 +25,12 @@ class CourseSerializer(serializers.ModelSerializer):
     is_unlimited = serializers.BooleanField(read_only=True)
     # 延長の候補。渡したときは丸ごと入れ替える（渡さなければ変えない）
     extension_options = ExtensionOptionSerializer(many=True, required=False)
+    # 伝票で一度でも使ったか。使ったセットは削除できない（非表示にする）。一覧は CourseViewSet が注釈で渡す
+    in_use = serializers.SerializerMethodField()
+
+    def get_in_use(self, obj) -> bool:
+        v = getattr(obj, "in_use", None)
+        return bool(v) if v is not None else obj.entries.exists()
 
     def _save_options(self, course, options):
         if options is None:
@@ -48,7 +54,7 @@ class CourseSerializer(serializers.ModelSerializer):
     class Meta:
         model = Course
         fields = ["id", "name", "price", "duration_minutes", "extension_price", "extension_minutes", "charge_amount", "tax_rate",
-                  "is_active", "sort_order", "note", "is_unlimited", "kind", "extension_options", "no_service_charge"]
+                  "is_active", "sort_order", "note", "is_unlimited", "kind", "extension_options", "no_service_charge", "in_use"]
         read_only_fields = ["id"]
 
     def validate(self, attrs):

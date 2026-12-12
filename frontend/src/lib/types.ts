@@ -47,6 +47,8 @@ export type Course = {
   extension_options: { id?: number; minutes: number; price: Money; sort_order?: number }[];
   /** このセットが入った伝票はサービス料（TAX）をかけない（消費税はかける）。例: バー料金のセット */
   no_service_charge: boolean;
+  /** 伝票で一度でも使ったか。使ったセットは削除できない（非表示にする） */
+  in_use?: boolean;
 };
 
 export type Category = { id: number; name: string; kind: string; sort_order: number; is_active: boolean };

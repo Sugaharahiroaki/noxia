@@ -39,7 +39,7 @@ ACTION_LABELS: dict[str, str] = {
     # マスタ・設定
     "catalog.category.create": "カテゴリーの追加", "catalog.category.update": "カテゴリーの変更", "catalog.category.deactivate": "カテゴリーの停止",
     "catalog.product.create": "商品の追加", "catalog.product.update": "商品の変更", "catalog.product.deactivate": "商品の停止",
-    "catalog.course.create": "コースの追加", "catalog.course.update": "コースの変更", "catalog.course.deactivate": "コースの停止", "catalog.course.copy": "コースの複製",
+    "catalog.course.create": "コースの追加", "catalog.course.update": "コースの変更", "catalog.course.deactivate": "コースの停止", "catalog.course.copy": "コースの複製", "catalog.course.delete": "コースの削除",
     "catalog.table.create": "卓の追加", "catalog.table.update": "卓の変更", "catalog.table.deactivate": "卓の停止",
     "catalog.menu.load": "メニューの一括登録",
     "sales.tag.create": "タグの追加", "sales.tag.update": "タグの変更", "sales.tag.deactivate": "タグの停止",

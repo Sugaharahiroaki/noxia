@@ -49,7 +49,46 @@ class CourseViewSet(_CatalogViewSet):
     audit_prefix = "catalog.course"
 
     def get_queryset(self):
-        return super().get_queryset().prefetch_related("extension_options")
+        from django.db.models import Exists, OuterRef
+
+        from apps.sales.models import CourseEntry
+
+        return super().get_queryset().prefetch_related("extension_options").annotate(
+            in_use=Exists(CourseEntry.objects.filter(course=OuterRef("pk")))
+        )
+
+    def destroy(self, request, *args, **kwargs):
+        """
+        セット構成の削除。伝票で一度も使っていないセットだけ、延長の候補ごと消す。
+        使ったセットは過去の伝票・集計から参照しているので消さず、409（画面は「非表示にする」= is_active を false にする）。
+        店舗設定「無制限への変更」で使うセットに指定されているときも 409（先に指定を変える）。
+        """
+        from django.db import transaction
+        from django.db.models import ProtectedError
+
+        from apps.core.models import StoreSettings
+
+        obj = self.get_object()
+        if obj.in_use:
+            raise ApiError("course_in_use", f"「{obj.name}」は過去の伝票で使っているので削除できません。「非表示にする」で入店の候補から外してください。",
+                           status=409)
+        if StoreSettings.objects.filter(store=obj.store, default_unlimited_course=obj).exists():
+            raise ApiError("course_in_settings", f"「{obj.name}」は店舗設定の「無制限への変更」で使うセットです。先に「無制限への変更」で別のセットにしてから削除してください。",
+                           status=409)
+        snapshot = {
+            "name": obj.name, "kind": obj.kind, "price": str(obj.price), "duration_minutes": obj.duration_minutes,
+            "extension_options": [{"minutes": o.minutes, "price": str(o.price)} for o in obj.extension_options.all()],
+        }
+        course_id = obj.id
+        try:
+            with transaction.atomic():
+                obj.delete()
+        except ProtectedError:
+            # 確かめたあとに入店で使われた
+            raise ApiError("course_in_use", f"「{snapshot['name']}」はいま伝票で使われました。削除できません。「非表示にする」で入店の候補から外してください。",
+                           status=409)
+        audit(request, "catalog.course.delete", target_type="Course", target_id=course_id, changes=snapshot)
+        return Response(status=204)
 
     @action(detail=True, methods=["post"])
     @idempotent

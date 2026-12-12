@@ -3,7 +3,7 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { PRODUCT_BACKS_URL, ProductBackField, backDraftChanged, backDraftOf, backDraftReady, productBackLabel, saveProductBack, type ProductBackDraft, type ProductBacksPayload } from "@/components/ProductBack";
 import { useToast } from "@/components/Toast";
-import { Empty, ErrorBox, Spinner } from "@/components/ui";
+import { ConfirmDialog, Empty, ErrorBox, Spinner } from "@/components/ui";
 import { api, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
@@ -54,6 +54,11 @@ export type MasterSection = {
   fields: FieldSpec[];
   defaults: Row;
   copy?: boolean;
+  /**
+   * 削除できる（セット構成）。一覧の行の in_use が true（過去の伝票で使った）のものは削除できないので、
+   * 代わりに「非表示にする」（is_active を false）／「表示に戻す」を出す
+   */
+  deletable?: boolean;
 };
 
 const COLORS = ["", "#d9534f", "#e8801a", "#c9a227", "#1a8a52", "#1f6fd0", "#6f42c1", "#8a6d3b", "#555555"];
@@ -95,6 +100,7 @@ export const MASTER_SECTIONS: MasterSection[] = [
     endpoint: "/api/store/courses",
     itemLabel: "セット",
     copy: true,
+    deletable: true,
     title: (r) => `${r.name}${active(r)}`,
     sub: (r) =>
       [r.kind || "区分なし", r.duration_minutes ? `${r.duration_minutes}分` : "時間無制限", yen(String(r.price ?? "")), r.no_service_charge ? "サービス料なし" : ""]
@@ -194,6 +200,7 @@ export function MasterEditor({ section, ctx, onCategoriesChanged, pane }: { sect
   const [form, setForm] = useState<Row | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   // 商品ごとのバック（商品だけ）。back = null: まだ読み込めていない（欄を出さず、保存でも触らない）
   const hasBack = section.key === "products" && can("backs.rules.view");
   const canBackEdit = can("backs.rules.edit");
@@ -270,6 +277,48 @@ export function MasterEditor({ section, ctx, onCategoriesChanged, pane }: { sect
     }
   }
 
+  // 削除・非表示は保存済みの状態（一覧の行）で決める（入力中の「入店の候補に表示する」ではなく）
+  const savedRow = section.deletable && typeof selected === "number" ? (list.data ?? []).find((r) => r.id === selected) : undefined;
+
+  async function remove() {
+    if (!savedRow) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api(`${section.endpoint}/${savedRow.id}`, { method: "DELETE" });
+      setConfirmDelete(false);
+      setSelected(null);
+      setForm(null);
+      setBack(null);
+      await list.reload();
+      toast.show({ message: `${section.itemLabel}「${savedRow.name}」を削除しました` });
+    } catch (e) {
+      setConfirmDelete(false);
+      setError(errorMessage(e));
+      // 使われていた（いま使われた）ときは、ボタンを「非表示にする」に変えるため読み直す
+      await list.reload();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function setVisible(visible: boolean) {
+    if (!savedRow) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const saved = await api<Row>(`${section.endpoint}/${savedRow.id}`, { method: "PATCH", body: { is_active: visible } });
+      // 入力中のほかの項目はそのまま、表示の切り替えだけ反映する
+      setForm((x) => ({ ...(x ?? {}), is_active: saved.is_active, in_use: saved.in_use }));
+      await list.reload();
+      toast.show({ message: visible ? `「${savedRow.name}」を表示に戻しました。入店の候補に出ます。` : `「${savedRow.name}」を非表示にしました。入店の候補に出ません。` });
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const missing = form ? section.fields.filter((f) => f.required && (form[f.key] === "" || form[f.key] === null || form[f.key] === undefined)).map((f) => f.label) : [];
   if (hasBack && back && !backDraftReady(back)) missing.push(back.mode === "percent" ? "バックの割合" : "バックの金額");
 
@@ -335,8 +384,23 @@ export function MasterEditor({ section, ctx, onCategoriesChanged, pane }: { sect
                   {error}
                 </p>
               )}
+              {canEdit && savedRow?.in_use === true && (
+                <p className="text-xs" style={{ color: "var(--color-muted)" }}>
+                  過去の伝票で使っているので削除できません。{savedRow.is_active === false ? "非表示のため、入店の候補に出ていません。" : "「非表示にする」で入店の候補から外せます。"}
+                </p>
+              )}
               {canEdit && (
                 <div className="flex gap-2">
+                  {savedRow &&
+                    (savedRow.in_use === true ? (
+                      <button className="btn whitespace-nowrap" onClick={() => setVisible(savedRow.is_active === false)} disabled={busy}>
+                        {savedRow.is_active === false ? "表示に戻す" : "非表示にする"}
+                      </button>
+                    ) : (
+                      <button className="btn btn-danger whitespace-nowrap" onClick={() => setConfirmDelete(true)} disabled={busy}>
+                        削除
+                      </button>
+                    ))}
                   {section.copy && typeof selected === "number" && (
                     <button className="btn" onClick={copy} disabled={busy}>
                       コピー
@@ -351,6 +415,17 @@ export function MasterEditor({ section, ctx, onCategoriesChanged, pane }: { sect
           </>
         )}
       </section>
+      {confirmDelete && savedRow && (
+        <ConfirmDialog
+          title={`${section.itemLabel}を削除`}
+          message={`「${savedRow.name}」を削除します。延長の候補も一緒に消え、元に戻せません。`}
+          confirmLabel="削除する"
+          danger
+          busy={busy}
+          onConfirm={remove}
+          onCancel={() => setConfirmDelete(false)}
+        />
+      )}
     </div>
   );
 }
