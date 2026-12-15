@@ -5,6 +5,7 @@
 - 番号はハッシュで保存し、画面にもログにも出さない。設定・変更はオーナー（会社管理者）だけ。
 - 5 回続けて間違えると 10 分間止める（4 桁は総当たりされやすいため）。
 - 失敗回数は、呼び出し元の処理が失敗しても残るよう、独立したトランザクションで記録する。
+- 鍵付きの画面（タブレットで表にない画面を開く。apps/core/tablet.py）も同じ番号・同じ失敗回数で確かめる（purpose="unlock"）。
 """
 from __future__ import annotations
 
@@ -48,8 +49,11 @@ def set_pin(store: Store, pin: str | None) -> StoreSettings:
     return st
 
 
-def verify(store: Store, pin) -> None:
-    """正しければ何も返さない。違えば ApiError（失敗回数・ロックは確定してから送出する）。"""
+def verify(store: Store, pin, purpose: str = "void") -> None:
+    """
+    正しければ何も返さない。違えば ApiError（失敗回数・ロックは確定してから送出する）。
+    purpose: "void" = 会計の取消、"unlock" = タブレットの鍵付きの画面。番号と失敗回数は同じで、文言だけ変える。
+    """
     now = timezone.now()
     outcome, remaining, locked_until = "ok", 0, None
     with transaction.atomic():
@@ -72,11 +76,15 @@ def verify(store: Store, pin) -> None:
             else:
                 outcome, remaining = "wrong", MAX_FAILS - st.void_pin_failed_count
             st.save(update_fields=["void_pin_failed_count", "void_pin_locked_until", "updated_at"])
+    unlock = purpose == "unlock"
     if outcome == "not_set":
+        if unlock:
+            raise ApiError("void_pin_not_set", "暗証番号（会計の取消と同じ 4 桁）がまだ設定されていません。オーナーがパソコンの「店舗設定 → 会計の取消」で設定してください。", status=409)
         raise ApiError("void_pin_not_set", "会計を取り消すための暗証番号がまだ設定されていません。オーナーがパソコンの「店舗設定」で 4 桁の暗証番号を設定してください。", status=409)
     if outcome == "locked":
         until = timezone.localtime(locked_until).strftime("%H:%M")
-        raise ApiError("void_pin_locked", f"暗証番号を {MAX_FAILS} 回間違えたため、{until} まで会計の取消はできません。", status=423,
+        what = "暗証番号で画面を開くこと・会計の取消" if unlock else "会計の取消"
+        raise ApiError("void_pin_locked", f"暗証番号を {MAX_FAILS} 回間違えたため、{until} まで{what}はできません。", status=423,
                        details={"locked_until": locked_until.isoformat()})
     if outcome == "wrong":
         raise ApiError("void_pin_wrong", f"暗証番号が違います（あと {remaining} 回間違えると {LOCK_MINUTES} 分間止まります）。", status=403,

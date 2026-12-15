@@ -14,6 +14,7 @@ urlpatterns = [
     path("store/settings", views.StoreSettingsView.as_view()),
     path("store/terms", views.StoreTermsView.as_view()),
     path("store/tablet", views.StoreTabletView.as_view()),
+    path("store/tablet/unlock", views.StoreTabletUnlockView.as_view()),
     path("store/tablet/accounts", views.StoreTabletAccountsView.as_view()),
     path("store/tablet/accounts/<int:membership_id>/password", views.StoreTabletAccountPasswordView.as_view()),
     path("store/void-pin", views.StoreVoidPinView.as_view()),

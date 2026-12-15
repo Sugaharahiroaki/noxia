@@ -22,6 +22,17 @@ export function setStoreIdGetter(fn: () => number | null) {
   storeIdGetter = fn;
 }
 
+/** タブレットの鍵付きの画面を暗証番号で開けているあいだの鍵（X-Tablet-Unlock）。画面を移ると session が捨てる */
+let unlockTokenGetter: () => string | null = () => null;
+export function setUnlockTokenGetter(fn: () => string | null) {
+  unlockTokenGetter = fn;
+}
+function addScopeHeaders(headers: Record<string, string>, storeId: number | "none" | null | undefined) {
+  if (storeId && storeId !== "none") headers["X-Store-Id"] = String(storeId);
+  const unlock = unlockTokenGetter();
+  if (unlock && storeId && storeId !== "none") headers["X-Tablet-Unlock"] = unlock;
+}
+
 function readCookie(name: string): string | null {
   if (typeof document === "undefined") return null;
   const m = document.cookie.match(new RegExp("(?:^|; )" + name.replace(/([.$?*|{}()[\]\\/+^])/g, "\\$1") + "=([^;]*)"));
@@ -66,7 +77,7 @@ export async function api<T = unknown>(path: string, opts: ApiOptions = {}): Pro
     if (token) headers["X-CSRFToken"] = token;
   }
   const storeId = opts.storeId === undefined ? storeIdGetter() : opts.storeId;
-  if (storeId && storeId !== "none") headers["X-Store-Id"] = String(storeId);
+  addScopeHeaders(headers, storeId);
   if (opts.idempotencyKey) headers["Idempotency-Key"] = opts.idempotencyKey;
 
   let res: Response;
@@ -100,6 +111,10 @@ export async function api<T = unknown>(path: string, opts: ApiOptions = {}): Pro
     if (code === "auth_required" && typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("yorumiru:auth-required"));
     }
+    // 鍵付きの画面の鍵が切れた（時間切れ・暗証番号の変更）: 画面をまた鍵のかかった状態にする
+    if (code === "tablet_locked" && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("yorumiru:tablet-locked"));
+    }
     throw new ApiError(code, message, res.status, err?.details);
   }
   return data as T;
@@ -108,8 +123,7 @@ export async function api<T = unknown>(path: string, opts: ApiOptions = {}): Pro
 /** CSV などのファイルをダウンロードする（認証ヘッダ付き） */
 export async function downloadFile(path: string, filename?: string): Promise<void> {
   const headers: Record<string, string> = {};
-  const storeId = storeIdGetter();
-  if (storeId) headers["X-Store-Id"] = String(storeId);
+  addScopeHeaders(headers, storeIdGetter());
   let res: Response;
   try {
     res = await fetch(path, { headers, credentials: "same-origin" });
@@ -165,6 +179,8 @@ export async function uploadFile<T = unknown>(path: string, file: File | Blob, f
     xhr.setRequestHeader("Accept", "application/json");
     if (token) xhr.setRequestHeader("X-CSRFToken", token);
     if (storeId) xhr.setRequestHeader("X-Store-Id", String(storeId));
+    const unlock = unlockTokenGetter();
+    if (unlock && storeId) xhr.setRequestHeader("X-Tablet-Unlock", unlock);
     if (opts.idempotencyKey) xhr.setRequestHeader("Idempotency-Key", opts.idempotencyKey);
     if (opts.onProgress) xhr.upload.onprogress = (e) => e.lengthComputable && opts.onProgress!(e.loaded / e.total);
     if (opts.signal) {
@@ -196,8 +212,7 @@ export async function uploadFile<T = unknown>(path: string, file: File | Blob, f
  */
 export async function fetchBlobUrl(path: string): Promise<{ url: string; contentType: string }> {
   const headers: Record<string, string> = {};
-  const storeId = storeIdGetter();
-  if (storeId) headers["X-Store-Id"] = String(storeId);
+  addScopeHeaders(headers, storeIdGetter());
   let res: Response;
   try {
     res = await fetch(path, { headers, credentials: "same-origin", cache: "no-store" });

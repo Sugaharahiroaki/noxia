@@ -44,7 +44,7 @@ ACTION_LABELS: dict[str, str] = {
     "catalog.menu.load": "メニューの一括登録",
     "sales.tag.create": "タグの追加", "sales.tag.update": "タグの変更", "sales.tag.deactivate": "タグの停止",
     "settings.update": "店舗設定の変更", "settings.void_pin": "取消用の暗証番号の設定", "terms.update": "名称の変更", "terms.reset": "名称を初期値に戻す",
-    "settings.tablet": "タブレットの設定", "settings.tablet.account_create": "タブレット用アカウントの作成", "settings.tablet.account_password": "タブレット用アカウントのパスワード変更",
+    "settings.tablet": "タブレットの設定", "tablet.unlock": "タブレットの鍵付きの画面を開いた（暗証番号）", "settings.tablet.account_create": "タブレット用アカウントの作成", "settings.tablet.account_password": "タブレット用アカウントのパスワード変更",
     "store.create": "店舗の追加", "store.update": "店舗の変更", "store.membership.update": "店舗の権限の変更",
     "company.update": "会社の変更", "company.invite": "招待", "company.membership.update": "会社の権限の変更",
     # 顧客・予約・在庫
@@ -93,7 +93,7 @@ KEY_LABELS: dict[str, str] = {
     "opening_float": "釣銭準備金", "counted_cash": "実際の現金", "difference": "過不足", "next_day_float": "翌日釣銭", "employee_id": "従業員", "employee": "従業員",
     "visit_id": "伝票", "checkout_id": "会計", "number": "会計番号", "started_at": "開始", "planned_end_at": "終了予定", "entry_id": "セット", "minutes": "分",
     "tags": "タグ", "price": "価格", "is_active": "使用中", "sort_order": "並び順", "color": "色", "note": "メモ", "hourly_wage": "時給", "effective_from": "適用日",
-    "status": "状態", "before": "変更前", "after": "変更後", "kept_backs": "残したバック", "card": "カード払い", "label": "表示名", "labels": "名称",
+    "status": "状態", "before": "変更前", "after": "変更後", "kept_backs": "残したバック", "card": "カード払い", "label": "表示名", "screen": "画面", "labels": "名称",
     "customer_name": "お客様", "customer_id": "顧客", "course_id": "コース", "course": "コース", "option_id": "延長の候補", "direction": "入金／出金",
     "affects_profit": "粗利に含める", "quantity": "数量", "short_name": "略称", "refunds": "返金", "store": "店舗", "role": "役割", "user": "ユーザー",
     "username": "ユーザー名", "email": "メール", "discount": "値引き", "service_charge": "サービス料", "tax_total": "消費税", "items": "項目", "count": "件数",

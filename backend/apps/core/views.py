@@ -73,6 +73,9 @@ def me_payload(request) -> dict:
             # 店舗タブレット用のアカウントか、そのときに出す画面（画面側のメニューと移動の制限に使う）
             "is_tablet": store.id in tablet_store_ids,
             "tablet_menu": tablet.resolve_menu(store),
+            # 表にない画面も暗証番号（会計の取消と同じ）で開けるか、開けたときの操作（画面の鍵付きの項目の出し分けに使う）
+            "tablet_unlock": store.id in tablet_store_ids and tablet.unlock_enabled(store.company),
+            "unlock_caps": sorted(access.caps | tablet.UNLOCKED_CAPS) if store.id in tablet_store_ids and tablet.unlock_enabled(store.company) else [],
             "id": store.id,
             "name": store.name,
             "code": store.code,
@@ -623,6 +626,8 @@ class StoreTabletView(APIView):
             "default_ops": list(tablet.DEFAULT_TABLET_OPS), "ops_is_default": not isinstance(saved_ops, list),
             "owner_only": list(tablet.OWNER_ONLY_LABELS),
             "can_edit": _is_tablet_settings_editor(request),
+            # 表にない画面も、会計の取消と同じ暗証番号で開ける会社か（会社ごとにコードで決める。apps/core/tablet.py）
+            "unlock_enabled": tablet.unlock_enabled(store.company),
         }
 
     def get(self, request):
@@ -673,6 +678,38 @@ class StoreTabletView(APIView):
             audit(request, "settings.tablet", target=store, changes=changes)
         store.refresh_from_db()
         return Response(self.payload(request))
+
+
+class StoreTabletUnlockView(APIView):
+    """
+    タブレットの鍵付きの画面を開く（表でチェックしていない画面。開ける会社は apps/core/tablet.py の UNLOCK_BY_COMPANY）。
+    {pin, screen, label} で会計の取消と同じ 4 桁を確かめ、合えば鍵（token）とオーナーと同じ操作（caps）を返す。
+    画面はその画面にいるあいだだけ鍵を X-Tablet-Unlock で送り、画面を移ったら捨てる（開くたびに暗証番号）。
+    """
+
+    permission_classes = [StoreCaps()]
+
+    @idempotent
+    def post(self, request):
+        from . import tablet
+
+        access = request.store_access
+        if not access.is_tablet:
+            raise ApiError("not_tablet", "鍵付きの画面はタブレット用のアカウントだけで使います。", status=400)
+        if not tablet.unlock_enabled(access.company):
+            raise ApiError("tablet_unlock_disabled", "この店舗のタブレットでは、権限の表でチェックした画面だけを使えます。", status=403)
+        screen = str(request.data.get("screen") or "").strip()[:200]
+        label = str(request.data.get("label") or "").strip()[:100]
+        if not screen:
+            raise ApiError("validation_error", "開く画面を指定してください。")
+        void_pin.verify(request.store, str(request.data.get("pin") or ""), purpose="unlock")
+        audit(request, "tablet.unlock", target=request.store, changes={"screen": screen, "label": label or screen})
+        return Response({
+            "token": tablet.issue_unlock_token(request.user, request.store, screen),
+            "screen": screen,
+            "caps": sorted(access.caps | tablet.UNLOCKED_CAPS),
+            "expires_in": tablet.UNLOCK_MAX_AGE,
+        })
 
 
 def _is_tablet_settings_editor(request) -> bool:

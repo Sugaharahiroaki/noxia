@@ -4,12 +4,14 @@ import { useEffect, useRef, useState } from "react";
 import { DailyPayoutBoard, SendCountModal } from "@/components/DailyPayouts";
 import { DateRangeBar, useDateRange } from "@/components/DateRange";
 import { ShiftTimeDialog, ShiftVoidDialog, type TimeMeta } from "@/components/ShiftTimeDialog";
+import { TabletLock } from "@/components/TabletLock";
 import { useToast } from "@/components/Toast";
 import { Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Stat, type SaveState } from "@/components/ui";
 import { api, ApiError, downloadFile, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
 import { addDays, fmtDate, fmtDateTime, fmtMinutes, fmtTime, fmtWorked, isOwnerRole, monthStart, todayJst, toInt, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
+import { useTabletMenu } from "@/lib/tablet";
 import type { DailyPayout, Employee, PayoutDeductionOption, PayoutDeductionRow } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
@@ -131,6 +133,9 @@ type BackList = { summary: { employee_id: number; employee_name: string; confirm
  */
 export default function PayrollPage() {
   const { can, me, store } = useSession();
+  const tabletMenu = useTabletMenu();
+  // 鍵付きの画面を開ける会社のタブレット: 表で許可していない「バック集計」「支払集計・締め払い」を暗証番号で開く（この画面にいるあいだだけ）
+  const [askPin, setAskPin] = useState(false);
   const manage = can("attendance.manage");
   const canPayout = can("payroll.pay") && manage;
   const tabs: { key: Tab; label: string; show: boolean }[] = [
@@ -167,7 +172,16 @@ export default function PayrollPage() {
         }
       />
       {visible.length === 0 && <div className="card">この画面を見る権限がありません。</div>}
-      {store?.is_tablet && !can("payroll.view_all") && (
+      {store?.is_tablet && !can("payroll.view_all") && tabletMenu.unlockable && (
+        askPin ? (
+          <TabletLock compact screen="/payroll" label="バック集計・支払集計・締め払い" />
+        ) : (
+          <button className="btn" onClick={() => setAskPin(true)}>
+            🔒 バック集計・支払集計・締め払いを開く（暗証番号）
+          </button>
+        )
+      )}
+      {store?.is_tablet && !can("payroll.view_all") && !tabletMenu.unlockable && (
         <p className="text-sm" style={{ color: "var(--color-muted)" }}>
           「支払集計・締め払い」は、パソコンの「店舗設定 → 権限」でタブレットに「全員の支払集計・締め払い」を許可すると、ここに出ます。
         </p>

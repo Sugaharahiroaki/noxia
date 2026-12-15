@@ -16,6 +16,7 @@ import { computeAlarm, syncServerClock, useNow } from "@/lib/useServerClock";
 import { CourseActionDialog, type CourseActionKind } from "./CourseActionDialog";
 import { PosHeader } from "./PosHeader";
 import { SETTINGS_HREF } from "./settings/sections";
+import { TabletLock } from "./TabletLock";
 
 /** POS テーマ・POS ヘッダーにする画面（ホール・卓・注文・会計・店舗設定）。経理・管理の画面は今の見た目のまま */
 export function isPosPath(pathname: string): boolean {
@@ -58,6 +59,21 @@ const NAV: NavItem[] = [
   { href: SETTINGS_HREF, label: "店舗設定（料金・スタッフ・機器・権限）", caps: ["settings.view"], group: "設定" },
 ];
 
+/** 権限（caps・anyCaps）を満たすか */
+function navCapsOk(n: NavItem, has: (...caps: string[]) => boolean): boolean {
+  return (n.caps ? has(...n.caps) : true) && (n.anyCaps ? n.anyCaps.some((c) => has(c)) : true);
+}
+
+/** URL がどのメニューの画面か（いちばん長く一致するもの。設定は店舗設定 1 画面）。鍵付きの画面は、この単位で暗証番号を聞く */
+function screenOf(pathname: string): NavItem | undefined {
+  if (pathname === "/settings" || pathname.startsWith("/settings/")) return NAV.find((n) => n.href === SETTINGS_HREF);
+  let best: NavItem | undefined;
+  for (const n of NAV) {
+    if ((pathname === n.href || pathname.startsWith(`${n.href}/`)) && (!best || n.href.length > best.href.length)) best = n;
+  }
+  return best;
+}
+
 type FloorCtx = {
   state: FloorState | null;
   error: unknown;
@@ -79,7 +95,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 }
 
 function ShellInner({ children }: { children: React.ReactNode }) {
-  const { me, store, can, logout, setStore, refresh } = useSession();
+  const { me, store, can, baseCan, unlock, setUnlock, logout, setStore, refresh } = useSession();
   const pathname = usePathname();
   const router = useRouter();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -92,12 +108,22 @@ function ShellInner({ children }: { children: React.ReactNode }) {
   const tabletMenu = useTabletMenu();
   const toast = useToast();
   const redirectedFor = useRef<string | null>(null);  // 同じ URL で何度も戻さない（通知 → 再描画 → また戻す、の繰り返しを防ぐ）
+  // 鍵付きの画面（表にない画面を暗証番号で開く会社のタブレットだけ）: いまの画面に鍵がかかっているか・開けてあるか
+  const screen = screenOf(pathname);
+  const screenKey = screen?.href ?? pathname;
+  const lockedHere = tabletMenu.unlockable && !!screen && !(tabletMenu.allowsPath(pathname) && navCapsOk(screen, baseCan));
+  const openHere = lockedHere && unlock?.key === screenKey;
+  // ほかの画面に移ったら鍵を捨てる（開くたびに暗証番号）。店舗設定の項目ごとの鍵（/settings/store?s=…）は店舗設定の中で捨てる
+  useEffect(() => {
+    if (unlock && unlock.key.split("?")[0] !== screenKey) setUnlock(null);
+  }, [screenKey, unlock, setUnlock]);
   useEffect(() => {
     if (!tabletMenu.tablet || tabletMenu.allowsPath(pathname) || redirectedFor.current === pathname) return;
+    if (tabletMenu.unlockable && screen) return; // 戻さずに、鍵（暗証番号）の画面を出す
     redirectedFor.current = pathname;
     toast.show({ message: "この画面はパソコンから操作してください", tone: "info" });
     router.replace(tabletMenu.allows("/floor") ? "/floor" : "/select-store");
-  }, [pathname, tabletMenu, router, toast]);
+  }, [pathname, tabletMenu, router, toast, screen]);
 
   // タブレット用アカウント: PC で権限（画面・操作）を変えたら、ログインし直さなくても反映する（画面に戻ったとき・1 分ごと）
   useEffect(() => {
@@ -153,7 +179,13 @@ function ShellInner({ children }: { children: React.ReactNode }) {
 
   // 申告方法が freee の事業者では、銀行照合・固定資産・年間決算・確定申告は freee 側で行うのでメニューに出さない
   const freeeFiling = store?.taxpayer?.filing_method === "freee";
-  const nav = NAV.filter((n) => (n.caps ? can(...n.caps) : true) && (n.anyCaps ? n.anyCaps.some((c) => can(c)) : true) && !(n.freeeHandles && freeeFiling) && (n.href === SETTINGS_HREF ? tabletMenu.allowsSettings : tabletMenu.allows(n.href)));
+  // メニュー: 権限と表で出せる画面。鍵付きの画面を開ける会社のタブレットは、表にない画面も 🔒 付きで出す（開くと暗証番号）
+  const unlockCan = (...caps: string[]) => caps.every((c) => (store?.unlock_caps ?? []).includes(c));
+  const nav = NAV.filter((n) => !(n.freeeHandles && freeeFiling)).flatMap((n) => {
+    const free = navCapsOk(n, baseCan) && (n.href === SETTINGS_HREF ? tabletMenu.allowsSettings : tabletMenu.allows(n.href));
+    if (free) return [{ ...n, locked: false }];
+    return tabletMenu.unlockable && navCapsOk(n, unlockCan) ? [{ ...n, locked: true }] : [];
+  });
   const groups: NavItem["group"][] = ["営業", "管理", "経理", "設定"];
   const platform = me?.user.is_platform_operator;
   const ownerCompanies = me?.companies.filter((c) => c.role === "owner" || c.role === "admin" || c.role === "operator") ?? [];
@@ -288,6 +320,11 @@ function ShellInner({ children }: { children: React.ReactNode }) {
                           style={{ background: active ? "var(--color-panel3)" : "transparent", color: active ? "var(--color-text)" : "var(--color-muted)" }}
                         >
                           {n.label}
+                          {n.locked && (
+                            <span className="ml-1 text-base" aria-label="（暗証番号）">
+                              🔒
+                            </span>
+                          )}
                         </Link>
                       );
                     })}
@@ -327,7 +364,7 @@ function ShellInner({ children }: { children: React.ReactNode }) {
               )}
             </nav>
           )}
-          <main className="flex-1 p-3 md:p-4 min-w-0">{children}</main>
+          <main className="flex-1 p-3 md:p-4 min-w-0">{lockedHere && !openHere && screen ? <TabletLock screen={screenKey} label={screen.label} /> : children}</main>
         </div>
       </div>
     </FloorContext.Provider>

@@ -1,10 +1,16 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, setStoreIdGetter } from "./api";
+import { api, ApiError, setStoreIdGetter, setUnlockTokenGetter } from "./api";
 import type { Me, StoreInfo } from "./types";
 
 const STORE_KEY = "yorumiru.storeId";
+
+/**
+ * タブレットの鍵付きの画面を暗証番号で開けている状態（lib/tablet.ts・components/TabletLock.tsx）。
+ * key = 開けた画面（URL。店舗設定の項目は /settings/store?s=項目）。その画面にいるあいだだけ持ち、移ったら捨てる。
+ */
+export type TabletUnlock = { key: string; token: string; caps: string[] };
 
 type SessionState = {
   me: Me | null;
@@ -14,7 +20,12 @@ type SessionState = {
   refresh: () => Promise<Me | null>;
   setStore: (id: number | null) => Promise<void>;
   logout: () => Promise<void>;
+  /** 権限があるか。鍵付きの画面を開けているあいだは、開けたときの操作（オーナーと同じ）で答える */
   can: (...caps: string[]) => boolean;
+  /** 鍵を開ける前の権限（タブレットの表で決めた操作）。鍵付きかどうかの判定に使う */
+  baseCan: (...caps: string[]) => boolean;
+  unlock: TabletUnlock | null;
+  setUnlock: (u: TabletUnlock | null) => void;
 };
 
 const SessionContext = createContext<SessionState | null>(null);
@@ -26,9 +37,17 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [storeEpoch, setStoreEpoch] = useState(0);
   const storeIdRef = useRef<number | null>(null);
   storeIdRef.current = storeId;
+  const [unlock, setUnlockState] = useState<TabletUnlock | null>(null);
+  const unlockRef = useRef<TabletUnlock | null>(null);
+  const setUnlock = useCallback((u: TabletUnlock | null) => {
+    // 送る鍵はすぐに切り替える（画面の描画を待たずに、次の API から付け外しする）
+    unlockRef.current = u;
+    setUnlockState(u);
+  }, []);
 
   useEffect(() => {
     setStoreIdGetter(() => storeIdRef.current);
+    setUnlockTokenGetter(() => unlockRef.current?.token ?? null);
   }, []);
 
   const refresh = useCallback(async (): Promise<Me | null> => {
@@ -65,14 +84,21 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     refresh().catch(() => setLoading(false));
     const onAuth = () => {
+      setUnlock(null);
       setMe(null);
       setStoreId(null);
     };
+    const onLocked = () => setUnlock(null);
     window.addEventListener("yorumiru:auth-required", onAuth);
-    return () => window.removeEventListener("yorumiru:auth-required", onAuth);
-  }, [refresh]);
+    window.addEventListener("yorumiru:tablet-locked", onLocked);
+    return () => {
+      window.removeEventListener("yorumiru:auth-required", onAuth);
+      window.removeEventListener("yorumiru:tablet-locked", onLocked);
+    };
+  }, [refresh, setUnlock]);
 
   const setStore = useCallback(async (id: number | null) => {
+    setUnlock(null);
     if (id !== null) {
       await api("/api/auth/select-store", { method: "POST", body: { store_id: id }, storeId: "none" });
     }
@@ -85,9 +111,10 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     setStoreId(id);
     // 店舗切替時に前の店舗の画面情報を残さないため、配下を再マウントする
     setStoreEpoch((n) => n + 1);
-  }, []);
+  }, [setUnlock]);
 
   const logout = useCallback(async () => {
+    setUnlock(null);
     try {
       await api("/api/auth/logout", { method: "POST", storeId: "none" });
     } finally {
@@ -99,11 +126,15 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         /* ignore */
       }
     }
-  }, []);
+  }, [setUnlock]);
 
   const store = useMemo(() => me?.stores.find((s) => s.id === storeId) ?? null, [me, storeId]);
 
-  const can = useCallback((...caps: string[]) => !!store && caps.every((c) => store.caps.includes(c)), [store]);
+  const baseCan = useCallback((...caps: string[]) => !!store && caps.every((c) => store.caps.includes(c)), [store]);
+  const can = useCallback(
+    (...caps: string[]) => (unlock && store?.is_tablet ? caps.every((c) => unlock.caps.includes(c)) : baseCan(...caps)),
+    [unlock, store, baseCan],
+  );
 
   const value: SessionState = {
     me,
@@ -114,6 +145,9 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     setStore,
     logout,
     can,
+    baseCan,
+    unlock,
+    setUnlock,
   };
 
   return (

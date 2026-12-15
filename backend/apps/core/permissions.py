@@ -162,6 +162,7 @@ class StoreAccess:
     role: str          # operator / owner / admin / manager / staff / cast
     read_only: bool    # 停止中などで閲覧のみ
     is_tablet: bool = False  # 店舗タブレット用アカウント（会社オーナー・運営者は False）
+    unlocked: bool = False   # タブレットで鍵付きの画面を暗証番号で開けている（caps はオーナーと同じ。apps/core/tablet.py）
 
     def has(self, *caps: str) -> bool:
         return all(c in self.caps for c in caps)
@@ -226,9 +227,16 @@ def resolve_store_access(user, store_id, *, request=None) -> StoreAccess:
     caps = (ROLE_CAPS[sm.role] if sm else frozenset()) | (GRANT_ROLE_CAPS.get(grole, frozenset()) if grole else frozenset())
     if sm is not None and sm.is_tablet:
         # 店舗タブレット用アカウント: 役割ではなく、店舗設定「権限」のタブレットの列（いつも持つ操作 ＋ 許可した操作）で決める
+        from . import tablet
         from .tablet import tablet_caps
 
         caps = tablet_caps(store) | (GRANT_ROLE_CAPS.get(grole, frozenset()) if grole else frozenset())
+        token = request.headers.get(tablet.UNLOCK_HEADER) if request is not None else None
+        if token:
+            # 鍵付きの画面を暗証番号で開けているあいだは、オーナーと同じ操作（画面を移ると画面側が鍵を捨てる）
+            if not tablet.unlock_enabled(company) or not tablet.check_unlock_token(token, user, store):
+                raise ApiError("tablet_locked", "暗証番号で開けた時間が過ぎました。もう一度暗証番号を入れてください。", status=403)
+            return StoreAccess(store, company, caps | tablet.UNLOCKED_CAPS, sm.role, read_only=False, is_tablet=True, unlocked=True)
     if sm is not None and sm.role == StoreRole.MANAGER:
         # 店長の領収書承認は店舗設定で許可した場合だけ（既定は不可）
         st = getattr(store, "settings", None)

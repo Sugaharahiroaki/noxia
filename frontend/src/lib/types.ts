@@ -16,6 +16,10 @@ export type StoreInfo = {
   is_tablet: boolean;
   /** タブレットに出す画面（URL のキー。店舗設定の「タブレット」で決める） */
   tablet_menu: string[];
+  /** タブレットで、表にない画面も暗証番号（会計の取消と同じ）で開けるか（会社ごと。サーバーの apps/core/tablet.py） */
+  tablet_unlock?: boolean;
+  /** 鍵を開けたときの操作（オーナーと同じ）。鍵付きの項目をメニューに出すかの判定に使う */
+  unlock_caps?: string[];
   /** 店舗の事業者（会計設定で対応付けたもの）。申告方法で経理メニューを出し分ける */
   taxpayer?: { id: number; name: string; entity_type: "corporation" | "sole_proprietor"; filing_method: "" | "freee" | "nta_corner" } | null;
 };

@@ -7,8 +7,16 @@
 - 操作（StoreSettings.tablet_ops）: タブレットに許可する操作。API の権限（ケイパビリティ）として効く（permissions.resolve_store_access）。
   None なら既定（これまでの店舗管理者と同じ操作）。
 - 変えられるのは会社オーナー（会社管理者・運営者）だけ。タブレットは同じ表を見るだけ。
+- 鍵付きの画面（UNLOCK_BY_COMPANY で決めた会社だけ）: 表でチェックしていない画面もタブレットのメニューに 🔒 付きで出し、
+  会計の取消と同じ 4 桁の暗証番号を入れると、その画面にいるあいだだけオーナーと同じ操作ができる（画面を移ればまた鍵）。
+  暗証番号が合うと署名付きの鍵（issue_unlock_token）を返し、画面はその画面にいるあいだだけ X-Tablet-Unlock ヘッダーで送る。
+  サーバーは鍵が正しければ caps を UNLOCKED_CAPS にする（permissions.resolve_store_access）。
 """
 from __future__ import annotations
+
+import hashlib
+
+from django.core import signing
 
 from . import permissions as P
 
@@ -148,3 +156,43 @@ def items_json() -> list[dict]:
 
 def ops_json() -> list[dict]:
     return [{"key": k, "label": label, "default": d} for k, label, _c, d in TABLET_OPS]
+
+
+# --- 鍵付きの画面（暗証番号で開ける） -------------------------------------------------
+# 会社コード → 表にない画面を暗証番号で開けるか。チャットで頼まれたらここを直して push する（店舗設定のスイッチは作らない）。
+# 一覧に無い会社は DEFAULT_UNLOCK（開けない = 表でチェックした画面だけ）。
+UNLOCK_BY_COMPANY: dict[str, bool] = {
+    "pixis": True,  # LOUNGE PIXIS（2026-12-15 ユーザーの依頼「今出している画面以外は全部 PW を入れて見られるように」）
+}
+DEFAULT_UNLOCK = False
+# 開けたあとの操作: 会社オーナーと同じ（経理・確定申告も含む）。店舗の追加・招待は会社の画面なので外す。
+# 権限の表・タブレット用アカウント・暗証番号の変更は、役割（会社オーナー）で判定しているので、開けても変えられない
+UNLOCKED_CAPS: frozenset[str] = P.OWNER_CAPS - {P.CAP_COMPANY_MANAGE}
+UNLOCK_HEADER = "X-Tablet-Unlock"
+UNLOCK_SALT = "noxia.tablet-unlock"
+# 鍵の有効時間。画面を移れば画面側で捨てる（= 開くたびに暗証番号）。これは開いたまま置かれたときの保険
+UNLOCK_MAX_AGE = 60 * 60
+
+
+def unlock_enabled(company) -> bool:
+    return bool(UNLOCK_BY_COMPANY.get(getattr(company, "code", None), DEFAULT_UNLOCK))
+
+
+def _pin_stamp(store) -> str:
+    """暗証番号のハッシュから作る印。暗証番号を変える・外すと、それまでの鍵は使えなくなる。"""
+    from .models import StoreSettings
+
+    h = StoreSettings.objects.filter(store=store).values_list("void_pin_hash", flat=True).first() or ""
+    return hashlib.sha256(h.encode()).hexdigest()[:16]
+
+
+def issue_unlock_token(user, store, screen: str) -> str:
+    return signing.dumps({"u": user.id, "s": store.id, "p": _pin_stamp(store), "k": screen}, salt=UNLOCK_SALT, compress=True)
+
+
+def check_unlock_token(token: str, user, store) -> bool:
+    try:
+        data = signing.loads(token, salt=UNLOCK_SALT, max_age=UNLOCK_MAX_AGE)
+    except signing.BadSignature:  # 期限切れ（SignatureExpired）も含む
+        return False
+    return isinstance(data, dict) and data.get("u") == user.id and data.get("s") == store.id and data.get("p") == _pin_stamp(store)

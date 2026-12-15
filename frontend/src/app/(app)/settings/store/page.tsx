@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { RequireCaps } from "@/components/common";
 import { DesignationSettings } from "@/components/DesignationSettings";
 import { PrinterSettingsTab } from "@/components/PrinterSettings";
@@ -10,7 +10,7 @@ import { AuditTab } from "@/components/settings/AuditLog";
 import { BacksTab } from "@/components/settings/BackRules";
 import { CashItemsCard, TermsCard } from "@/components/settings/CashItemsTerms";
 import { MASTER_SECTIONS, MasterEditor, type Ctx } from "@/components/settings/MasterEditor";
-import { HUB_GROUPS, HUB_SECTIONS, settingsHref, type HubSection } from "@/components/settings/sections";
+import { HUB_GROUPS, HUB_SECTIONS, SETTINGS_HREF, settingsHref, type HubSection } from "@/components/settings/sections";
 import {
   BackTimingCard,
   HOURS_FORM,
@@ -25,6 +25,7 @@ import {
   WAGE_TIME_FORM,
   WageTimeNotes,
 } from "@/components/settings/SettingsPanes";
+import { TabletLock } from "@/components/TabletLock";
 import { TabletPermissionsTab, TabletSettingsTab } from "@/components/TabletSettings";
 import { TerminalSettingsTab } from "@/components/TerminalSettings";
 import { useToast } from "@/components/Toast";
@@ -41,6 +42,7 @@ import { useLoad } from "@/lib/useLoad";
  * 卓・セット構成・料金計算・プリンター・指名は、2 か所にあったものを 1 つにした。
  * 開く項目は URL の ?s=（項目のキー）で決まる。読むのは settings.view、書くのは項目ごとの権限（settings.edit・catalog.edit・backs.rules.edit）。
  * タブレット用アカウントには、権限の表でチェックした分の項目だけを出す（components/settings/sections.ts の tabletKeys）。
+ * 鍵付きの画面を開ける会社のタブレットは、チェックのない項目も 🔒 付きで出し、選ぶと暗証番号を聞く（項目ごと。ほかの項目に移るとまた鍵）。
  */
 export default function StoreSettingsPage() {
   return (
@@ -60,7 +62,7 @@ const RELATED: { href: string; label: string; anyCaps: string[] }[] = [
 ];
 
 function Hub() {
-  const { can, store } = useSession();
+  const { can, baseCan, store, unlock, setUnlock } = useSession();
   const tabletMenu = useTabletMenu();
   const router = useRouter();
   const params = useSearchParams();
@@ -75,8 +77,19 @@ function Hub() {
   const categories = useLoad<Category[]>("/api/store/categories");
   const ctx: Ctx = { categories: categories.data ?? [] };
 
-  const sections = HUB_SECTIONS.filter((s) => (!s.anyCaps || s.anyCaps.some((c) => can(c))) && (!tabletMenu.tablet || s.tabletKeys.some((k) => tabletMenu.keys.includes(k))));
-  const section = sections.find((s) => s.key === params.get("s")) ?? sections[0];
+  // 表で出せる項目（鍵を開ける前の権限で決める）。鍵付きの画面を開ける会社のタブレットは、表にない項目も 🔒 付きで出す
+  // （タブレット用アカウントの項目は会社オーナーだけが使うので出さない）。店舗設定ごと鍵で開けたとき（hubOpen）は全部開いている
+  const freeOf = (s: HubSection) => (!s.anyCaps || s.anyCaps.some((c) => baseCan(c))) && (!tabletMenu.tablet || s.tabletKeys.some((k) => tabletMenu.keys.includes(k)));
+  const unlockCan = (c: string) => (store?.unlock_caps ?? []).includes(c);
+  const hubOpen = unlock?.key === SETTINGS_HREF;
+  const lockedOf = (s: HubSection) => tabletMenu.unlockable && !hubOpen && !freeOf(s) && unlock?.key !== settingsHref(s.key);
+  const sections = HUB_SECTIONS.filter((s) => freeOf(s) || (tabletMenu.unlockable && s.tabletKeys.length > 0 && (!s.anyCaps || s.anyCaps.some(unlockCan))));
+  const section = sections.find((s) => s.key === params.get("s")) ?? sections.find((s) => !lockedOf(s)) ?? sections[0];
+  // 項目ごとに開けた鍵は、ほかの項目に移ったら捨てる（開くたびに暗証番号）
+  const sectionKey = section?.key;
+  useEffect(() => {
+    if (unlock && unlock.key.startsWith(`${SETTINGS_HREF}?`) && unlock.key !== settingsHref(sectionKey)) setUnlock(null);
+  }, [sectionKey, unlock, setUnlock]);
   const word = q.trim();
   const shown = word ? sections.filter((s) => `${s.label} ${s.sub ?? ""} ${s.keywords} ${s.group}`.includes(word)) : sections;
   const related = RELATED.filter((r) => r.anyCaps.some((c) => can(c)) && tabletMenu.allows(r.href));
@@ -133,7 +146,7 @@ function Hub() {
                     {g}
                   </div>
                   {items.map((s) => (
-                    <NavButton key={s.key} section={s} on={s.key === section.key} onClick={() => go(s.key)} />
+                    <NavButton key={s.key} section={s} on={s.key === section.key} locked={lockedOf(s)} onClick={() => go(s.key)} />
                   ))}
                 </div>
               );
@@ -152,7 +165,13 @@ function Hub() {
             )}
           </div>
         </nav>
-        <SectionBody key={section.key} section={section} ctx={ctx} onCategoriesChanged={() => categories.reload()} onDirty={onDirty} setSave={setSave} />
+        {lockedOf(section) ? (
+          <div className="overflow-y-auto" style={PANE}>
+            <TabletLock compact screen={settingsHref(section.key)} label={`店舗設定: ${section.label}`} />
+          </div>
+        ) : (
+          <SectionBody key={section.key} section={section} ctx={ctx} onCategoriesChanged={() => categories.reload()} onDirty={onDirty} setSave={setSave} />
+        )}
       </div>
       {pending && (
         <ConfirmDialog title="保存していない変更があります" confirmLabel="保存せずに移る" danger onCancel={() => setPending(null)} onConfirm={() => move(pending)}>
@@ -165,7 +184,7 @@ function Hub() {
   );
 }
 
-function NavButton({ section, on, onClick }: { section: HubSection; on: boolean; onClick: () => void }) {
+function NavButton({ section, on, locked, onClick }: { section: HubSection; on: boolean; locked?: boolean; onClick: () => void }) {
   return (
     <button
       className={`w-full rounded-xl px-2 py-1 text-left ${on ? "pos-selected" : ""}`}
@@ -173,7 +192,14 @@ function NavButton({ section, on, onClick }: { section: HubSection; on: boolean;
       onClick={onClick}
       aria-current={on ? "page" : undefined}
     >
-      <span className="block font-bold leading-tight">{section.label}</span>
+      <span className="block font-bold leading-tight">
+        {section.label}
+        {locked && (
+          <span className="ml-1" aria-label="（暗証番号）">
+            🔒
+          </span>
+        )}
+      </span>
       {section.sub && (
         <span className="block text-xs leading-tight truncate" style={{ opacity: 0.75 }}>
           {section.sub}

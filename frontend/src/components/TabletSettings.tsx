@@ -26,6 +26,8 @@ type TabletData = {
   owner_only: string[];
   /** 会社オーナー・会社管理者・運営者だけ true（タブレット・店舗管理者は見るだけ） */
   can_edit: boolean;
+  /** チェックのない画面も、会計の取消と同じ暗証番号で開ける会社か（会社ごとにサーバーで決める） */
+  unlock_enabled?: boolean;
 };
 const GROUPS = ["営業", "管理", "設定", "経理"];
 
@@ -398,6 +400,11 @@ export function TabletPermissionsTab() {
                   ? " 保存すると、タブレットには 1 分ほどで（画面に戻ったときはすぐ）反映されます。"
                   : " 変更はパソコンで会社オーナーが行います（ここでは見るだけです）。"}
               </p>
+              {d.unlock_enabled && (
+                <p className="text-sm font-semibold mt-1" data-testid="tablet-unlock-note">
+                  🔒 この店舗のタブレットでは、チェックのない画面もメニューに 🔒 付きで出て、会計の取消と同じ 4 桁の暗証番号を入れると開けます。開けた画面ではオーナーと同じ操作ができ、ほかの画面に移るとまた鍵がかかります（権限の表・暗証番号・タブレット用アカウントの変更はパソコンのオーナーだけ）。
+                </p>
+              )}
               {changed && (
                 <p className="text-sm font-semibold mt-1" role="status" style={{ color: "var(--color-warn)" }}>
                   まだ保存していません。
