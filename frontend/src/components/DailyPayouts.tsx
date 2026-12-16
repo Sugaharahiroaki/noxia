@@ -814,7 +814,7 @@ const ADDITION_QUICK = [1000, 3000, 5000, 10000];
 
 /**
  * お渡しにプラスする額（会社ごと: row.payout_addition）。打った額でのお渡しの見込みをサーバーに聞く
- * （/api/staff/daily-payouts?employee=&addition=。源泉所得税・控除・端数はサーバーの計算のまま。厚生費などの % はプラス分にかけない）。
+ * （/api/staff/daily-payouts?employee=&addition=。源泉所得税・控除・端数はサーバーの計算のまま。厚生費などの % はプラス分にもかかる）。
  * row: 打った額の見込み（読み込み中・失敗のときは null）。打っていないときは元の row
  */
 function useAddition(row: DailyPayout, previewBase: string | undefined) {
@@ -993,7 +993,7 @@ function PayConfirm({
               disabled={busy}
             />
             <p className="text-sm" style={{ color: "var(--color-muted)" }}>
-              打った額だけお渡しが増えます（厚生費などの % はプラスした額にはかかりません）。バックの調整（ボーナス）として記録されます。
+              厚生費などの % はプラスした額にもかかります（お渡しの額は差し引いたあとの額です）。バックの調整（ボーナス）として記録されます。
             </p>
             {add.error && (
               <p className="font-bold" role="alert" style={{ color: "var(--color-danger)" }}>

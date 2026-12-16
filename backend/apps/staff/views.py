@@ -684,12 +684,8 @@ def _settlement(store, emp, start, end, *, selected, manual_withholding=None, lo
     stmt = payroll.compute_statement(store, emp, start, end)
     payments = payroll._payments_qs(store, emp, start, end)
     deducted = compensation.deducted_by_code([{"deduction_items": p.deduction_items} for p in payments])
-    from .payout_addition import total_for_period
-
-    # 厚生費などの % の控除は、お渡しのプラスを除いた報酬にかける（日払いと同じ）
     st, options = accounting.settle_period_payment(
-        store, emp, start=start, end=end, remaining_gross=D(stmt["balance_amount"]),
-        period_gross=D(stmt["gross_amount"]) - total_for_period(store, emp, start, end),
+        store, emp, start=start, end=end, remaining_gross=D(stmt["balance_amount"]), period_gross=D(stmt["gross_amount"]),
         worked_days=stmt["worked_days"], deducted=deducted, selected=selected, paid_on=timezone.localdate(), manual_withholding=manual_withholding, lock=lock,
         round_net=True,
     )
@@ -1031,7 +1027,8 @@ class DailyPayoutPayView(APIView):
     「渡した」: レジ現金からの出金（日払い）と従業員への支払記録を同時に1件作る。
     expected_amount（画面に出ていた未渡し額）と現在の額が違えば拒否し、古い画面での二重払いを防ぐ。
     addition（お渡しのプラス、会社ごと）: 計算したお渡し額に足す額。その勤務日の確定バックの調整として残してから計算し直し、
-      expected_amount（プラスしたあとの額）と照合する。理由は addition_reason（任意）。日払いの人の全額を渡すときだけ使える。
+      expected_amount（プラスしたあとの額。厚生費などの % の控除はプラスした額にもかかる）と照合する。理由は addition_reason（任意）。
+      日払いの人の全額を渡すときだけ使える。
     """
 
     def get_permissions(self):
@@ -1081,7 +1078,7 @@ class DailyPayoutPayView(APIView):
 
             reason = str(request.data.get("addition_reason") or "").strip()
             added_entry = record_addition(store, emp, work_date, addition, reason=reason, user=request.user)
-            # プラスした額を報酬に入れて計算し直す（厚生費などの % の控除はプラスした額にかけない）
+            # プラスした額を報酬に入れて計算し直す（厚生費などの % の控除はプラスした額にもかかる）
             info = payroll.daily_payout(store, emp, work_date, selected_deductions=selected)
             remaining = D(info["remaining_amount"])
         daily_due = D(info["daily_due_amount"])

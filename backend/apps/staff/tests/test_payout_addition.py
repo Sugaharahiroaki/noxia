@@ -2,7 +2,7 @@
 お渡しのプラス（staff.payout_addition、会社ごと。いまは会社コード pixis だけ）。
 
 - 日払いの「渡した」で、計算したお渡し額に任意の額を足して渡す。足した額はその勤務日の確定バックの調整として残る
-- 厚生費などの % の控除は、プラスした額にはかけない（打った額だけお渡しが増える）
+- 厚生費などの % の控除は、プラスした額にもかける（7,000 プラスすると厚生費 10% が 700 増える）
 - 確認画面の見込み（GET ?employee=&addition=）は DB を変えない
 - お渡しを取り消すと、プラスした額も打ち消す
 - 一覧に無い会社では使えない。別の店舗の従業員の ID では使えない
@@ -46,7 +46,7 @@ class PayoutAdditionTests(TestCase):
         return (client or self.manager).get(f"/api/staff/daily-payouts?date={self.today.isoformat()}&employee={emp.id}&addition={addition}")
 
     # --- 見込み ------------------------------------------------------------------------------
-    def test_preview_adds_without_deduction_and_changes_nothing(self):
+    def test_preview_adds_with_deduction_and_changes_nothing(self):
         r = self.manager.get(f"/api/staff/daily-payouts?date={self.today.isoformat()}")
         self.assertTrue(r.json()["payout_addition"])
         self.assertTrue(payout(self.manager, self.cast, self.today)["payout_addition"])
@@ -55,10 +55,10 @@ class PayoutAdditionTests(TestCase):
         row = r.json()["rows"][0]
         self.assertEqual(D(row["gross_amount"]), D(15720))
         self.assertEqual((D(row["back_confirmed"]), D(row["addition_amount"])), (D(2720), D(7000)))
-        # 厚生費は 8,720 の 10% のまま（プラスした 7,000 にはかけない）→ 7,840 ＋ 7,000
-        self.assertEqual([(d["label"], D(d["amount"])) for d in row["tax"]["other_deductions"]], [("厚生費", D(872))])
-        self.assertEqual(D(row["remaining_amount"]), D(14840))
-        self.assertEqual(D(row["daily_due_amount"]), D(14840))
+        # 厚生費はプラスした額も含めた 15,720 の 10% = 1,572 → 14,148 → 14,140（10円未満切り捨て）
+        self.assertEqual([(d["label"], D(d["amount"])) for d in row["tax"]["other_deductions"]], [("厚生費", D(1572))])
+        self.assertEqual(D(row["remaining_amount"]), D(14140))
+        self.assertEqual(D(row["daily_due_amount"]), D(14140))
         # 報酬の内訳（源泉徴収の対象）にも入る
         self.assertIn(("back_adjustment", D(9720)), [(i["code"], D(i["amount"])) for i in row["items"]])
         self.assertFalse(additions(self.cast).exists())
@@ -68,13 +68,13 @@ class PayoutAdditionTests(TestCase):
 
     # --- 渡す --------------------------------------------------------------------------------
     def test_pay_with_addition(self):
-        r = pay(self.manager, self.cast, self.today, addition=7000, addition_reason="がんばったので", expected_amount="14840")
+        r = pay(self.manager, self.cast, self.today, addition=7000, addition_reason="がんばったので", expected_amount="14140")
         self.assertEqual(r.status_code, 201, r.content)
         body = r.json()
-        self.assertEqual((D(body["amount"]), D(body["addition_amount"])), (D(14840), D(7000)))
-        self.assertEqual([(d["label"], D(d["amount"])) for d in body["other_deductions"]], [("厚生費", D(872)), ("端数（10円未満）", D(8))])
+        self.assertEqual((D(body["amount"]), D(body["addition_amount"])), (D(14140), D(7000)))
+        self.assertEqual([(d["label"], D(d["amount"])) for d in body["other_deductions"]], [("厚生費", D(1572)), ("端数（10円未満）", D(8))])
         ep = EmployeePayment.objects.get(employee=self.cast)
-        self.assertEqual((ep.amount, ep.deduction_amount, ep.cash_movement.amount), (D(14840), D(880), D(14840)))
+        self.assertEqual((ep.amount, ep.deduction_amount, ep.cash_movement.amount), (D(14140), D(1580), D(14140)))
         [entry] = additions(self.cast)
         self.assertEqual((entry.kind, entry.status, entry.amount, entry.business_date), ("adjustment", "confirmed", D(7000), self.today))
         self.assertEqual((entry.reason, entry.rule_snapshot["payment_id"]), ("がんばったので", ep.id))
@@ -84,7 +84,7 @@ class PayoutAdditionTests(TestCase):
         self.assertEqual((D(str(log.changes["addition"])), log.changes["addition_reason"]), (D(7000), "がんばったので"))
 
     def test_reason_is_optional(self):
-        r = pay(self.manager, self.cast, self.today, addition="3000", expected_amount="10840")
+        r = pay(self.manager, self.cast, self.today, addition="3000", expected_amount="10540")   # 11,720 − 厚生費 1,172 = 10,548 → 10,540
         self.assertEqual(r.status_code, 201, r.content)
         self.assertEqual(additions(self.cast).get().reason, "お渡しのプラス")
 
@@ -96,16 +96,17 @@ class PayoutAdditionTests(TestCase):
         self.assertFalse(EmployeePayment.objects.filter(employee=self.cast).exists())
 
     def test_after_partial_payment(self):
-        """一部を渡したあとの残りにもプラスできる（厚生費は差し引き済み）"""
+        """一部を渡したあとの残りにもプラスできる（厚生費はプラスした分の 10% だけ追加で引く）"""
         self.assertEqual(pay(self.manager, self.cast, self.today, amount=5000).status_code, 201)   # 5,000 ＋ 厚生費 872
         row = self.preview(1000).json()["rows"][0]
-        self.assertEqual(D(row["remaining_amount"]), D(3840))   # 残り 2,848 ＋ 1,000 = 3,848 → 3,840
-        r = pay(self.manager, self.cast, self.today, addition=1000, expected_amount="3840")
+        # 残り 2,848 ＋ 1,000 = 3,848 − 厚生費の残り 100（9,720 の 10% 972 − 引いた 872）= 3,748 → 3,740
+        self.assertEqual(D(row["remaining_amount"]), D(3740))
+        r = pay(self.manager, self.cast, self.today, addition=1000, expected_amount="3740")
         self.assertEqual(r.status_code, 201, r.content)
         self.assertEqual(payout(self.manager, self.cast, self.today)["status"], "paid")
 
     def test_void_reverses_addition(self):
-        r = pay(self.manager, self.cast, self.today, addition=7000, expected_amount="14840")
+        r = pay(self.manager, self.cast, self.today, addition=7000, expected_amount="14140")
         mv_id = r.json()["cash_movement_id"]
         r = self.owner.post(f"/api/cash/movements/{mv_id}/void", {"reason": "まちがい"}, format="json")
         self.assertEqual(r.status_code, 200, r.content)
@@ -115,18 +116,18 @@ class PayoutAdditionTests(TestCase):
         row = payout(self.manager, self.cast, self.today)
         self.assertEqual((row["status"], D(row["gross_amount"]), D(row["addition_amount"]), D(row["remaining_amount"])), ("ready", D(8720), D(0), D(7840)))
         # 渡し直すとき、また別にプラスできる
-        r = pay(self.manager, self.cast, self.today, addition=2000, expected_amount="9840")
+        r = pay(self.manager, self.cast, self.today, addition=2000, expected_amount="9640")   # 10,720 − 厚生費 1,072 = 9,648 → 9,640
         self.assertEqual(r.status_code, 201, r.content)
         self.assertEqual(D(payout(self.manager, self.cast, self.today)["addition_amount"]), D(2000))
 
-    def test_settlement_excludes_addition_from_deduction_base(self):
-        """締め払いの厚生費も、プラスした額を除いた報酬にかける"""
+    def test_settlement_does_not_deduct_twice(self):
+        """締め払いの厚生費もプラスした額を含めた報酬にかけ、日払いで引いた分は二重に引かない"""
         yesterday = self.today - timedelta(days=1)
         work(self.fx.store, self.cast, yesterday, hours=4, back=2720)
-        self.assertEqual(pay(self.manager, self.cast, self.today, addition=7000, expected_amount="14840").status_code, 201)
+        self.assertEqual(pay(self.manager, self.cast, self.today, addition=7000, expected_amount="14140").status_code, 201)
         r = self.manager.get(f"/api/staff/settlements?employee={self.cast.id}&from={yesterday.isoformat()}&to={self.today.isoformat()}")
         self.assertEqual(r.status_code, 200, r.content)
-        # 期間の報酬 8,720 ＋ 15,720。厚生費は (24,440 − 7,000) の 10% = 1,744 − 差し引き済み 872 = 872
+        # 期間の報酬 8,720 ＋ 15,720 = 24,440。厚生費は 10% = 2,444 − 日払いで引いた 1,572 = 872
         self.assertEqual((D(r.json()["remaining_gross"]), [(d["label"], D(d["amount"])) for d in r.json()["deductions"]][0]), (D(8720), ("厚生費", D(872))))
 
     # --- 断る --------------------------------------------------------------------------------

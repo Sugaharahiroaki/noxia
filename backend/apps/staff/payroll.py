@@ -369,7 +369,7 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
     月払いの人（契約の支払方法が月払い）: 退勤後の status は monthly（今日渡す額 0・締めに回す額 = その日の報酬の未精算分）。
       お渡し待ちに数えず、レジ締めの「未渡し」にも出さない。
     お渡しのプラス（staff.payout_addition、会社ごと）: その日にプラスした額は確定バックの調整として報酬総額に入り、addition_amount に出す
-      （back_confirmed からは除く）。厚生費などの % の控除は、プラスした額を除いた報酬にかける。
+      （back_confirmed からは除く）。厚生費などの % の控除は、プラスした額も含めた報酬にかける。
       addition: まだ記録していないプラスの額（「渡した」の確認画面で打った額）。その額をプラスしたときの見込みを返す（DB は変えない）。
     その日に額を決める日払いの人（店舗設定 daily_pay_custom）: 退勤後の status は custom（pay_plan = daily_custom）。
       お渡し待ちに数えず、レジ締めの「未渡し」にも出さない。渡せる額は月の残り（custom_pay.state）で決まり、ここでは出さない
@@ -458,7 +458,7 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
             # その日に額を決める日払いは、その日の分ではなく月の残りで計算する（custom_pay）ので、ここでは源泉・控除を出さない
             tax = payout_tax_preview(store, employee, work_date, items=items, gross_day=gross, remaining_gross=remaining_gross,
                                      deducted=compensation.deducted_by_code([{"deduction_items": p.deduction_items} for p in payments]),
-                                     selected=selected_deductions, deduction_base=gross - added - extra)
+                                     selected=selected_deductions)
             if remaining_gross > 0:
                 remaining = D(tax["net_amount"])
     # 日払い＋締め払い: 今日渡すのは固定額まで。残りは締めに回す

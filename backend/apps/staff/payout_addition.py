@@ -5,7 +5,7 @@
   会社ごとの設定は NOXIA 側（開発）でこの一覧を直して main に push して変える。会社の画面・運営者画面・DB には持たない
 - プラスした額は、その勤務日の確定バックの「調整」（BackEntry kind="adjustment"、rule_snapshot の payout_addition）として残す。
   報酬総額・支払集計・仕訳・集計（ボーナス）に入り、源泉所得税を差し引く店舗では源泉徴収の対象にもなる
-- 厚生費などの % の控除は、プラスした額にはかけない（打った額だけお渡しが増える）。控除の計算のもとは 報酬総額 − プラスした額
+- 厚生費などの % の控除は、プラスした額にもかける（2026-12-16 の依頼。¥7,000 プラスすると厚生費 10% が ¥700 増え、お渡しは ¥6,300 増える）
 - そのお渡しを取り消す（レジの出金の取消）と、プラスした額も打ち消す（打消しの記録を同じ勤務日に残す）
 """
 from __future__ import annotations
@@ -44,11 +44,6 @@ def _entries(store, employee):
 def total_for_day(store, employee, work_date: date) -> Decimal:
     """その勤務日にプラスした額（打ち消した分を除く）。"""
     return _entries(store, employee).filter(business_date=work_date).aggregate(s=Sum("amount"))["s"] or ZERO
-
-
-def total_for_period(store, employee, start: date, end: date) -> Decimal:
-    """期間にプラスした額（打ち消した分を除く）。締め払いの控除の計算のもとから除く。"""
-    return _entries(store, employee).filter(business_date__gte=start, business_date__lte=end).aggregate(s=Sum("amount"))["s"] or ZERO
 
 
 def record(store, employee, work_date: date, amount: Decimal, *, reason: str, user):
