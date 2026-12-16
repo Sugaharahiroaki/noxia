@@ -124,6 +124,14 @@ class ReceiptFlowTests(TestCase):
         self.assertEqual(r.status_code, 200, r.content)
         self.assertEqual(r.json()["status"], "pending")
         self.assertEqual(r.json()["total_amount"], "5000.00")
+        # 確認待ち（登録済み）はもう一度は登録できない。直した内容の保存はできる
+        v = r.json()["version"]
+        r = self.staff.post(f"/api/expenses/receipts/{d['id']}/submit", {"version": v}, format="json", **key())
+        self.assertEqual(r.status_code, 409, r.content)
+        self.assertIn("もう登録済みです", r.json()["error"]["message"])
+        r = self.staff.patch(f"/api/expenses/receipts/{d['id']}", {"vendor": "直した支払先", "version": v}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual((r.json()["status"], r.json()["vendor"]), ("pending", "直した支払先"))
 
     def test_ai_failure_falls_back_to_manual(self):
         self.enable_ai()

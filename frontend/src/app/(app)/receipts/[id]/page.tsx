@@ -10,12 +10,14 @@ import { ConfirmDialog, ErrorBox, Field, PageHeader, Spinner } from "@/component
 import { api, ApiError, newIdempotencyKey } from "@/lib/api";
 import { fmtDateTime, yen } from "@/lib/format";
 import { PAYMENT_METHODS, STATUS_BADGE, statusLabel, type Receipt, type ReceiptEvent, type ReceiptFull, type ReceiptPaymentMethod } from "@/lib/types_expenses";
+import { useSession } from "@/lib/session";
 import { useLoad } from "@/lib/useLoad";
 
 export default function ReceiptDetailPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
   const toast = useToast();
+  const { can } = useSession();
   const q = useLoad<Receipt & Partial<ReceiptFull>>(`/api/expenses/receipts/${id}`, [id]);
   const events = useLoad<ReceiptEvent[]>(`/api/expenses/receipts/${id}/events`, [id]);
   const [form, setForm] = useState<{ receipt_date: string; total_amount: string; vendor: string; payment_method: ReceiptPaymentMethod; memo: string } | null>(null);
@@ -34,6 +36,7 @@ export default function ReceiptDetailPage() {
   if (q.error) return <ErrorBox error={q.error} onRetry={() => q.reload(false)} />;
   const r = q.data;
   if (!r || !form) return null;
+  const canApprove = can("expenses.approve");
 
   async function save(andSubmit: boolean) {
     if (!r || !form) return;
@@ -143,7 +146,24 @@ export default function ReceiptDetailPage() {
               この登録を取り消す（帳簿からも外します）
             </button>
           )}
-          {r.can_edit && (
+          {r.can_edit && r.status === "pending" && (
+            // 確認待ち = もう登録済み。登録し直しはできない（サーバーが断る）ので、直すのは保存だけ。帳簿に入れるのは承認
+            <div className="grid gap-3 pt-2" data-testid="receipt-pending-actions">
+              <p className="card-2 text-sm">登録済みです。オーナー・経理が「経費・領収書管理」で承認すると帳簿に入ります。</p>
+              {canApprove && (
+                <button className="btn btn-lg btn-primary" disabled={busy} onClick={() => router.push("/accounting/expenses")}>
+                  経費・領収書管理で承認する
+                </button>
+              )}
+              <button className="btn btn-lg" disabled={busy || !form.total_amount || !form.receipt_date} onClick={() => save(false)}>
+                直した内容を保存する
+              </button>
+              <button className="btn btn-ghost" disabled={busy} onClick={() => setConfirmVoid(true)}>
+                この登録を取り消す
+              </button>
+            </div>
+          )}
+          {r.can_edit && r.status !== "pending" && (
             <div className="grid grid-cols-2 gap-3 pt-2">
               <button className="btn btn-lg" disabled={busy} onClick={() => save(false)}>
                 保存だけ

@@ -326,6 +326,8 @@ def update_values(r: ExpenseReceipt, user, data: dict, *, version=None) -> Expen
 @transaction.atomic
 def submit(r: ExpenseReceipt, user, *, version=None) -> ExpenseReceipt:
     r = ExpenseReceipt.objects.select_for_update().get(pk=r.pk)
+    if r.status == ReceiptStatus.PENDING:
+        raise ApiError("invalid_status", "もう登録済みです（確認待ち）。帳簿に入れるのは「経費・領収書管理」での承認です。", status=409)
     if r.status not in (ReceiptStatus.DRAFT, ReceiptStatus.RETURNED, ReceiptStatus.OCR_RUNNING):
         raise ApiError("invalid_status", "この状態では登録できません。", status=409)
     _check_version(r, version)
