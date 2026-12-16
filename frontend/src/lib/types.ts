@@ -582,8 +582,13 @@ export type DailyPayout = {
   send_amount: Money;
   /** 送り 1 件の額（その日に有効な設定）。null = 送りの報酬がない人（退勤のときに件数を聞かない） */
   send_rate: Money | null;
+  /** 確定バック（お渡しのプラスは除く） */
   back_confirmed: Money;
   back_pending: Money;
+  /** その日にお渡しにプラスした額（見込み ?addition= のときは打った額を含む） */
+  addition_amount?: Money;
+  /** 「渡した」の確認画面で、お渡しに任意の額をプラスできるか（会社ごと・日払いの人だけ） */
+  payout_addition?: boolean;
   gross_amount: Money;
   paid_amount: Money;
   withheld_amount: Money;
@@ -699,6 +704,8 @@ export type DailyPayoutList = {
   custom_totals: { count: number; available: Money; previous_count: number; previous_balance: Money };
   totals: { gross: Money; paid: Money; withheld: Money; deducted: Money; remaining: Money; carry: Money; unpaid_count: number; working_count: number; tax_review_count: number };
   withholding_enabled: boolean;
+  /** お渡しに任意の額をプラスできる会社か */
+  payout_addition?: boolean;
   notice: string;
 };
 

@@ -349,6 +349,7 @@ function MyTab({ setSave }: { setSave: (s: SaveState) => void }) {
             <div className="text-sm num" style={{ color: "var(--color-muted)" }}>
               勤務 {fmtWorked(d.today_payout.worked_minutes, d.today_payout.pay_minutes)} {yen(d.today_payout.wage_amount)}
               {d.today_payout.send_count > 0 && ` ＋ 送り ${d.today_payout.send_count}件 ${yen(d.today_payout.send_amount)}`} ＋ バック {yen(d.today_payout.back_confirmed)}
+              {toInt(d.today_payout.addition_amount) > 0 && ` ＋ プラス ${yen(d.today_payout.addition_amount)}`}
             </div>
           </div>
           <div className="ml-auto text-right">

@@ -184,6 +184,18 @@ def daily_items(store, employee, work_date: date, wage_amount: Decimal, send_amo
     return rows
 
 
+def add_item(store, items: list[dict], code: str, amount: Decimal) -> list[dict]:
+    """報酬項目の一覧に額を足す（同じ項目があれば合算）。お渡しのプラスの見込み（まだ記録していない額）に使う。"""
+    rows = [dict(r) for r in items]
+    for r in rows:
+        if r["code"] == code:
+            r["amount"] = str(D(r["amount"]) + D(amount))
+            return rows
+    cfg = pay_items(store.company).get(code) or {"label": code, "withholding_target": True}
+    rows.append({"code": code, "label": cfg["label"], "amount": str(D(amount)), "withholding_target": bool(cfg["withholding_target"])})
+    return rows
+
+
 def target_of(items: list[dict]) -> Decimal:
     return sum((D(i["amount"]) for i in items if i.get("withholding_target")), ZERO)
 

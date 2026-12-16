@@ -33,8 +33,12 @@ def _period(store, employee, start: date, end: date, *, selected: list[str] | No
 
     stmt = payroll.compute_statement(store, employee, start, end)
     payments = payroll._payments_qs(store, employee, start, end)
+    from .payout_addition import total_for_period
+
     args = {
-        "start": start, "end": end, "period_gross": D(stmt["gross_amount"]), "worked_days": stmt["worked_days"],
+        # 厚生費などの % の控除は、お渡しのプラスを除いた報酬にかける（日払いと同じ）
+        "start": start, "end": end, "period_gross": D(stmt["gross_amount"]) - total_for_period(store, employee, start, end),
+        "worked_days": stmt["worked_days"],
         "deducted": compensation.deducted_by_code([{"deduction_items": p.deduction_items} for p in payments]),
         "selected": selected, "paid_on": timezone.localdate(),
     }

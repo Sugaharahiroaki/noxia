@@ -47,10 +47,12 @@ def _scaled_target(amount: Decimal, target_day: Decimal, gross_day: Decimal) -> 
 
 
 def payout_tax_preview(store, employee, work_date: date, *, items: list[dict], gross_day: Decimal, remaining_gross: Decimal,
-                       deducted: dict[str, Decimal], selected: list[str] | None = None, paid_on: date | None = None) -> dict:
+                       deducted: dict[str, Decimal], selected: list[str] | None = None, paid_on: date | None = None,
+                       deduction_base: Decimal | None = None) -> dict:
     """
     未渡しの報酬（remaining_gross）を今渡すときの源泉所得税・その他控除・差引支給額。
     deducted: 同じ勤務日の支払いで差し引き済みの控除（控除ごと）。selected: チェックした店舗の控除項目（None なら既定）。
+    deduction_base: 厚生費などの % の控除のもとにする報酬（None なら gross_day）。お渡しのプラスは除いて渡す（staff.payout_addition）。
     """
     paid_on = paid_on or timezone.localdate()
     enabled = compensation.withholding_enabled(store)
@@ -59,7 +61,8 @@ def payout_tax_preview(store, employee, work_date: date, *, items: list[dict], g
     target_day = compensation.target_of(items)
     ded_rows, options = ([], [])
     if remaining_gross > 0:
-        ded_rows, options = compensation.payout_deductions(store, contract, gross_day, deducted=deducted, selected=selected)
+        base = gross_day if deduction_base is None else D(deduction_base)
+        ded_rows, options = compensation.payout_deductions(store, contract, base, deducted=deducted, selected=selected)
     ded_remaining = sum((D(r["amount"]) for r in ded_rows), ZERO)
     optional = sum((D(r["amount"]) for r in ded_rows if r.get("optional")), ZERO)
     remaining_target = _scaled_target(remaining_gross, target_day, gross_day) if remaining_gross > 0 else ZERO
@@ -169,7 +172,8 @@ def settle_daily_payment(store, employee, work_date: date, info: dict, *, cash_a
     gross_day = D(info["gross_amount"])
     remaining_gross = D(info["remaining_gross"])
     pv = payout_tax_preview(store, employee, work_date, items=items, gross_day=gross_day, remaining_gross=remaining_gross,
-                            deducted=compensation.deducted_by_code(info["payments"]), selected=selected, paid_on=paid_on)
+                            deducted=compensation.deducted_by_code(info["payments"]), selected=selected, paid_on=paid_on,
+                            deduction_base=gross_day - D(info.get("addition_amount") or 0))
     profile = compensation.tax_profile(employee, store, work_date)
     target_day = compensation.target_of(items)
     ded_remaining = D(pv["other_deduction_amount"])

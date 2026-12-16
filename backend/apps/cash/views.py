@@ -275,6 +275,10 @@ class CashMovementVoidView(APIView):
             ep.save(update_fields=["is_voided", "void_reason"])
             # 源泉徴収明細も取消にし、使った控除額を戻す（明細は履歴として残る）
             accounting.on_payment_voided(ep, reason, request.user)
+            # そのお渡しでプラスした額（お渡しのプラス）も打ち消す
+            from apps.staff.payout_addition import reverse_for_payment
+
+            reverse_for_payment(ep, user=request.user, reason=reason)
         audit(request, "cash.movement.void", target=mv, changes={"reason": reason})
         return Response(CashMovementSerializer(mv).data)
 

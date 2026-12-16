@@ -20,8 +20,11 @@ type PayResult = {
   withholding_amount: string;
   other_deduction_amount: string;
   other_deductions: PayoutDeductionRow[];
+  /** お渡しにプラスした額 */
+  addition_amount?: string;
 };
-type PayRequest = { amount?: number; deductions: string[]; expected: number };
+/** addition: お渡しにプラスする額（会社ごと）。additionReason: その理由（任意） */
+type PayRequest = { amount?: number; deductions: string[]; expected: number; addition?: number; additionReason?: string };
 /** その日に額を決める日払い（/api/staff/daily-payouts/custom）の結果 */
 type CustomPayResult = {
   cash_movement_id: number;
@@ -238,11 +241,16 @@ export function DailyPayoutBoard({ compact, workDate, onChanged, namesOnly }: { 
   async function pay(row: DailyPayout, req: PayRequest) {
     const body: Record<string, unknown> = { employee_id: row.employee_id, work_date: row.work_date, expected_amount: String(req.expected), deductions: req.deductions };
     if (req.amount !== undefined) body.amount = req.amount;
+    if (req.addition) {
+      body.addition = req.addition;
+      if (req.additionReason) body.addition_reason = req.additionReason;
+    }
     const r = await api<PayResult>("/api/staff/daily-payouts/pay", { method: "POST", idempotencyKey: newIdempotencyKey(), body });
     await refresh(true);
     toast.show({
       message:
         `${row.employee_name}さんに ${yen(r.amount)} 渡しました（レジから出金）` +
+        (toInt(r.addition_amount) > 0 ? `・うちプラス ${yen(r.addition_amount)}` : "") +
         (settlementPlan(row) && toInt(r.carry_amount) > 0 ? `・残り ${yen(r.carry_amount)} は締めで渡します` : "") +
         (toInt(r.withholding_amount) > 0 ? `・源泉所得税 ${yen(r.withholding_amount)} は預り金` : "") +
         (r.other_deductions.length > 0 ? `・${r.other_deductions.map((d) => `${d.label} ${yen(d.amount)}`).join("・")} を差し引き` : ""),
@@ -388,6 +396,12 @@ export function DailyPayoutBoard({ compact, workDate, onChanged, namesOnly }: { 
               <span>バック</span>
               <span>{yen(r.back_confirmed)}</span>
             </div>
+            {toInt(r.addition_amount) > 0 && (
+              <div className="flex justify-between">
+                <span>プラス</span>
+                <span>{yen(r.addition_amount)}</span>
+              </div>
+            )}
             {toInt(r.back_pending) > 0 && (
               <div className="text-base" style={{ color: "var(--color-muted)" }}>
                 ※ 未確定のバック {yen(r.back_pending)}（未会計・ツケ回収待ち）は含みません
@@ -694,6 +708,7 @@ export function DailyPayoutBoard({ compact, workDate, onChanged, namesOnly }: { 
         <PayConfirm
           row={payTarget.row}
           greeting={payTarget.greeting}
+          previewBase={onePath(payTarget.row.employee_id)}
           onClose={() => setPayTarget(null)}
           onPay={async (req) => {
             await pay(payTarget.row, req);
@@ -794,14 +809,85 @@ export function DailyPayoutBoard({ compact, workDate, onChanged, namesOnly }: { 
   );
 }
 
-function PayConfirm({ row, greeting, onClose, onPay, onReload }: { row: DailyPayout; greeting?: boolean; onClose: () => void; onPay: (req: PayRequest) => Promise<void>; onReload: () => Promise<void> }) {
+/** お渡しにプラスする額の金額ボタン（テンキーの上） */
+const ADDITION_QUICK = [1000, 3000, 5000, 10000];
+
+/**
+ * お渡しにプラスする額（会社ごと: row.payout_addition）。打った額でのお渡しの見込みをサーバーに聞く
+ * （/api/staff/daily-payouts?employee=&addition=。源泉所得税・控除・端数はサーバーの計算のまま。厚生費などの % はプラス分にかけない）。
+ * row: 打った額の見込み（読み込み中・失敗のときは null）。打っていないときは元の row
+ */
+function useAddition(row: DailyPayout, previewBase: string | undefined) {
+  const enabled = Boolean(row.payout_addition && previewBase);
+  const [open, setOpen] = useState(false);
+  const [typed, setTyped] = useState("");
+  const [reason, setReason] = useState("");
+  const [preview, setPreview] = useState<{ n: number; row: DailyPayout } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const n = enabled ? toInt(typed) : 0;
+  useEffect(() => {
+    if (n <= 0 || !previewBase) {
+      setError(null);
+      return;
+    }
+    let alive = true;
+    const t = setTimeout(async () => {
+      try {
+        const list = await api<DailyPayoutList>(`${previewBase}&addition=${n}`);
+        const r = list.rows.find((x) => x.employee_id === row.employee_id);
+        if (alive && r) {
+          setPreview({ n, row: r });
+          setError(null);
+        }
+      } catch (e) {
+        if (alive) setError(errorMessage(e));
+      }
+    }, 250);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [n, previewBase, row.employee_id]);
+  const current = n <= 0 ? row : preview?.n === n ? preview.row : null;
+  return {
+    enabled, open, n, typed, reason, error, row: current,
+    setOpen, setTyped, setReason,
+    clear: () => {
+      setTyped("");
+      setReason("");
+      setOpen(false);
+    },
+  };
+}
+
+function PayConfirm({
+  row: base,
+  greeting,
+  previewBase,
+  onClose,
+  onPay,
+  onReload,
+}: {
+  row: DailyPayout;
+  greeting?: boolean;
+  previewBase?: string;
+  onClose: () => void;
+  onPay: (req: PayRequest) => Promise<void>;
+  onReload: () => Promise<void>;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ message: string; changed: boolean } | null>(null);
+  const add = useAddition(base, previewBase);
+  // プラスの見込みを読み込んでいるあいだは、直前の額のまま（「渡した」は押せない）
+  const row = add.row ?? base;
+  const loading = add.n > 0 && add.row === null;
   const d = useDeductionChecks(row);
   const tax = pendingDeductions(row).tax;
+  const added = toInt(row.addition_amount);
   return (
     <Modal
       title={greeting ? `${row.employee_name}さん、お疲れさまでした` : `${row.employee_name}さんに渡す`}
+      wide={add.open}
       onClose={busy ? undefined : onClose}
       footer={
         <>
@@ -816,12 +902,12 @@ function PayConfirm({ row, greeting, onClose, onPay, onReload }: { row: DailyPay
             <button
               className="btn btn-xl btn-ok"
               style={{ minWidth: 220 }}
-              disabled={busy || d.payNow <= 0}
+              disabled={busy || d.payNow <= 0 || loading || Boolean(add.n > 0 && add.error)}
               onClick={async () => {
                 setBusy(true);
                 setError(null);
                 try {
-                  await onPay({ deductions: d.checked, expected: d.net });
+                  await onPay({ deductions: d.checked, expected: d.net, ...(add.n > 0 ? { addition: add.n, additionReason: add.reason.trim() } : {}) });
                 } catch (e) {
                   setError({ message: errorMessage(e), changed: e instanceof ApiError && e.code === "amount_changed" });
                 } finally {
@@ -835,51 +921,89 @@ function PayConfirm({ row, greeting, onClose, onPay, onReload }: { row: DailyPay
         </>
       }
     >
-      <div className="text-center space-y-2">
-        <div className="text-xl">{settlementPlan(row) ? "本日のお渡し（日払い）" : "本日のお渡し"}</div>
-        <div className="font-bold num" style={{ fontSize: "4.5rem", lineHeight: 1, color: "var(--color-warn)" }}>
-          {yen(d.payNow)}
-        </div>
-        <div className="text-lg num" style={{ color: "var(--color-muted)" }}>
-          勤務 {fmtWorked(row.worked_minutes, row.pay_minutes)} {yen(row.wage_amount)}
-          {(row.send_rate || row.send_count > 0) && ` ＋ 送り ${row.send_count}件 ${yen(row.send_amount)}`} ＋ バック {yen(row.back_confirmed)}
-          {toInt(row.settled_amount) > 0 && ` − 精算済み ${yen(row.settled_amount)}`}
-          {tax > 0 && ` − 源泉所得税 ${yen(tax)}`}
-          {[...d.fixed, ...d.picked].map((x) => ` − ${x.label} ${yen(x.amount)}`).join("")}
-          {d.cut > 0 && ` − 端数（${d.unit}円未満） ${yen(d.cut)}`}
-          {settlementPlan(row) && ` = ${yen(d.net)}`}
-        </div>
-        {settlementPlan(row) && (
-          <div className="card-2 text-xl num" style={{ borderColor: "var(--color-accent)" }}>
-            日払い＋締め払い（1日 {yen(row.daily_fixed_amount)}）。今日は <strong>{yen(d.payNow)}</strong> を渡し、
-            {d.carry > 0 ? (
-              <>
-                残り <strong>{yen(d.carry)}</strong> は締めで渡します。
-              </>
-            ) : (
-              "締めに回す分はありません。"
-            )}
+      <div className={add.open ? "grid grid-cols-1 md:grid-cols-2 gap-4" : ""}>
+        <div className="text-center space-y-2">
+          <div className="text-xl">{settlementPlan(row) ? "本日のお渡し（日払い）" : "本日のお渡し"}</div>
+          <div className="font-bold num" data-testid="pay-confirm-amount" style={{ fontSize: "4.5rem", lineHeight: 1, color: "var(--color-warn)", opacity: loading ? 0.4 : 1 }}>
+            {yen(d.payNow)}
           </div>
-        )}
-        <DeductionChecks options={d.options} checked={d.checked} onChange={d.setChecked} disabled={busy} />
-        {d.net <= 0 && (
-          <p className="text-xl font-bold" style={{ color: "var(--color-danger)" }}>
-            差し引くと渡す額が0円以下になります。チェックを外してください。
-          </p>
-        )}
-        {tax > 0 && (
+          <div className="text-lg num" style={{ color: "var(--color-muted)" }}>
+            勤務 {fmtWorked(row.worked_minutes, row.pay_minutes)} {yen(row.wage_amount)}
+            {(row.send_rate || row.send_count > 0) && ` ＋ 送り ${row.send_count}件 ${yen(row.send_amount)}`} ＋ バック {yen(row.back_confirmed)}
+            {added > 0 && ` ＋ プラス ${yen(added)}`}
+            {toInt(row.settled_amount) > 0 && ` − 精算済み ${yen(row.settled_amount)}`}
+            {tax > 0 && ` − 源泉所得税 ${yen(tax)}`}
+            {[...d.fixed, ...d.picked].map((x) => ` − ${x.label} ${yen(x.amount)}`).join("")}
+            {d.cut > 0 && ` − 端数（${d.unit}円未満） ${yen(d.cut)}`}
+            {settlementPlan(row) && ` = ${yen(d.net)}`}
+          </div>
+          {settlementPlan(row) && (
+            <div className="card-2 text-xl num" style={{ borderColor: "var(--color-accent)" }}>
+              日払い＋締め払い（1日 {yen(row.daily_fixed_amount)}）。今日は <strong>{yen(d.payNow)}</strong> を渡し、
+              {d.carry > 0 ? (
+                <>
+                  残り <strong>{yen(d.carry)}</strong> は締めで渡します。
+                </>
+              ) : (
+                "締めに回す分はありません。"
+              )}
+            </div>
+          )}
+          <DeductionChecks options={d.options} checked={d.checked} onChange={d.setChecked} disabled={busy} />
+          {d.net <= 0 && (
+            <p className="text-xl font-bold" style={{ color: "var(--color-danger)" }}>
+              差し引くと渡す額が0円以下になります。チェックを外してください。
+            </p>
+          )}
+          {tax > 0 && (
+            <div className="text-base" style={{ color: "var(--color-muted)" }}>
+              源泉所得税はお店が預かって税務署に納めます（本人に渡す額から差し引き済み）。
+            </div>
+          )}
+          <TaxNote r={row} />
+          {add.enabled && !add.open && (
+            <button className="btn btn-lg w-full" data-testid="payout-add-open" onClick={() => add.setOpen(true)} disabled={busy}>
+              ＋ 金額をプラスする
+            </button>
+          )}
           <div className="text-base" style={{ color: "var(--color-muted)" }}>
-            源泉所得税はお店が預かって税務署に納めます（本人に渡す額から差し引き済み）。
+            レジの現金から出して手渡ししたら「渡した」を押してください。レジ締めの現金出金に自動で入ります。
           </div>
-        )}
-        <TaxNote r={row} />
-        <div className="text-base" style={{ color: "var(--color-muted)" }}>
-          レジの現金から出して手渡ししたら「渡した」を押してください。レジ締めの現金出金に自動で入ります。
+          {error && (
+            <p className="text-xl font-bold" role="alert" style={{ color: "var(--color-danger)" }}>
+              {error.message}
+            </p>
+          )}
         </div>
-        {error && (
-          <p className="text-xl font-bold" role="alert" style={{ color: "var(--color-danger)" }}>
-            {error.message}
-          </p>
+        {add.open && (
+          <div className="space-y-2" data-testid="payout-add">
+            <div className="flex items-baseline justify-between">
+              <span className="text-xl">プラスする額</span>
+              <span className="font-bold num text-4xl" data-testid="payout-add-value">
+                ＋{yen(add.n)}
+              </span>
+            </div>
+            <NumberPad value={add.typed} onChange={add.setTyped} quick={ADDITION_QUICK} />
+            <input
+              className="input w-full"
+              placeholder="理由（任意）"
+              maxLength={100}
+              value={add.reason}
+              onChange={(e) => add.setReason(e.target.value)}
+              disabled={busy}
+            />
+            <p className="text-sm" style={{ color: "var(--color-muted)" }}>
+              打った額だけお渡しが増えます（厚生費などの % はプラスした額にはかかりません）。バックの調整（ボーナス）として記録されます。
+            </p>
+            {add.error && (
+              <p className="font-bold" role="alert" style={{ color: "var(--color-danger)" }}>
+                {add.error}
+              </p>
+            )}
+            <button className="btn btn-sm btn-ghost w-full" onClick={add.clear} disabled={busy}>
+              プラスをやめる
+            </button>
+          </div>
         )}
       </div>
     </Modal>

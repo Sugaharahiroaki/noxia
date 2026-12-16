@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from decimal import Decimal
 
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -24,6 +25,7 @@ from apps.core.permissions import (
 )
 
 from . import custom_pay, employee_setup, payroll, roles
+from .payout_addition import addition_enabled
 from .models import (
     BackEntry, BackRule, Employee, EmployeePayment, PayPeriod, Shift, ShiftBreak, ShiftCorrection,
     WageSetting,
@@ -682,8 +684,12 @@ def _settlement(store, emp, start, end, *, selected, manual_withholding=None, lo
     stmt = payroll.compute_statement(store, emp, start, end)
     payments = payroll._payments_qs(store, emp, start, end)
     deducted = compensation.deducted_by_code([{"deduction_items": p.deduction_items} for p in payments])
+    from .payout_addition import total_for_period
+
+    # 厚生費などの % の控除は、お渡しのプラスを除いた報酬にかける（日払いと同じ）
     st, options = accounting.settle_period_payment(
-        store, emp, start=start, end=end, remaining_gross=D(stmt["balance_amount"]), period_gross=D(stmt["gross_amount"]),
+        store, emp, start=start, end=end, remaining_gross=D(stmt["balance_amount"]),
+        period_gross=D(stmt["gross_amount"]) - total_for_period(store, emp, start, end),
         worked_days=stmt["worked_days"], deducted=deducted, selected=selected, paid_on=timezone.localdate(), manual_withholding=manual_withholding, lock=lock,
         round_net=True,
     )
@@ -910,6 +916,7 @@ class DailyPayoutsView(APIView):
     その日の出勤者ごとのお渡し額（時給×勤務時間＋確定バック）と、渡し済み／未渡し。
       ?view=names  : 名前と状態（勤務中・お渡し待ち など）だけ。金額・時給・バック・勤務時間は返さない
       ?employee=ID : その 1 人の分だけ（名前を押して明細を開いたとき）。その日の対象者でない ID は 404
+      ?employee=ID&addition=7000 : お渡しにその額をプラスしたときの見込み（お渡しのプラスを使う会社だけ。DB は変えない）
     """
 
     def get_permissions(self):
@@ -925,7 +932,13 @@ class DailyPayoutsView(APIView):
             employees = [e for e in employees if str(e.id) == str(one)]
             if not employees:
                 raise ApiError("not_found", "従業員が見つかりません。", status=404)
-        rows = [payroll.daily_payout(request.store, e, work_date, include_rate=include_rate) for e in employees]
+        addition = ZERO
+        if request.query_params.get("addition") not in (None, "", "0"):
+            if one in (None, ""):
+                raise ApiError("validation_error", "プラスの見込みは 1 人ずつ（employee を付けて）出します。")
+            _require_addition(request.store)
+            addition = _addition_amount(request.query_params["addition"])
+        rows = [payroll.daily_payout(request.store, e, work_date, include_rate=include_rate, addition=addition) for e in employees]
         # その日に額を決める日払いの人: 月の累計・渡した額・残り（いま渡せる上限）と、先月の残りを付ける
         by_id = {e.id: e for e in employees}
         custom_rows = [r for r in rows if r["pay_plan"] == "daily_custom"]
@@ -986,6 +999,8 @@ class DailyPayoutsView(APIView):
                 "tax_review_count": sum(1 for r in rows if r.get("tax") and r["tax"]["status"] == "needs_review"),
             },
             "withholding_enabled": withholding,
+            # 「渡した」の確認画面で、お渡しに任意の額をプラスできるか（会社ごと: staff.payout_addition）
+            "payout_addition": addition_enabled(request.store.company),
             "notice": "報酬は時給×勤務時間（休憩除く）＋その日の確定バックです。" + (
                 "日払いは、今月の残りの範囲でその日に決めた額を渡します（渡さない日があってもかまいません）。月末の残りは翌月に「支払集計・締め払い」で渡します。"
                 if custom else ""
@@ -995,10 +1010,28 @@ class DailyPayoutsView(APIView):
         })
 
 
+def _require_addition(store) -> None:
+    if not addition_enabled(store.company):
+        raise ApiError("payout_addition_disabled", "この店舗では、お渡しにプラスの額を足せません。", status=403)
+
+
+ADDITION_MAX = Decimal("1000000")
+
+
+def _addition_amount(value) -> Decimal:
+    """お渡しにプラスする額（1 円以上の円単位、100 万円まで）。"""
+    amount = _yen_amount(value, "プラスする額")
+    if amount > ADDITION_MAX:
+        raise ApiError("validation_error", f"プラスする額は ¥{ADDITION_MAX:,.0f} までで入力してください。")
+    return amount
+
+
 class DailyPayoutPayView(APIView):
     """
     「渡した」: レジ現金からの出金（日払い）と従業員への支払記録を同時に1件作る。
     expected_amount（画面に出ていた未渡し額）と現在の額が違えば拒否し、古い画面での二重払いを防ぐ。
+    addition（お渡しのプラス、会社ごと）: 計算したお渡し額に足す額。その勤務日の確定バックの調整として残してから計算し直し、
+      expected_amount（プラスしたあとの額）と照合する。理由は addition_reason（任意）。日払いの人の全額を渡すときだけ使える。
     """
 
     def get_permissions(self):
@@ -1019,6 +1052,10 @@ class DailyPayoutPayView(APIView):
         selected = request.data.get("deductions")
         if selected is not None and not (isinstance(selected, list) and all(isinstance(c, str) for c in selected)):
             raise ApiError("validation_error", "deductions は控除項目のコードの配列で指定してください。")
+        addition = None
+        if request.data.get("addition") not in (None, "", 0, "0"):
+            _require_addition(store)
+            addition = _addition_amount(request.data["addition"])
         info = payroll.daily_payout(store, emp, work_date, selected_deductions=selected)
         if info["status"] == "absent":
             raise ApiError("validation_error", f"{emp.display_name}さんはこの日の勤務がありません。")
@@ -1033,8 +1070,21 @@ class DailyPayoutPayView(APIView):
         remaining = D(info["remaining_amount"])
         if D(info["remaining_gross"]) <= 0 or remaining <= 0:
             raise ApiError("nothing_to_pay", f"{emp.display_name}さんに渡す金額はありません（渡し済み）。", status=409)
-        daily_due = D(info["daily_due_amount"])
         has_custom = request.data.get("amount") not in (None, "")
+        added_entry = None
+        if addition is not None:
+            if has_custom:
+                raise ApiError("validation_error", "プラスの額は「渡した」（全額を渡す）ときだけ入れられます。「金額を変えて渡す」では使えません。")
+            if info["pay_plan"] != "daily":
+                raise ApiError("addition_not_daily", f"{emp.display_name}さんは日払い＋締め払いなので、お渡しにプラスできません。", status=409)
+            from .payout_addition import record as record_addition
+
+            reason = str(request.data.get("addition_reason") or "").strip()
+            added_entry = record_addition(store, emp, work_date, addition, reason=reason, user=request.user)
+            # プラスした額を報酬に入れて計算し直す（厚生費などの % の控除はプラスした額にかけない）
+            info = payroll.daily_payout(store, emp, work_date, selected_deductions=selected)
+            remaining = D(info["remaining_amount"])
+        daily_due = D(info["daily_due_amount"])
         if not has_custom and daily_due <= 0:
             # 日払い＋締め払いの人で、その日の日払い分は渡し済み（残りは締めで渡す）
             raise ApiError("nothing_to_pay", f"{emp.display_name}さんの日払い分は渡し済みです。残り ¥{D(info['carry_amount']):,.0f} は締めで渡します。", status=409)
@@ -1069,10 +1119,15 @@ class DailyPayoutPayView(APIView):
             note=(request.data.get("note") or "")[:200],
         )
         rec = accounting.record_withholding(ep, st, work_date=work_date, user=request.user)
+        if added_entry is not None:
+            from .payout_addition import link_payment
+
+            link_payment(added_entry, ep)
         audit(request, "payout.daily", target=ep, changes={
             "employee": emp.display_name, "work_date": work_date, "amount": amount, "cash_movement_id": mv.id, "gross": st.gross,
             "withholding": st.withholding, "other_deduction": st.other_deduction, "deductions": [f"{d['label']} {d['amount']}" for d in st.deduction_rows],
             "withholding_status": rec.status if rec else st.status, "withholding_record_id": rec.id if rec else None,
+            **({"addition": addition, "addition_reason": added_entry.reason, "addition_back_entry_id": added_entry.id} if added_entry else {}),
         })
         return Response({
             "payout": payroll.daily_payout(store, emp, work_date, include_rate=CAP_WAGES_VIEW in request.store_access.caps),
@@ -1086,6 +1141,7 @@ class DailyPayoutPayView(APIView):
             "other_deduction_amount": str(st.other_deduction),
             "other_deductions": st.deduction_rows,
             "withholding_status": rec.status if rec else st.status,
+            "addition_amount": str(addition or ZERO),
         }, status=201)
 
 

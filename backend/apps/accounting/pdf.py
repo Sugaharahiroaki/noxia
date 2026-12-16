@@ -92,7 +92,7 @@ def daily_payout_pdf(store_name: str, work_date: str, rows: list[dict], *, singl
         story += [Paragraph(f"日払い精算一覧　{store_name}　{work_date} 営業分", s["title"])]
         data = [["キャスト", "勤務時間", "基本報酬", "各種バック", "報酬総額", "源泉所得税", "その他控除", "差引支給額", "支払額", "未払残高"]]
         for r in paid_rows:
-            backs = D(r["back_confirmed"])
+            backs = D(r["back_confirmed"]) + D(r.get("addition_amount") or 0)  # お渡しのプラスもバックの列に入れる
             remaining = D(r["remaining_amount"]) if D(r["remaining_gross"]) > 0 else D(0)
             data.append([
                 Paragraph(r["employee_name"], s["cell"]), _minutes(r["worked_minutes"]), yen(r["wage_amount"]), yen(backs), yen(r["gross_amount"]),

@@ -351,7 +351,8 @@ def settles_accrual(payment: EmployeePayment) -> bool:
     return payment.business_date > me and is_monthly(payment.employee, me)
 
 
-def daily_payout(store, employee, work_date: date, *, include_rate: bool = True, selected_deductions: list[str] | None = None) -> dict:
+def daily_payout(store, employee, work_date: date, *, include_rate: bool = True, selected_deductions: list[str] | None = None,
+                 addition: Decimal = ZERO) -> dict:
     """
     その日のお渡し額（日払い）。
       報酬総額   = 時給 × 勤務時間（休憩除く） + その日の確定バック
@@ -367,6 +368,9 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
       源泉所得税を差し引かない店舗では、締めに回す額 = その日の報酬 − 渡した額 − その他控除 とぴったり一致する。
     月払いの人（契約の支払方法が月払い）: 退勤後の status は monthly（今日渡す額 0・締めに回す額 = その日の報酬の未精算分）。
       お渡し待ちに数えず、レジ締めの「未渡し」にも出さない。
+    お渡しのプラス（staff.payout_addition、会社ごと）: その日にプラスした額は確定バックの調整として報酬総額に入り、addition_amount に出す
+      （back_confirmed からは除く）。厚生費などの % の控除は、プラスした額を除いた報酬にかける。
+      addition: まだ記録していないプラスの額（「渡した」の確認画面で打った額）。その額をプラスしたときの見込みを返す（DB は変えない）。
     その日に額を決める日払いの人（店舗設定 daily_pay_custom）: 退勤後の status は custom（pay_plan = daily_custom）。
       お渡し待ちに数えず、レジ締めの「未渡し」にも出さない。渡せる額は月の残り（custom_pay.state）で決まり、ここでは出さない
       （tax は None）。paid_amount・payments はその営業日に渡した分（work_date = 渡した営業日で記録する）。
@@ -408,6 +412,10 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
     backs = BackEntry.objects.filter(store=store, employee=employee, business_date=work_date)
     back_confirmed = backs.filter(status=BackEntryStatus.CONFIRMED).aggregate(s=Sum("amount"))["s"] or ZERO
     back_pending = backs.filter(status=BackEntryStatus.PENDING).aggregate(s=Sum("amount"))["s"] or ZERO
+    from .payout_addition import addition_enabled, total_for_day
+
+    added = total_for_day(store, employee, work_date)  # その日にプラスした額（確定バックの調整として back_confirmed に入っている）
+    extra = D(addition or 0)  # 打っただけでまだ記録していないプラスの額（見込み）
     payments = list(
         EmployeePayment.objects.filter(store=store, employee=employee, work_date=work_date, is_voided=False).order_by("paid_at")
     )
@@ -415,7 +423,7 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
     withheld = sum((p.withholding_amount for p in payments), ZERO)
     deducted = sum((p.deduction_amount for p in payments), ZERO)
     settled = paid + withheld + deducted
-    gross = wage_total + send_total + back_confirmed
+    gross = wage_total + send_total + back_confirmed + extra
     remaining_gross = gross - settled
     plan = pay_plan(employee, work_date, store)
     monthly = plan["monthly"]
@@ -444,11 +452,13 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
         from apps.accounting.services import payout_tax_preview
 
         items = compensation.daily_items(store, employee, work_date, wage_total, send_amount=send_total)
+        if extra:
+            items = compensation.add_item(store, items, "back_adjustment", extra)
         if not custom:
             # その日に額を決める日払いは、その日の分ではなく月の残りで計算する（custom_pay）ので、ここでは源泉・控除を出さない
             tax = payout_tax_preview(store, employee, work_date, items=items, gross_day=gross, remaining_gross=remaining_gross,
                                      deducted=compensation.deducted_by_code([{"deduction_items": p.deduction_items} for p in payments]),
-                                     selected=selected_deductions)
+                                     selected=selected_deductions, deduction_base=gross - added - extra)
             if remaining_gross > 0:
                 remaining = D(tax["net_amount"])
     # 日払い＋締め払い: 今日渡すのは固定額まで。残りは締めに回す
@@ -479,8 +489,12 @@ def daily_payout(store, employee, work_date: date, *, include_rate: bool = True,
         "send_amount": str(send_total),
         # 送り 1 件の額（その日に有効な設定。0・未設定なら None）。退勤のときに送り件数を聞くかどうかに使う
         "send_rate": (str(r) if (r := send_rate_for(employee, store, work_date)) is not None else None),
-        "back_confirmed": str(back_confirmed),
+        # 確定バック（お渡しのプラスは除く）と、その日にプラスした額（見込みの addition を含む）
+        "back_confirmed": str(back_confirmed - added),
         "back_pending": str(back_pending),
+        "addition_amount": str(added + extra),
+        # 「渡した」の確認画面で、お渡しに任意の額をプラスできるか（会社ごと: staff.payout_addition。日払いの人だけ）
+        "payout_addition": addition_enabled(store.company) and plan["kind"] == "daily",
         "gross_amount": str(gross),
         "paid_amount": str(paid),
         "withheld_amount": str(withheld),
