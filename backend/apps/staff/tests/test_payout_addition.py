@@ -153,11 +153,25 @@ class PayoutAdditionTests(TestCase):
         self.assertEqual((r.status_code, r.json()["error"]["code"]), (409, "addition_not_daily"))
         self.assertFalse(additions(self.cast).exists())
 
-    def test_nothing_to_pay_is_rejected(self):
+    def test_addition_after_fully_paid(self):
+        """渡し済みで未渡しがなくても、プラスした分だけを渡せる。取り消すとプラスだけが戻る"""
         self.assertEqual(pay(self.manager, self.cast, self.today, expected_amount="7840").status_code, 201)
-        r = pay(self.manager, self.cast, self.today, addition=1000)
+        r = pay(self.manager, self.cast, self.today)   # プラスなしでは渡せない
         self.assertEqual((r.status_code, r.json()["error"]["code"]), (409, "nothing_to_pay"))
-        self.assertFalse(additions(self.cast).exists())
+        row = self.preview(10000).json()["rows"][0]
+        # 厚生費は 18,720 の 10% = 1,872 − 引いた 872 = 1,000 → 9,000
+        self.assertEqual((D(row["remaining_gross"]), D(row["remaining_amount"])), (D(10000), D(9000)))
+        [o] = row["tax"]["deduction_options"]
+        self.assertEqual((o["checked"], o["done"], D(o["amount"])), (True, False, D(1000)))
+        r = pay(self.manager, self.cast, self.today, addition=10000, expected_amount="9000", deductions=["welfare"])
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(D(r.json()["amount"]), D(9000))
+        row = payout(self.manager, self.cast, self.today)
+        self.assertEqual((row["status"], D(row["paid_amount"]), D(row["addition_amount"])), ("paid", D(16840), D(10000)))
+        v = self.owner.post(f"/api/cash/movements/{r.json()['cash_movement_id']}/void", {"reason": "まちがい"}, format="json")
+        self.assertEqual(v.status_code, 200, v.content)
+        row = payout(self.manager, self.cast, self.today)
+        self.assertEqual((row["status"], D(row["paid_amount"]), D(row["addition_amount"])), ("paid", D(7840), D(0)))
 
     def test_company_not_in_list_cannot_add(self):
         other = standard_fixture("s2", company_code="c2")

@@ -1028,7 +1028,7 @@ class DailyPayoutPayView(APIView):
     expected_amount（画面に出ていた未渡し額）と現在の額が違えば拒否し、古い画面での二重払いを防ぐ。
     addition（お渡しのプラス、会社ごと）: 計算したお渡し額に足す額。その勤務日の確定バックの調整として残してから計算し直し、
       expected_amount（プラスしたあとの額。厚生費などの % の控除はプラスした額にもかかる）と照合する。理由は addition_reason（任意）。
-      日払いの人の全額を渡すときだけ使える。
+      日払いの人の全額を渡すときだけ使える。未渡しの額がなくても（渡し済みでも）、プラスした分だけを渡せる。
     """
 
     def get_permissions(self):
@@ -1065,7 +1065,7 @@ class DailyPayoutPayView(APIView):
         if info["missing_wage_setting"]:
             raise ApiError("missing_wage", f"{emp.display_name}さんの時給が未設定です。「従業員管理」で時給を設定してください。", status=409)
         remaining = D(info["remaining_amount"])
-        if D(info["remaining_gross"]) <= 0 or remaining <= 0:
+        if addition is None and (D(info["remaining_gross"]) <= 0 or remaining <= 0):
             raise ApiError("nothing_to_pay", f"{emp.display_name}さんに渡す金額はありません（渡し済み）。", status=409)
         has_custom = request.data.get("amount") not in (None, "")
         added_entry = None
@@ -1081,6 +1081,8 @@ class DailyPayoutPayView(APIView):
             # プラスした額を報酬に入れて計算し直す（厚生費などの % の控除はプラスした額にもかかる）
             info = payroll.daily_payout(store, emp, work_date, selected_deductions=selected)
             remaining = D(info["remaining_amount"])
+            if D(info["remaining_gross"]) <= 0 or remaining <= 0:
+                raise ApiError("nothing_to_pay", f"プラスしても、{emp.display_name}さんに渡す金額が0円以下です。", status=409)
         daily_due = D(info["daily_due_amount"])
         if not has_custom and daily_due <= 0:
             # 日払い＋締め払いの人で、その日の日払い分は渡し済み（残りは締めで渡す）
