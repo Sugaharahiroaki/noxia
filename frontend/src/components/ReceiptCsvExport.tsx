@@ -4,12 +4,14 @@
  * レシート（領収書）から作った仕訳を、ボタン 1 つで freee 取込用 CSV に出す。
  * 出力済みの印は「freee 連携」の全部の仕訳の CSV と同じものなので、ここで出したレシートは向こうの「未出力」には出ない（逆も同じ）。
  * 会計を見られる人（accounting.view）にだけ出る。
+ * 出力済みの分は「出力済みの分をもう一度出す」で、月を選んで何回でも出し直せる（その月のレシートを、出力済みも含めて全部）。
  */
 import Link from "next/link";
 import { useState } from "react";
 import { useToast } from "@/components/Toast";
 import { ErrorBox } from "@/components/ui";
 import { api, downloadFile, newIdempotencyKey } from "@/lib/api";
+import { monthRange, thisMonth } from "@/lib/accounting";
 import { fmtDate, fmtDateTime } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import type { FreeeCsvStatus } from "@/lib/types_expenses";
@@ -68,9 +70,32 @@ export function ReceiptCsvExport({ showVoided = true, onExported }: { showVoided
   const [sjis, setSjis] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
+  // 出し直し（出力済みも含めて、選んだ月のレシートを全部）
+  const [again, setAgain] = useState(false);
+  const [month, setMonth] = useState(thisMonth());
+  const range = /^\d{4}-\d{2}$/.test(month) ? monthRange(month) : null;
+  const ag = useLoad<FreeeCsvStatus>(allowed && again && range ? `/api/accounting/freee/csv-status?scope=receipts&from=${range.from}&to=${range.to}` : null, [allowed, again, month]);
   if (!allowed) return null;
   const d = st.data;
   const count = d?.new ?? 0;
+  const a = again && range ? ag.data : null;
+
+  async function dlAgain() {
+    if (!range || !a) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const mark = can("accounting.freee");
+      await downloadFile(`/api/accounting/freee.csv?scope=receipts&from=${range.from}&to=${range.to}${sjis ? "&encoding=sjis" : ""}${mark ? "" : "&mark=0"}`);
+      toast.show({ message: `${month.replace("-", "年")}月のレシート ${a.total} 件を、もう一度 freee 用 CSV に出しました` });
+      await Promise.all([st.reload(), ag.reload()]);
+      onExported?.();
+    } catch (e) {
+      setErr(e);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function dl() {
     setBusy(true);
@@ -112,6 +137,27 @@ export function ReceiptCsvExport({ showVoided = true, onExported }: { showVoided
           このうち {d.changed} 件は、前に出した後で内容を訂正したレシートです。freee に取り込み済みなら、freee 側の元の仕訳（同じ伝票番号）を消してから取り込んでください。
         </p>
       )}
+      <details className="card-2 text-sm" open={again} onToggle={(e) => setAgain((e.currentTarget as HTMLDetailsElement).open)} data-testid="receipt-csv-again">
+        <summary className="cursor-pointer font-semibold">出力済みの分をもう一度出す</summary>
+        <div className="mt-2 space-y-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2">
+              レシートの日付の月
+              <input className="input" style={{ width: 180 }} type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+            </label>
+            <span className="mr-auto" style={{ color: "var(--color-muted)" }}>
+              {a ? `この月のレシート ${a.total} 件（うち、まだ出していない分 ${a.new} 件）` : ag.loading ? "数えています…" : ""}
+            </span>
+            <button className="btn" disabled={busy || !a || a.total === 0} onClick={dlAgain}>
+              {busy ? "出力中…" : `この月の分を全部出力（${a?.total ?? 0} 件）`}
+            </button>
+          </div>
+          <ErrorBox error={ag.error} onRetry={() => ag.reload(false)} />
+          <p className="text-xs" style={{ color: "var(--color-muted)" }}>
+            何回でも出せます。出力済みのレシートも入るので、freee に取り込み済みの分をもう一度取り込むと 2 重になります。取り込み直すときは、freee 側で前の仕訳（同じ伝票番号）を消してからにしてください。
+          </p>
+        </div>
+      </details>
       {d && showVoided && <FreeeVoidedNotice voided={d.voided} onCleared={() => st.reload()} />}
       <p className="text-xs" style={{ color: "var(--color-muted)" }}>
         取り込み方は <Link href="/accounting/freee" className="underline">freee 連携</Link> の「freee での取り込み方」と同じです（振替伝票 → インポート → 他社会計ソフトインポート）。

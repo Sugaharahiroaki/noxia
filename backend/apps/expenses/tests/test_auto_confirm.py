@@ -313,6 +313,24 @@ class AutoConfirmTests(TestCase):
         self.assertEqual(res["X-Journal-Count"], "1")
         self.assertEqual({row[2] for row in self.rows(res)[1:]}, {"地代家賃"})
 
+    def test_receipt_csv_can_be_exported_again_by_period(self):
+        """出力済みのレシートも、期間を指定すれば何回でも出せる（未出力だけの CSV には出ないまま）。"""
+        self.shoot(method="bank")
+        self.shoot(method="owner_personal", date=(self.yesterday - timedelta(days=60)).isoformat(), vendor="昔の店")
+        self.assertEqual(self.owner.get("/api/accounting/freee.csv?scope=receipts&only_new=1")["X-Journal-Count"], "2")
+        q = f"scope=receipts&from={self.yesterday.isoformat()}&to={self.today.isoformat()}"
+        st = self.owner.get(f"/api/accounting/freee/csv-status?{q}").json()
+        self.assertEqual((st["total"], st["new"]), (1, 0))
+        for _ in range(3):
+            res = self.owner.get(f"/api/accounting/freee.csv?{q}")
+            self.assertEqual(res.status_code, 200, res.content)
+            self.assertEqual(res["X-Journal-Count"], "1")  # 期間の外のレシートは入らない
+            body = self.rows(res)[1:]
+            self.assertTrue(any("酒のやまや" in row[8] for row in body))
+            self.assertFalse(any("昔の店" in row[8] for row in body))
+        self.assertEqual(self.owner.get("/api/accounting/freee.csv?scope=receipts&only_new=1")["X-Journal-Count"], "0")
+        self.assertEqual(self.staff.get(f"/api/accounting/freee.csv?{q}").status_code, 403)
+
     def test_full_csv_first_then_receipt_csv_is_empty(self):
         self.shoot(method="bank")
         res = self.owner.get(f"/api/accounting/freee.csv?from={self.yesterday.isoformat()}&to={self.today.isoformat()}&only_new=1")
