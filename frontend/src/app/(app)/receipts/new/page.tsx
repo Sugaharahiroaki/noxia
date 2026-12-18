@@ -1,9 +1,11 @@
 "use client";
 
 /**
- * レシート（領収書）の登録: 1/3 撮影 → 2/3 確認 → 3/3 支払方法・登録。
- * 上部バーの「レシート」ボタンで撮った写真はここへ渡され、開いた瞬間に送信して AI が読み取る（撮り直しは確認の画面から）。
- * 勘定科目と税率は AI が分ける。登録すると、決められたものはそのまま帳簿に入り、決められなかったものは確認待ちに残る。
+ * レシート（領収書）の登録: 撮る → AI が読み取る → そのまま登録。
+ * 上部バーの「レシート」ボタンで撮った写真はここへ渡され、開いた瞬間に送信して AI が読み取る。読み取れたらサーバーがそのまま登録する
+ * （この画面を離れても登録される）。支払方法は前回と同じもので始め、読み取りを待つあいだに変えられる。
+ * 読み取れなかった・疑わしいものだけ「確認 → 支払方法・登録」へ進む（理由は check_note）。
+ * 勘定科目と税率は AI が分ける。決められたものはそのまま帳簿に入り、決められなかったものは確認待ちに残る。
  * 登録後は卓一覧へ戻り「取り消す」付きの通知を出す。
  */
 import { useRouter } from "next/navigation";
@@ -21,6 +23,8 @@ import { PAYMENT_METHODS, type Receipt, type ReceiptPaymentMethod } from "@/lib/
 
 const STEPS = ["撮影", "確認", "支払方法・登録"];
 const MEMO_OPTIONS = ["氷・レモン・割り物", "お菓子・乾き物", "備品・消耗品", "お酒の仕入", "タクシー・交通費", "お客様用の買い物"];
+/** 確認の理由（check_note）と同じことを言う警告。二重に出さない */
+const HELD_WARNINGS = new Set(["not_receipt", "multiple_receipts", "breakdown_mismatch"]);
 const METHOD_KEY = "noxia.receipt.method"; // 前回選んだ支払方法（次の初期値にする）
 
 function todayJst(): string {
@@ -40,6 +44,13 @@ function lastMethod(): ReceiptPaymentMethod {
   }
   return "store_cash";
 }
+function rememberMethod(m: ReceiptPaymentMethod) {
+  try {
+    window.localStorage.setItem(METHOD_KEY, m);
+  } catch {
+    /* 保存できなくても登録には影響しない */
+  }
+}
 
 export default function NewReceiptPage() {
   const router = useRouter();
@@ -52,6 +63,7 @@ export default function NewReceiptPage() {
   const [polling, setPolling] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const [switching, setSwitching] = useState(false); // 読み取り中の支払方法の変更を送っている
   // 確認値
   const [date, setDate] = useState(todayJst());
   const [amount, setAmount] = useState("");
@@ -68,6 +80,63 @@ export default function NewReceiptPage() {
     if (r.receipt_date) setDate(r.receipt_date);
     if (r.total_amount) setAmount(String(Math.round(Number(r.total_amount))));
     if (r.vendor) setVendor(r.vendor);
+    setMethod(r.payment_method);
+  }
+
+  /** 登録できた: 通知（取り消す付き）を出して元の画面へ戻る。 */
+  function leaveRegistered(r: Receipt) {
+    draft.current = null;
+    const how = PAYMENT_METHODS.find((m) => m.key === r.payment_method)?.label ?? "";
+    const state = r.status === "approved" ? "AI が仕分けて帳簿に入れました" : "確認待ち";
+    // 店舗現金は登録した時点でレジから引く（レジ締めで差し引かれる）
+    const fromRegister = r.register_cash ? `・レジから ${yen(r.register_cash.amount)} 引きました` : "";
+    toast.show({
+      message: `レシートを登録しました（${yen(r.total_amount)}${r.vendor ? `・${r.vendor}` : ""}・${how}・${state}${fromRegister}）`,
+      action: {
+        label: "取り消す",
+        onClick: async () => {
+          await api(`/api/expenses/receipts/${r.id}/void`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { reason: "登録直後の取り消し" } });
+          toast.show({ message: "登録を取り消しました", tone: "info" });
+        },
+      },
+    });
+    goBack();
+  }
+
+  function goBack() {
+    router.replace(can("floor.operate") ? "/floor" : "/receipts");
+  }
+
+  /** 読み取りが終わった: 登録まで済んでいれば戻る。下書きのまま（読み取れない・疑わしい）なら確認の画面へ。 */
+  function settle(r: Receipt) {
+    setPolling(false);
+    if (r.status === "draft") {
+      fillFrom(r);
+      setStep(1);
+    } else if (r.status === "voided") {
+      draft.current = null;
+      retake();
+    } else {
+      leaveRegistered(r);
+    }
+  }
+
+  /** 読み取りを待つあいだに支払方法を変える（登録はこの支払方法で行われる）。 */
+  async function switchMethod(m: ReceiptPaymentMethod) {
+    if (!receipt || switching || m === method) return;
+    const before = method;
+    setSwitching(true);
+    setMethod(m); // 押した瞬間に選んだ色にする（送れなかったら戻す）
+    try {
+      await api<Receipt>(`/api/expenses/receipts/${receipt.id}`, { method: "PATCH", body: { payment_method: m } });
+      rememberMethod(m);
+    } catch (e) {
+      // 先に読み取りが終わっていた（登録済み）ときは変えられない。登録の通知に実際の支払方法が出る
+      setMethod(before);
+      setErr(e);
+    } finally {
+      setSwitching(false);
+    }
   }
 
   /** 登録していない下書きを捨てる（撮り直したとき。失敗しても先へ進む）。 */
@@ -87,11 +156,11 @@ export default function NewReceiptPage() {
     setErr(null);
     setProgress(0);
     try {
-      const r = await uploadFile<Receipt>("/api/expenses/receipts", c.file, { payment_method: lastMethod(), origin: c.isPdf ? "electronic" : "paper_photo", captured_at: new Date().toISOString() },
+      const r = await uploadFile<Receipt>("/api/expenses/receipts", c.file, { payment_method: lastMethod(), origin: c.isPdf ? "electronic" : "paper_photo", auto_submit: "1", captured_at: new Date().toISOString() },
         { idempotencyKey: uploadKey.current, onProgress: setProgress });
       fillFrom(r);
       if (r.status === "ocr_running") setPolling(true);
-      else setStep(1);
+      else settle(r);
     } catch (e) {
       setErr(e);
     } finally {
@@ -145,28 +214,8 @@ export default function NewReceiptPage() {
         body: { receipt_date: date, total_amount: amount, vendor, payment_method: method, memo, version: receipt.version },
       });
       const r2 = await api<Receipt>(`/api/expenses/receipts/${receipt.id}/submit`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { version: r1.version } });
-      draft.current = null;
-      try {
-        window.localStorage.setItem(METHOD_KEY, method);
-      } catch {
-        /* 保存できなくても登録は済んでいる */
-      }
-      const sorted = r2.status === "approved";
-      // 店舗現金は登録した時点でレジから引く（レジ締めで差し引かれる）。AI 読取中で金額が未定なら、読み終わったときに引く
-      const fromRegister = r2.register_cash ? `・レジから ${yen(r2.register_cash.amount)} 引きました` : "";
-      toast.show({
-        message: sorted
-          ? `レシートを登録しました（${yen(r2.total_amount)}・AI が仕分けて帳簿に入れました${fromRegister}）`
-          : `レシートを登録しました（${yen(r2.total_amount)}・確認待ち${fromRegister}）`,
-        action: {
-          label: "取り消す",
-          onClick: async () => {
-            await api(`/api/expenses/receipts/${r2.id}/void`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { reason: "登録直後の取り消し" } });
-            toast.show({ message: "登録を取り消しました", tone: "info" });
-          },
-        },
-      });
-      router.replace(can("floor.operate") ? "/floor" : "/receipts");
+      rememberMethod(method);
+      leaveRegistered(r2);
     } catch (e) {
       setErr(e);
     } finally {
@@ -184,7 +233,8 @@ export default function NewReceiptPage() {
   return (
     <RequireCaps caps={["expenses.submit"]} message="領収書を登録する権限がありません。">
       <div className="max-w-3xl mx-auto space-y-4">
-        <Wizard steps={STEPS} current={step} />
+        {/* 読み取れたらそのまま登録するので、手順は確認が要るときだけ出す */}
+        {step > 0 && <Wizard steps={STEPS} current={step} />}
         <ErrorBox error={err} />
         {err instanceof ApiError && err.details ? <FieldErrors details={err.details} /> : null}
 
@@ -215,28 +265,44 @@ export default function NewReceiptPage() {
             title="レシートを読み取っています"
             path={`/api/expenses/receipts/${receipt.id}`}
             isDone={(r) => r.status !== "ocr_running"}
-            onDone={(r) => {
-              setPolling(false);
-              fillFrom(r);
-              setStep(1);
+            onDone={settle}
+            onFailed={() => {
+              // 待たずに戻る・時間切れ: 登録はサーバーが続ける
+              draft.current = null;
+              toast.show({ message: "読み取れたら自動で登録します。読み取れなかったときは「レシート・領収書」の確認待ちに残ります。", tone: "info", durationMs: 8000 });
+              goBack();
             }}
-            onFailed={async () => {
-              setPolling(false);
-              setStep(1);
-            }}
-            message="金額・日付・お店の名前を読み取り、勘定科目と税率に分けています。少しお待ちください…"
-          />
+            skipLabel="待たずに戻る（読み取れたら自動で登録）"
+            message="読み取れたら、そのまま登録します。"
+          >
+            <div data-testid="reading-methods">
+              <span className="label">何で払いましたか（違うときだけ押してください）</span>
+              <div className="grid grid-cols-2 gap-2">
+                {PAYMENT_METHODS.map((m) => (
+                  <button key={m.key} className={`btn btn-lg ${method === m.key ? "btn-primary" : ""}`} aria-pressed={method === m.key} onClick={() => switchMethod(m.key)}>
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </PollingDialog>
         )}
 
         {step === 1 && receipt && (
           <div className="space-y-4">
             <h1 className="text-2xl font-bold">内容を確認してください</h1>
             {ocr?.status === "failed" || ocr?.status === "skipped" ? (
-              <p className="badge badge-warn" style={{ fontSize: "1rem" }}>
-                読み取れなかったので、手で入力してください。
+              <p className="badge badge-warn" style={{ fontSize: "1rem", whiteSpace: "normal" }}>
+                {ocr.status === "failed" ? "読み取れなかったので、手で入力してください。" : "AI 読取を使えないので、手で入力してください。"}
+                {ocr.error ? `（${ocr.error}）` : ""}
               </p>
             ) : null}
-            {ocr?.warnings.map((w) => (
+            {receipt.check_note && (
+              <p className="badge badge-warn" style={{ fontSize: "1.1rem", whiteSpace: "normal" }} data-testid="check-note">
+                {receipt.check_note}
+              </p>
+            )}
+            {ocr?.warnings.filter((w) => !HELD_WARNINGS.has(w.code)).map((w) => (
               <p key={w.code} className="badge badge-warn" style={{ fontSize: "1rem" }}>
                 {w.message}
               </p>
@@ -321,6 +387,11 @@ export default function NewReceiptPage() {
         {step === 2 && receipt && (
           <div className="space-y-4">
             <h1 className="text-2xl font-bold">何で払いましたか</h1>
+            {receipt.check_note && (
+              <p className="badge badge-warn" style={{ fontSize: "1rem", whiteSpace: "normal" }}>
+                {receipt.check_note}
+              </p>
+            )}
             <div className="grid md:grid-cols-2 gap-4">
               <div className="grid grid-cols-1 gap-2 content-start">
                 {PAYMENT_METHODS.map((m) => (

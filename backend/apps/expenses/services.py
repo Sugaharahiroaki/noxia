@@ -129,7 +129,7 @@ def ai_availability(company) -> dict:
 # --- 登録 ---------------------------------------------------------------------------------
 @transaction.atomic
 def create_receipt(request, *, file, payment_method: str, memo: str = "", origin: str = "", captured_at=None, values: dict | None = None,
-                   store=None, client_key: str = "") -> ExpenseReceipt:
+                   store=None, client_key: str = "", auto_submit: bool = False) -> ExpenseReceipt:
     from apps.accounting.uploads import inspect_upload
     from apps.accounting.views import create_evidence
 
@@ -155,16 +155,17 @@ def create_receipt(request, *, file, payment_method: str, memo: str = "", origin
     r.duplicate_candidates = duplicates.find_candidates(r)
     r.save(update_fields=["duplicate_candidates", "updated_at"])
     event(r, "create", request.user, after=snapshot(r))
-    start_ocr(r, request.user)
+    start_ocr(r, request.user, auto_submit=auto_submit)
     return r
 
 
-def start_ocr(r: ExpenseReceipt, user) -> None:
+def start_ocr(r: ExpenseReceipt, user, *, auto_submit: bool = False) -> None:
+    """AI 読取を始める。auto_submit なら、読み取れたときにそのまま登録する（読み取れなければ下書きに残す）。"""
     avail = ai_availability(r.company)
     if not avail["available"]:
         mark_ocr_skipped(r, avail["reason"])
         return
-    job = jobs.enqueue("expenses.ocr", {"receipt_id": r.id}, company=r.company, created_by=user if getattr(user, "is_authenticated", False) else None)
+    job = jobs.enqueue("expenses.ocr", {"receipt_id": r.id, "auto_submit": auto_submit}, company=r.company, created_by=user if getattr(user, "is_authenticated", False) else None)
     r.ocr_status = OcrStatus.RUNNING
     r.status = ReceiptStatus.OCR_RUNNING
     r.ocr_job = job
@@ -190,7 +191,7 @@ def mark_ocr_failed(r: ExpenseReceipt, reason: str) -> None:
     event(r, "ocr_failed", None, reason=reason)
 
 
-def apply_ocr_result(r: ExpenseReceipt, res: OcrResult) -> None:
+def apply_ocr_result(r: ExpenseReceipt, res: OcrResult, *, auto_submit: bool = False) -> None:
     r.ocr_status = OcrStatus.DONE
     r.ocr_provider, r.ocr_model, r.ocr_prompt_version = res.provider, res.model, res.prompt_version or PROMPT_VERSION
     r.ocr_raw = res.raw
@@ -220,6 +221,7 @@ def apply_ocr_result(r: ExpenseReceipt, res: OcrResult) -> None:
         r.summary = r.ocr_summary
     if r.status == ReceiptStatus.OCR_RUNNING:
         r.status = ReceiptStatus.PENDING if r.submitted_at else ReceiptStatus.DRAFT
+    r.auto_note = ""
     r.duplicate_candidates = duplicates.find_candidates(r)
     # 読取の前に登録まで済んでいた店舗現金は、金額がわかったここでレジから引く
     sync_register_cash(r, None)
@@ -230,6 +232,48 @@ def apply_ocr_result(r: ExpenseReceipt, res: OcrResult) -> None:
     # 読取が終わる前に「登録」まで済んでいたものは、ここで AI の仕分けのまま確定する
     if r.submitted_at:
         auto_confirm(r)
+    elif auto_submit and r.status == ReceiptStatus.DRAFT:
+        _submit_if_readable(r, res)
+
+
+# 支払方法の食い違い: レシートに印字された払い方（AI の読取）と、選んだ支払方法が両立しない組み合わせ
+_CASHLESS = ("card", "emoney", "qr", "transfer")
+
+
+def _hold_reason(r: ExpenseReceipt, res: OcrResult) -> str:
+    """読み取ったまま登録してよいか。人に確認してもらうときはその理由（スタッフにも見せるので、科目のことは書かない）。"""
+    if not res.is_receipt:
+        return "領収書・レシートではない可能性があります。"
+    if res.receipt_count > 1:
+        return "1 枚の写真に複数の領収書が写っています。1 枚ずつ撮ってください。"
+    missing = [label for label, v in (("金額", r.total_amount), ("日付", r.receipt_date), ("お店の名前", r.vendor)) if not v]
+    if missing:
+        return f"{'・'.join(missing)}を読み取れませんでした。"
+    if r.receipt_date > timezone.localdate():
+        return "日付が先の日になっています。"
+    if r.tax_breakdown and sum(D(x.get("taxable_incl") or 0) for x in r.tax_breakdown) != r.total_amount:
+        return "税率ごとの内訳の合計が金額と合いません。金額を確かめてください。"
+    if r.duplicate_candidates:
+        return "同じ領収書がもう登録されている可能性があります。"
+    if r.payment_method == ReceiptPaymentMethod.STORE_CASH and res.payment_method in _CASHLESS:
+        return "現金ではない支払いのようです。何で払ったかを選んでください。"
+    if r.payment_method in (ReceiptPaymentMethod.CARD, ReceiptPaymentMethod.BANK) and res.payment_method == "cash":
+        return "現金で払ったレシートのようです。何で払ったかを選んでください。"
+    return ""
+
+
+def _submit_if_readable(r: ExpenseReceipt, res: OcrResult) -> None:
+    """撮ったらそのまま登録: 読み取れたものは登録（→ 自動確定）まで進め、読み取れないもの・疑わしいものは下書きに残して理由を付ける。"""
+    reason = _hold_reason(r, res)
+    if not reason:
+        try:
+            submit(r, r.submitted_by, reason="読み取れたので自動で登録")
+            return
+        except ApiError as e:
+            reason = e.message
+    r.auto_note = reason[:200]
+    r.save(update_fields=["auto_note", "updated_at"])
+    event(r, "auto_hold", None, reason=reason)
 
 
 def retry_ocr(r: ExpenseReceipt, user) -> None:
@@ -270,7 +314,9 @@ def _check_version(r: ExpenseReceipt, version) -> None:
 @transaction.atomic
 def update_values(r: ExpenseReceipt, user, data: dict, *, version=None) -> ExpenseReceipt:
     r = ExpenseReceipt.objects.select_for_update().get(pk=r.pk)
-    if r.status not in EDITABLE_STATUSES:
+    # 読取中に変えられるのは、読取に関係しない支払方法・メモだけ（待っているあいだに選べるように）
+    while_reading = r.status == ReceiptStatus.OCR_RUNNING and set(data) <= {"payment_method", "memo", "version"}
+    if r.status not in EDITABLE_STATUSES and not while_reading:
         raise ApiError("invalid_status", "この状態では編集できません。", status=409)
     _check_version(r, version)
     before = snapshot(r)
@@ -324,7 +370,7 @@ def update_values(r: ExpenseReceipt, user, data: dict, *, version=None) -> Expen
 
 
 @transaction.atomic
-def submit(r: ExpenseReceipt, user, *, version=None) -> ExpenseReceipt:
+def submit(r: ExpenseReceipt, user, *, version=None, reason: str = "") -> ExpenseReceipt:
     r = ExpenseReceipt.objects.select_for_update().get(pk=r.pk)
     if r.status == ReceiptStatus.PENDING:
         raise ApiError("invalid_status", "もう登録済みです（確認待ち）。帳簿に入れるのは「経費・領収書管理」での承認です。", status=409)
@@ -338,6 +384,7 @@ def submit(r: ExpenseReceipt, user, *, version=None) -> ExpenseReceipt:
     was_returned = r.status == ReceiptStatus.RETURNED
     r.submitted_at = timezone.now()
     r.submitted_by = user
+    r.auto_note = ""
     if r.status != ReceiptStatus.OCR_RUNNING:
         r.status = ReceiptStatus.PENDING
     r.version += 1
@@ -346,7 +393,7 @@ def submit(r: ExpenseReceipt, user, *, version=None) -> ExpenseReceipt:
     sync_register_cash(r, user)
     r.save()
     _sync_evidence(r)
-    event(r, "resubmit" if was_returned else "submit", user, after=snapshot(r))
+    event(r, "resubmit" if was_returned else "submit", user, after=snapshot(r), reason=reason)
     # 差戻しからの再提出は、差し戻した人がもう一度見るので自動では確定しない
     if not was_returned:
         r = auto_confirm(r)

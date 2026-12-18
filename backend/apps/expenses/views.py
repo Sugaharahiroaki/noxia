@@ -127,6 +127,7 @@ class ReceiptsView(APIView):
         r = services.create_receipt(
             request, file=request.FILES.get("file"), payment_method=request.data.get("payment_method") or "store_cash", memo=request.data.get("memo") or "",
             origin=request.data.get("origin") or "", captured_at=request.data.get("captured_at"), values=values, client_key=ckey,
+            auto_submit=request.data.get("auto_submit") in ("1", "true", True),
         )
         if request.data.get("submit") in ("1", "true", True):
             r = services.submit(r, request.user)

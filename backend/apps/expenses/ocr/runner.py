@@ -12,6 +12,26 @@ from .providers import OcrError, get_provider
 log = logging.getLogger("yorumiru.expenses.ocr")
 
 
+def _lock_running(receipt_id):
+    """AI の応答を待つあいだに取消・支払方法の変更・登録が入ることがあるので、書く前に読み直す。読取中でなくなっていれば None。"""
+    from ..models import ExpenseReceipt
+
+    r = (ExpenseReceipt.objects.select_for_update(of=("self",)).select_related("evidence", "company", "taxpayer", "store")
+         .filter(id=receipt_id).first())
+    return r if r is not None and r.status == "ocr_running" else None
+
+
+def _fail(receipt_id, reason: str) -> dict:
+    from .. import services
+
+    with transaction.atomic():
+        r = _lock_running(receipt_id)
+        if r is None:
+            return {"skipped": "no longer running"}
+        services.mark_ocr_failed(r, reason)
+    return {"failed": reason[:200]}
+
+
 @jobs.register("expenses.ocr")
 def run_ocr(job):
     from .. import services
@@ -35,12 +55,15 @@ def run_ocr(job):
     except OcrError as e:
         if e.retryable and job.attempts < job.max_attempts:
             raise jobs.RetryableError(str(e))
-        services.mark_ocr_failed(receipt, str(e))
-        return {"failed": str(e)}
+        return _fail(receipt.id, str(e))
     except Exception as e:  # noqa: BLE001
         log.exception("ocr failed for receipt %s", receipt.id)
-        services.mark_ocr_failed(receipt, (str(e) or e.__class__.__name__)[:200])
-        return {"failed": str(e)[:200]}
+        return _fail(receipt.id, (str(e) or e.__class__.__name__)[:200])
     with transaction.atomic():
-        services.apply_ocr_result(receipt, result)
+        receipt = _lock_running(receipt.id)
+        if receipt is None:
+            # 読んでいるあいだに取り消された。結果は入れない（AI の費用だけ残す）
+            ExpenseReceipt.objects.filter(id=job.payload.get("receipt_id")).update(ocr_cost_jpy=result.cost_jpy)
+            return {"skipped": "no longer running"}
+        services.apply_ocr_result(receipt, result, auto_submit=bool(job.payload.get("auto_submit")))
     return {"ok": True, "provider": result.provider, "model": result.model, "cost_jpy": str(result.cost_jpy)}

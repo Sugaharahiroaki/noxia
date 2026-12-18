@@ -62,6 +62,8 @@ export type Receipt = {
   /** 店舗現金でレジから引いた出金（登録した時点で引く。レジ締めの理論現金・手残りから引かれる）。無ければ null */
   register_cash: { amount: Money; business_date: string; day_open: boolean; reserved: boolean } | null;
   has_duplicate_warning: boolean;
+  /** そのまま登録できず、下書きに残した理由（読み取れなかった項目など）。下書き以外は空 */
+  check_note: string;
   created_at: string;
   poll_after_ms?: number;
 };

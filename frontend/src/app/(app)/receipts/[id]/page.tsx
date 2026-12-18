@@ -45,8 +45,8 @@ export default function ReceiptDetailPage() {
     try {
       const r1 = await api<Receipt>(`/api/expenses/receipts/${r.id}`, { method: "PATCH", body: { ...form, version: r.version } });
       if (andSubmit) {
-        await api(`/api/expenses/receipts/${r.id}/submit`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { version: r1.version } });
-        toast.show({ message: "もう一度登録しました（確認待ち）" });
+        const r2 = await api<Receipt>(`/api/expenses/receipts/${r.id}/submit`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { version: r1.version } });
+        toast.show({ message: r2.status === "approved" ? "登録しました（帳簿に入れました）" : "登録しました（確認待ち）" });
         router.replace("/receipts");
         return;
       }
@@ -88,6 +88,11 @@ export default function ReceiptDetailPage() {
       <div className="grid lg:grid-cols-2 gap-4">
         <FileViewer path={`/api/expenses/receipts/${r.id}/file?inline=1`} name={r.file_name} />
         <div className="space-y-3">
+          {r.check_note && (
+            <p className="badge badge-warn" style={{ whiteSpace: "normal" }}>
+              まだ登録していません: {r.check_note} 内容を確かめて「登録する」を押してください。
+            </p>
+          )}
           {r.ocr.warnings.map((w) => (
             <p key={w.code} className="badge badge-warn">
               {w.message}
@@ -226,6 +231,7 @@ const EVENT_LABELS: Record<string, string> = {
   resubmit: "再登録",
   approve: "承認",
   auto_approve: "AI の仕分けで帳簿に入れた",
+  auto_hold: "読み取れない・疑わしいため未登録",
   auto_skip: "自動では仕分けできず確認待ち",
   return: "差戻し",
   reject: "却下",

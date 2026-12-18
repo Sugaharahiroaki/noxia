@@ -18,6 +18,8 @@ export function PollingDialog<T>({
   intervalMs = 2000,
   message = "処理しています。少しお待ちください…",
   timeoutMs = 90000,
+  skipLabel = "待たずに手で入力する",
+  children,
 }: {
   title: string;
   path: string;
@@ -28,6 +30,10 @@ export function PollingDialog<T>({
   intervalMs?: number;
   message?: string;
   timeoutMs?: number;
+  /** 待つのをやめるボタンの文言（onFailed が "skipped" で呼ばれる） */
+  skipLabel?: string;
+  /** 待っているあいだに出す操作（支払方法の選択など） */
+  children?: React.ReactNode;
 }) {
   const [offline, setOffline] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -67,10 +73,11 @@ export function PollingDialog<T>({
       </div>
       {offline && <p className="badge badge-danger">通信できません。接続を確認しています…</p>}
       {error && <p className="badge badge-warn">{error}（もう一度確認します）</p>}
+      {children}
       {onFailed && (
         <div className="mt-4">
           <button className="btn" onClick={() => onFailed(null, "skipped")}>
-            待たずに手で入力する
+            {skipLabel}
           </button>
         </div>
       )}

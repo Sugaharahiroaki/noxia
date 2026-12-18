@@ -35,13 +35,18 @@ class ExpenseReceiptStaffSerializer(serializers.ModelSerializer):
     has_duplicate_warning = serializers.SerializerMethodField()
     submitted_by_name = serializers.SerializerMethodField()
     register_cash = serializers.SerializerMethodField()
+    check_note = serializers.SerializerMethodField()
 
     class Meta:
         model = ExpenseReceipt
         fields = ["id", "status", "status_label", "payment_method", "payment_method_label", "store", "store_name", "file_name", "content_type", "quality_flags",
                   "receipt_date", "vendor", "total_amount", "tax_breakdown", "invoice_number", "summary", "memo", "ocr", "return_reason", "reject_reason",
                   "submitted_at", "submitted_by_name", "reviewed_at", "version", "can_edit", "has_duplicate_warning", "created_at", "auto_approved", "can_void",
-                  "register_cash"]
+                  "register_cash", "check_note"]
+
+    def get_check_note(self, r):
+        """そのまま登録できず、下書きに残した理由（読み取れなかった項目など）。登録後の確認待ちの理由（auto_note）は承認者にだけ返す。"""
+        return r.auto_note if r.status == "draft" else ""
 
     def get_register_cash(self, r):
         """店舗現金でレジから引いた出金（レジ締めで引かれる）。無ければ None。"""

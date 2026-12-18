@@ -12,6 +12,7 @@ import shutil
 import tempfile
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.test import TestCase, override_settings
 
@@ -23,7 +24,7 @@ from apps.cash.services import get_or_open_business_day
 from apps.core import jobs
 from apps.core.business_date import business_date_now
 from apps.core.models import CompanySettings
-from apps.core.testing import client_for, make_store, standard_fixture
+from apps.core.testing import add_user, client_for, make_store, standard_fixture
 from apps.expenses.models import ExpenseReceipt, ExpenseReceiptEvent
 from apps.expenses.ocr import providers
 
@@ -380,3 +381,99 @@ class AutoConfirmTests(TestCase):
         self.assertTrue(Journal.objects.get(source_type="receipt_cash").is_void)
         self.assertEqual(Journal.objects.filter(source_type="expense", is_void=False).count(), 1)
         self.assertFalse(CashMovement.objects.filter(kind="expense", is_voided=False).exists())
+
+
+@override_settings(MEDIA_ROOT=MEDIA, RECEIPT_AI_PROVIDER="mock")
+class AutoSubmitTests(TestCase):
+    """撮ったらそのまま登録（auto_submit）: 読み取れたものは登録まで進み、読み取れないもの・疑わしいものだけ下書きに残る。"""
+
+    setUp = AutoConfirmTests.setUp
+    tearDown = AutoConfirmTests.tearDown
+
+    def snap(self, *, method="bank", data=None, run=True, **ai):
+        if data is None:
+            self.seed += 1
+            data = pattern_png(self.seed)
+        result = {"date": self.yesterday.isoformat(), "total_amount": "3240", "vendor": f"商店{self.seed}", "tax_breakdown": [],
+                  "suggested_accounts": [{"key": "supplies", "reason": ""}], "payment_method": "unknown"}
+        result.update(ai)
+        error = result.pop("error", None)
+        providers.MOCK_OVERRIDES[hashlib.sha256(data).hexdigest()[:16]] = error or result
+        r = upload(self.staff, data, payment_method=method, auto_submit="1")
+        self.assertEqual(r.status_code, 201, r.content)
+        if run:
+            jobs.run_pending()
+        return self.staff.get(f"/api/expenses/receipts/{r.json()['id']}").json()
+
+    def test_readable_receipt_is_registered_without_confirmation(self):
+        d = self.snap()
+        self.assertEqual((d["status"], d["auto_approved"], d["check_note"]), ("approved", True, ""))
+        d = self.snap(method="store_cash", date=self.today.isoformat(), total_amount="1200", payment_method="cash")
+        self.assertEqual((d["status"], d["register_cash"]["amount"]), ("approved", "1200.00"))
+        self.assertEqual(CashMovement.objects.filter(kind="expense", is_voided=False).count(), 1)
+
+    def test_unreadable_or_doubtful_receipt_waits_for_a_person(self):
+        self.snap(total_amount="9000", vendor="酒のやまや")
+        cases = [
+            ({"total_amount": None}, "金額"), ({"date": None}, "日付"), ({"vendor": None}, "お店の名前"),
+            ({"is_receipt": False}, "ではない"), ({"receipt_count": 2}, "複数"),
+            ({"date": (self.today + timedelta(days=5)).isoformat()}, "先の日"),
+            ({"tax_breakdown": [{"rate": "10", "taxable_incl": "1000", "tax": None}]}, "内訳"),
+            ({"total_amount": "9000", "vendor": "酒のやまや"}, "同じ領収書"),
+            ({"method": "store_cash", "date": self.today.isoformat(), "payment_method": "card"}, "現金ではない"),
+            ({"method": "card", "payment_method": "cash"}, "現金で払った"),
+        ]
+        for i, (over, word) in enumerate(cases):
+            with self.subTest(word=word):
+                d = self.snap(**{"total_amount": str(2000 + i), **over})
+                self.assertEqual(d["status"], "draft")
+                self.assertIn(word, d["check_note"])
+                self.assertIsNone(d["submitted_at"])
+        self.assertFalse(CashMovement.objects.filter(kind="expense").exists())  # 確認の前にレジから引かない
+
+    def test_person_fixes_the_missing_value_and_registers(self):
+        d = self.snap(total_amount=None)
+        r = self.staff.patch(f"/api/expenses/receipts/{d['id']}", {"total_amount": "1500", "version": d["version"]}, format="json")
+        r = self.staff.post(f"/api/expenses/receipts/{d['id']}/submit", {"version": r.json()["version"]}, format="json", **key())
+        self.assertEqual((r.json()["status"], r.json()["check_note"]), ("approved", ""))
+
+    def test_read_failure_stays_as_draft(self):
+        d = self.snap(error=providers.OcrError("AI のエラー (400)"))
+        self.assertEqual((d["status"], d["ocr"]["status"]), ("draft", "failed"))
+
+    def test_undecided_account_is_registered_and_left_to_the_approver(self):
+        d = self.snap(suggested_accounts=[])
+        self.assertEqual((d["status"], d["check_note"]), ("pending", ""))
+        self.assertNotIn("auto_note", d)  # 科目の話はスタッフに出さない
+
+    def test_payment_method_can_be_changed_while_reading(self):
+        d = self.snap(method="store_cash", run=False)
+        url = f"/api/expenses/receipts/{d['id']}"
+        self.assertEqual(self.staff.patch(url, {"total_amount": "1"}, format="json").status_code, 409)
+        self.assertEqual(self.staff.patch(url, {"payment_method": "owner_personal"}, format="json").status_code, 200)
+        fx2 = make_store("s2", company=self.fx.company)
+        other = client_for(add_user(fx2, "other", store_role="staff"), fx2.store)
+        self.assertIn(other.patch(url, {"payment_method": "bank"}, format="json").status_code, (403, 404))
+        jobs.run_pending()
+        rec = ExpenseReceipt.objects.get(id=d["id"])
+        self.assertEqual((rec.status, rec.payment_method, rec.expense.paid_from), ("approved", "owner_personal", "owner_personal"))
+
+    def test_changes_made_while_the_ai_is_answering_are_kept(self):
+        """AI の応答を待つあいだの取消・支払方法の変更を、読み取りの結果で上書きしない。"""
+        original = providers.MockProvider.read
+
+        def during(action):
+            def read(provider, *a, **k):
+                action()
+                return original(provider, *a, **k)
+            return patch.object(providers.MockProvider, "read", read)
+
+        d = self.snap(run=False)
+        with during(lambda: self.staff.post(f"/api/expenses/receipts/{d['id']}/void", {"reason": "撮り直し"}, format="json", **key())):
+            jobs.run_pending()
+        self.assertEqual(ExpenseReceipt.objects.get(id=d["id"]).status, "voided")
+        self.assertFalse(Expense.objects.exists())
+        d = self.snap(run=False)
+        with during(lambda: self.staff.patch(f"/api/expenses/receipts/{d['id']}", {"payment_method": "owner_personal"}, format="json")):
+            jobs.run_pending()
+        self.assertEqual(ExpenseReceipt.objects.get(id=d["id"]).expense.paid_from, "owner_personal")

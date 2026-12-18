@@ -13,7 +13,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
-PROMPT_VERSION = "receipt-v2"
+PROMPT_VERSION = "receipt-v3"
 
 
 def _str_or_null(description: str) -> dict:
@@ -68,6 +68,7 @@ SYSTEM_PROMPT = """あなたは日本の飲食店（スナック・ラウンジ�
 - 税率がどこにも書かれていないときは空配列にする（品名から税率を推測しない）。
 - 消費税額は記載どおり。記載が無ければ null（計算しない）。
 - インボイス登録番号は「T＋数字13桁」が記載されている場合だけ。無ければ null。
+- payment_method は印字された払い方だけで決める。「お預り」「お釣り」「現金」は cash、「クレジット」やカード会社名は card、交通系 IC などの電子マネーは emoney、PayPay などのコード決済は qr、振込は transfer。書かれていなければ unknown（推測しない）。
 - 1枚の画像に複数の領収書が写っていれば receipt_count にその数を入れる。
 - suggested_accounts には、渡された勘定科目一覧の key から最大3つ、合う順に理由を付けて入れる。1 件目がこの領収書の勘定科目としてそのまま帳簿に使われる。
   支払先と品名から判断し、どれとも決められないときは空配列にする（無理に選ばない）。一覧に無い key は使わない。

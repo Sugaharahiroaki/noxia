@@ -41,7 +41,7 @@ export default function ReceiptsPage() {
     <RequireCaps anyCaps={["expenses.view_store", "accounting.view"]}>
       <PageHeader
         title="レシート・領収書"
-        subtitle="撮ると AI が勘定科目と税率に分けて、そのまま帳簿に入ります。AI が決められなかったものは「確認待ち」に残ります。"
+        subtitle="撮ると AI が読み取って、そのまま登録します。読み取れなかったもの・決められなかったものだけ「確認待ち」に残ります。"
         actions={
           can("expenses.submit") ? (
             <div className="flex gap-2">
@@ -98,6 +98,11 @@ export default function ReceiptsPage() {
               {r.status === "pending" && r.auto_note && (
                 <p className="mt-1 text-sm" style={{ color: "var(--color-warn)" }}>
                   自動で仕分けできませんでした: {r.auto_note}
+                </p>
+              )}
+              {r.check_note && (
+                <p className="mt-1 text-sm font-semibold" style={{ color: "var(--color-warn)" }}>
+                  まだ登録していません: {r.check_note}
                 </p>
               )}
               {r.status === "returned" && r.return_reason && (
