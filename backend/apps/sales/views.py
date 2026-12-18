@@ -21,7 +21,7 @@ from apps.core import void_pin
 from apps.core.permissions import CAP_FLOOR, CAP_SALES_VIEW, CAP_SALES_VOID, StoreCaps
 
 from . import receipts, services, void_policy
-from .alarms import alarm_state
+from .alarms import alarm_state, left_behind_ids
 from apps.catalog.views import _CatalogViewSet
 
 from .models import FEE_LINE_TYPES, Checkout, CourseEntry, OrderLine, ReceiptIssue, Receivable, Tag, Visit
@@ -38,7 +38,10 @@ def _settings(store):
 
 def _alarms_for(entries, now, mode) -> dict:
     out = {}
+    skip = left_behind_ids(entries)  # ほかのセットだけ延長して置いていかれたセット（帰った人）は通知しない
     for e in entries:
+        if e.id in skip:
+            continue
         st = alarm_state(e, now, mode)
         if st:
             out[e.id] = {**st, "planned_end_at": st["planned_end_at"].isoformat()}
@@ -209,7 +212,8 @@ class ExtendView(APIView):
 
     @idempotent
     def post(self, request, visit_id, entry_id):
-        entry, line = services.extend_entry(request.store, request.user, visit_id, entry_id, request.data.get("option_id"))
+        entry, line = services.extend_entry(request.store, request.user, visit_id, entry_id, request.data.get("option_id"),
+                                            guest_count=request.data.get("guest_count"))
         audit(request, "visit.extend", target=entry.visit, changes={"entry_id": entry.id, "planned_end_at": entry.planned_end_at, "amount": line.amount})
         resp = _visit_response(request, visit_id)
         resp.data["created_line_id"] = line.id
@@ -232,16 +236,21 @@ class ExtendPreviewView(APIView):
             raise ApiError("not_extendable", "時間無制限のコースは延長できません。", status=409)
         st = _settings(request.store)
         cand = services.resolve_extension(entry, request.query_params.get("option_id"))
-        return Response(_extension_row(st, entry, cand))
+        return Response(_extension_row(st, entry, cand, request.query_params.get("guest_count")))
 
 
-def _extension_row(st, entry, cand: dict) -> dict:
-    """延長 1 候補の見込み（料金・新しい終了予定）。人数は在席人数。"""
+def _extension_row(st, entry, cand: dict, guest_count=None) -> dict:
+    """
+    延長 1 候補の見込み（料金・新しい終了予定）。guest_count = 延長する人数（指定が無ければ前の延長と同じ人数・初めては在席の全員）、
+    max_guest_count = 選べる上限（在席人数。1 組あたりの料金の店舗は人数を選ばないので guest_count と同じ）。
+    """
     from datetime import timedelta
 
     minutes = cand["minutes"]
-    present = services.entry_present_count(entry)
+    present, max_count = services.extension_count_choice(st, entry, guest_count)
     return {
+        # 人数を選べるか（1 人あたりの料金で、在席が 2 名以上のとき）
+        "can_choose_count": st.price_basis == "per_person" and max_count > 1,
         "option_id": cand["option_id"],
         "amount": str(services.course_amount(st, cand["price"], present)),
         "unit_price": str(cand["price"]),
@@ -249,6 +258,7 @@ def _extension_row(st, entry, cand: dict) -> dict:
         "from_planned_end_at": timezone.localtime(entry.planned_end_at).isoformat(),
         "to_planned_end_at": timezone.localtime(entry.planned_end_at + timedelta(minutes=minutes)).isoformat(),
         "guest_count": present,
+        "max_guest_count": max_count,
         "table_name": entry.visit.table.name,
         "label": entry.label,
     }
@@ -267,7 +277,8 @@ class ExtendOptionsView(APIView):
         if entry.is_unlimited or entry.planned_end_at is None:
             return Response({"options": []})
         st = _settings(request.store)
-        return Response({"options": [_extension_row(st, entry, c) for c in services.extension_candidates(entry)]})
+        n = request.query_params.get("guest_count")
+        return Response({"options": [_extension_row(st, entry, c, n) for c in services.extension_candidates(entry)]})
 
 
 class GuestLeaveView(APIView):

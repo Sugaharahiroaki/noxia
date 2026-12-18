@@ -20,8 +20,54 @@ def _state(level: str, message: str, remaining: int, entry) -> dict:
     return {"level": level, "message": message, "label": message, "remaining_seconds": remaining, "planned_end_at": entry.planned_end_at}
 
 
+def has_present_guest(entry) -> bool:
+    """
+    在席のお客様がいるセットか。客の行があるセットで全員が退店していれば False
+    （客の行が無い従来の伝票は、人数だけで数えているので True）。
+    """
+    guests = getattr(entry, "guests", None)
+    if guests is None:
+        return True
+    rows = list(guests.all())
+    return not rows or any(g.status == "present" for g in rows)
+
+
+def _timed(entry) -> bool:
+    return bool(entry.is_active) and not entry.is_unlimited and entry.planned_end_at is not None
+
+
+def left_behind_ids(entries) -> set:
+    """
+    同じ伝票の、同じ時刻に始まったほかのセットが先まで延長しているのに、延長していないセットの ID。
+    「2 人のうち 1 人分だけ延長した = もう 1 人は帰った」とみなし、退店を押さなくても時間を数えない
+    （あとからそのセットも延長すれば、また数える）。entries は複数の伝票のものが混ざっていてよい。
+    """
+    by_visit: dict = {}
+    for e in entries:
+        if _timed(e):
+            by_visit.setdefault(e.visit_id, []).append(e)
+    out = set()
+    for group in by_visit.values():
+        for e in group:
+            if any(
+                x.id != e.id and x.started_at == e.started_at and x.extension_count > e.extension_count
+                and x.planned_end_at > e.planned_end_at and has_present_guest(x)
+                for x in group
+            ):
+                out.add(e.id)
+    return out
+
+
+def timer_off_ids(entries) -> set:
+    """時間を数えないセット（全員が退店した・ほかのセットだけ延長して置いていかれた）の ID。"""
+    return left_behind_ids(entries) | {e.id for e in entries if _timed(e) and not has_present_guest(e)}
+
+
 def alarm_state(entry, now: datetime, alarm_mode: str) -> dict | None:
     if not entry.is_active or entry.is_unlimited or entry.planned_end_at is None:
+        return None
+    # 全員が退店したセットは、時間が過ぎても通知しない（残った人だけ延長したとき、帰った人の終了時刻で超過のままにしない）
+    if not has_present_guest(entry):
         return None
     remaining = int((entry.planned_end_at - now).total_seconds())
     if remaining <= 0:

@@ -48,15 +48,22 @@ class CourseEntrySerializer(serializers.ModelSerializer):
     events = CourseEventSerializer(many=True, read_only=True)
     alarm = serializers.SerializerMethodField()
     present_count = serializers.SerializerMethodField()
+    timer_off = serializers.SerializerMethodField()
 
     class Meta:
         model = CourseEntry
         fields = ["id", "visit", "label", "guest_count", "course", "course_name", "course_price", "extension_price", "extension_minutes",
                   "started_at", "planned_end_at", "is_unlimited", "extension_count", "ended_at", "employee", "employee_name", "is_active",
-                  "alarm", "events", "present_count", "no_service_charge"]
+                  "alarm", "events", "present_count", "no_service_charge", "timer_off"]
 
     def get_present_count(self, obj):
         return _present_count(obj)
+
+    def get_timer_off(self, obj):
+        # 時間を数えないセット（全員が退店した・ほかのセットだけ延長して置いていかれた）。画面は残り時間・超過を出さない
+        from .alarms import timer_off_ids
+
+        return obj.id in timer_off_ids(list(obj.visit.course_entries.all()))
 
     def get_alarm(self, obj):
         return self.context.get("alarms", {}).get(obj.id)

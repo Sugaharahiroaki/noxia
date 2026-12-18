@@ -22,9 +22,14 @@ const LEVEL_CLASS: Record<string, string> = { overdue: "alarm-overdue", warn5: "
 const LEVEL_TEXT: Record<string, string> = { overdue: "時間終了", warn5: "確認して", warn10: "まもなく終了" };
 const LEVEL_BADGE: Record<string, string> = { overdue: "badge-danger", warn5: "badge-orange", warn10: "badge-warn" };
 
-/** 伝票の中で、いちばん早く終わる時間制のセット（無ければ最初の有効なセット） */
+/**
+ * 伝票の中で、いちばん早く終わる時間制のセット（無ければ最初の有効なセット）。
+ * 時間を数えないセット（全員が退店した・1 人分だけ延長して置いていかれた = 帰った人）は見ない。
+ */
 function leadEntry(v: VisitBrief): CourseEntry | null {
-  const active = v.course_entries.filter((e) => e.is_active);
+  const all = v.course_entries.filter((e) => e.is_active);
+  const seated = all.filter((e) => !e.timer_off);
+  const active = seated.length ? seated : all;
   const timed = active.filter((e) => !e.is_unlimited && e.planned_end_at).sort((a, b) => new Date(a.planned_end_at!).getTime() - new Date(b.planned_end_at!).getTime());
   return timed[0] ?? active[0] ?? null;
 }
@@ -37,6 +42,7 @@ function isUnlimited(e: CourseEntry | null): boolean {
 function visitLevel(v: VisitBrief, now: number, mode: Mode): AlarmLevel {
   let worst: AlarmLevel = null;
   for (const e of v.course_entries) {
+    if (e.timer_off) continue; // 帰った人のセットは通知しない（決めるのはサーバー）
     const a = computeAlarm(e.planned_end_at, e.is_unlimited, e.is_active, now, mode);
     if (a.level === "overdue") return "overdue";
     if (a.level === "warn5") worst = "warn5";

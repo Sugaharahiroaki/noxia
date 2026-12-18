@@ -58,8 +58,17 @@ def set_start_time(st, store: Store, at):
 
 
 def table_time_base(visit: Visit) -> CourseEntry | None:
-    """卓の時間のもとになるセット: 会計前の時間制のセットのうち、最初に始まったもの（無ければ None）。"""
-    return visit.course_entries.filter(is_active=True, is_unlimited=False, planned_end_at__isnull=False).order_by("started_at", "id").first()
+    """
+    卓の時間のもとになるセット: 会計前の時間制のセットのうち、最初に始まったもの（無ければ None）。
+    全員が退店したセット・ほかのセットだけ延長して置いていかれたセット（帰った人）は除く
+    （11:00〜12:00 に延長した卓に 11:30 に合流した人は、12:00 まで）。残るセットが無ければ、従来どおり最初に始まったもの。
+    """
+    from .alarms import timer_off_ids
+
+    entries = list(visit.course_entries.filter(is_active=True, is_unlimited=False, planned_end_at__isnull=False)
+                   .order_by("started_at", "id").prefetch_related("guests"))
+    off = timer_off_ids(entries)
+    return next((e for e in entries if e.id not in off), entries[0] if entries else None)
 
 
 def _employee_in_store(store: Store, employee_id) -> Employee | None:
@@ -439,8 +448,29 @@ def set_visit_tags(store: Store, user, visit_id, tag_ids) -> Visit:
 
 
 # --- 延長・無制限へ変更 --------------------------------------------------------
+def extension_count_choice(st, entry: CourseEntry, raw=None) -> tuple[int, int]:
+    """
+    延長する人数 (人数, 選べる上限)。上限は在席人数。指定が無ければ、前の延長と同じ人数（在席より多ければ在席人数）、
+    初めての延長は在席の全員。2 人のうち 1 人だけ延長するときは 1 を渡す（退店を押さなくてよい。終了予定はセットごとのびる）。
+    1 組あたりの料金の店舗は人数で変わらないので、いつも在席人数。
+    """
+    present = entry_present_count(entry)
+    if st.price_basis != "per_person" or present < 1:
+        return present, present
+    if raw in (None, ""):
+        last = entry.lines.filter(line_type=LineType.EXTENSION, status=LineStatus.ACTIVE).order_by("-id").first()
+        return (min(present, max(1, int(last.quantity))) if last else present), present
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        raise ApiError("validation_error", "延長する人数を数字で指定してください。")
+    if n < 1 or n > present:
+        raise ApiError("validation_error", f"延長する人数は 1〜{present} 名で指定してください。")
+    return n, present
+
+
 @transaction.atomic
-def extend_entry(store: Store, user, visit_id, entry_id, option_id=None) -> tuple[CourseEntry, OrderLine]:
+def extend_entry(store: Store, user, visit_id, entry_id, option_id=None, guest_count=None) -> tuple[CourseEntry, OrderLine]:
     visit = _lock_visit(visit_id, store)
     _require_open(visit)
     entry = CourseEntry.objects.select_for_update().filter(id=entry_id, visit=visit, is_active=True).first()
@@ -451,9 +481,10 @@ def extend_entry(store: Store, user, visit_id, entry_id, option_id=None) -> tupl
     st = store_settings(store)
     cand = resolve_extension(entry, option_id)
     minutes = cand["minutes"]
-    present = entry_present_count(entry)
-    if present < 1:
+    if entry_present_count(entry) < 1:
         raise ApiError("no_present_guest", "このセットに在席のお客様がいないため延長できません。", status=409)
+    # 延長する人数（指定が無ければ前の延長と同じ人数・初めては在席の全員）
+    present, _ = extension_count_choice(st, entry, guest_count)
     from_end = entry.planned_end_at
     # 延長は元の終了予定時刻から加算する（操作時刻ではない）
     to_end = from_end + timedelta(minutes=minutes)

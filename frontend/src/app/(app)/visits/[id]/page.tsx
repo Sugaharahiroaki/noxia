@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useFloor } from "@/components/AppShell";
-import { CourseActionDialog } from "@/components/CourseActionDialog";
+import { CourseActionDialog, ExtendCountStepper } from "@/components/CourseActionDialog";
 import { GuestLeaveDialog } from "@/components/GuestLeaveDialog";
 import { CheckoutPrintButtons, VisitSlipsDialog } from "@/components/Printing";
 import { sortByShift, StaffButton, useShiftGuard } from "@/components/ShiftGuard";
@@ -115,6 +115,24 @@ export default function VisitDetailPage() {
     });
   }
 
+  /** 延長する人数を変える（2 人のうち 1 人だけ延長など）。金額はサーバーに聞き直す */
+  async function changeExtendCount(n: number) {
+    if (!extendAsk || extendBusy) return;
+    const { entry, option } = extendAsk;
+    setExtendBusy(true);
+    setExtendError(null);
+    try {
+      const q = `guest_count=${n}${option.option_id === null ? "" : `&option_id=${option.option_id}`}`;
+      const next = await api<ExtendOption>(`/api/visits/${visitId}/course-entries/${entry.id}/extend-preview?${q}`);
+      extendIdem.current = newIdempotencyKey();
+      setExtendAsk({ entry, option: next });
+    } catch (e) {
+      setExtendError(errorMessage(e));
+    } finally {
+      setExtendBusy(false);
+    }
+  }
+
   /** 延長（候補を選んで確認したあと）。確定は 1 回だけ（同じ確認の再送は同じキー） */
   async function doExtend() {
     if (!extendAsk || !visit || extendBusy) return;
@@ -125,7 +143,8 @@ export default function VisitDetailPage() {
       const r = await api<Visit & { created_line_id?: number }>(`/api/visits/${visitId}/course-entries/${entry.id}/extend`, {
         method: "POST",
         idempotencyKey: extendIdem.current,
-        body: option.option_id === null ? {} : { option_id: option.option_id },
+        // 人数は確認画面に出ている人数（サーバーが在席人数の範囲か確かめる）
+        body: { ...(option.option_id === null ? {} : { option_id: option.option_id }), guest_count: option.guest_count },
       });
       visitQ.setData(r);
       setExtendAsk(null);
@@ -269,7 +288,9 @@ export default function VisitDetailPage() {
         <div className="col-span-7 space-y-2">
           <section className="card space-y-2" aria-label="セット">
             {activeEntries.map((e) => {
-              const a = computeAlarm(e.planned_end_at, e.is_unlimited, e.is_active, now, alarmMode);
+              // 帰った人のセット（全員が退店・ほかのセットだけ延長した）は、時間が過ぎても超過にしない（決めるのはサーバー）
+              const gone = !!e.timer_off;
+              const a = gone ? { level: null, remaining: 0 } : computeAlarm(e.planned_end_at, e.is_unlimited, e.is_active, now, alarmMode);
               const cls = a.level === "overdue" ? "alarm-overdue" : a.level === "warn5" ? "alarm-warn5" : a.level === "warn10" ? "alarm-warn10" : "";
               const rows = setRows(e, activeLines);
               return (
@@ -280,7 +301,11 @@ export default function VisitDetailPage() {
                       {e.course_name}
                       <span className="text-sm font-normal ml-1">在席 {e.present_count}名</span>
                     </span>
-                    {e.is_unlimited ? (
+                    {gone ? (
+                      <span className="text-lg" style={{ color: "var(--color-muted)" }}>
+                        {e.present_count === 0 ? "退店済み" : "延長なし（終了）"}
+                      </span>
+                    ) : e.is_unlimited ? (
                       <span className="text-lg" style={{ color: "var(--color-muted)" }}>
                         無制限
                       </span>
@@ -637,8 +662,11 @@ export default function VisitDetailPage() {
             <div className="text-5xl font-bold num" style={{ color: "var(--color-orange)" }}>
               ＋{yen(extendAsk.option.amount)}
             </div>
+            {extendAsk.option.can_choose_count && (
+              <ExtendCountStepper count={extendAsk.option.guest_count} max={extendAsk.option.max_guest_count} busy={extendBusy} onChange={changeExtendCount} />
+            )}
             <div style={{ color: "var(--color-muted)" }}>
-              {yen(extendAsk.option.unit_price)} × 在席 {extendAsk.option.guest_count}名（元の終了予定時刻から加算）
+              {yen(extendAsk.option.unit_price)} × {extendAsk.option.guest_count}名（元の終了予定時刻から加算）
             </div>
             {extendError && (
               <p className="text-lg font-bold" role="alert" style={{ color: "var(--color-danger)" }}>

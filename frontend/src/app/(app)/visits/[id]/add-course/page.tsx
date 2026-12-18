@@ -33,9 +33,11 @@ export default function AddCoursePage() {
 
   // 合流した人の時間（店舗設定「卓の時間・アラート」）。卓の時間 = いちばん早く始まった、時間のあるセット（サーバーと同じ決まり。決めるのはサーバー）
   const tableMode = settings.data ? settings.data.join_time_mode !== "own" : null;
-  const base = [...(visit.data?.course_entries ?? [])]
+  // 帰った人のセット（全員が退店・1 人分だけ延長して置いていかれた）は除く（残るセットが無ければ、最初に始まったもの）
+  const timed = [...(visit.data?.course_entries ?? [])]
     .filter((e) => e.is_active && !e.is_unlimited && !!e.planned_end_at)
-    .sort((a, b) => a.started_at.localeCompare(b.started_at) || a.id - b.id)[0];
+    .sort((a, b) => a.started_at.localeCompare(b.started_at) || a.id - b.id);
+  const base = timed.find((e) => !e.timer_off) ?? timed[0];
   const course = courses.data?.find((c) => c.id === courseId) ?? null;
   const timeNote =
     tableMode === null

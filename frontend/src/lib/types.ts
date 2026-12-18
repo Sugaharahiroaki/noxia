@@ -207,6 +207,8 @@ export type CourseEntry = {
   events?: CourseEvent[];
   /** 在席人数（客の行が無い伝票ではセットの人数と同じ） */
   present_count: number;
+  /** 時間を数えないセット（全員が退店した・ほかのセットだけ延長して置いていかれた = 帰った人）。残り時間・超過を出さない */
+  timer_off?: boolean;
   /** 入店時のセット構成の「サービス料をかけない」 */
   no_service_charge?: boolean;
 };
@@ -222,7 +224,12 @@ export type ExtendOption = {
   minutes: number;
   from_planned_end_at: string;
   to_planned_end_at: string;
+  /** 延長する人数（指定が無ければ前の延長と同じ人数・初めては在席の全員） */
   guest_count: number;
+  /** 選べる上限（在席人数） */
+  max_guest_count: number;
+  /** 人数を選べるか（1 人あたりの料金で、在席が 2 名以上） */
+  can_choose_count: boolean;
   table_name: string;
   label: string;
 };
