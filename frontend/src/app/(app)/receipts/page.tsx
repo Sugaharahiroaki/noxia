@@ -100,6 +100,11 @@ export default function ReceiptsPage() {
                   自動で仕分けできませんでした: {r.auto_note}
                 </p>
               )}
+              {r.register_wait && (
+                <p className="mt-1 text-sm" style={{ color: "var(--color-muted)" }}>
+                  開店したときに、レジから引いて帳簿に入れます。
+                </p>
+              )}
               {r.check_note && (
                 <p className="mt-1 text-sm font-semibold" style={{ color: "var(--color-warn)" }}>
                   まだ登録していません: {r.check_note}

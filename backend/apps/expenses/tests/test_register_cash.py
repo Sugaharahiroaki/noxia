@@ -16,8 +16,10 @@ from decimal import Decimal
 from django.test import TestCase, override_settings
 
 from apps.accounting.tests.helpers import key, make_taxpayer
-from apps.cash.models import CashMovement
-from apps.cash.services import current_open_day
+from django.utils import timezone
+
+from apps.cash.models import BusinessDay, CashMovement
+from apps.cash.services import current_open_day, get_or_open_business_day
 from apps.core import jobs
 from apps.core.business_date import business_date_now
 from apps.core.models import CompanySettings
@@ -184,6 +186,52 @@ class RegisterCashTests(TestCase):
         self.shoot()
         self.assertFalse(CashMovement.objects.filter(kind="expense").exists())
 
+    # --- 開店前の買い物: 開店したときに引く ---------------------------------------------------------
+    def reopen_fresh(self, *, last_closed=None):
+        """レジが開いていない状態にする（last_closed を渡すと、その日が前の締め済み営業日）。"""
+        BusinessDay.objects.filter(store=self.fx.store).delete()
+        if last_closed:
+            BusinessDay.objects.create(store=self.fx.store, date=last_closed, status="closed", opened_at=timezone.now(), opening_float=0)
+
+    def test_bought_before_opening_is_taken_when_the_register_opens(self):
+        self.reopen_fresh(last_closed=self.today - timedelta(days=2))
+        d = self.shoot()                                                             # 今日の開店前
+        h = self.shoot(date=(self.today - timedelta(days=1)).isoformat(), total_amount="500", tax_breakdown=[])   # 休みだった昨日
+        old = self.shoot(date=(self.today - timedelta(days=2)).isoformat(), total_amount="900", tax_breakdown=[])  # 前の営業日（締め済み）
+        self.assertEqual((d["status"], d["register_cash"], d["register_wait"], old["register_wait"]), ("pending", None, True, False))
+        self.assertEqual(self.live(), [])
+        day = get_or_open_business_day(self.fx.store, self.fx.users["manager"])
+        self.assertEqual(sorted(self.live()), [D(500), D(3240)])
+        rec = ExpenseReceipt.objects.get(id=d["id"])
+        self.assertEqual((rec.status, rec.cash_movement.business_day, rec.cash_reserved, rec.cash_movement.performed_by), ("pending", day, True, self.fx.users["staff"]))
+        self.assertEqual(D(self.summary()["cash_out_expense"]), D(3740))
+        self.assertFalse(self.staff.get(f"/api/expenses/receipts/{h['id']}").json()["register_wait"])
+        get_or_open_business_day(self.fx.store, self.fx.users["manager"])            # 開いているレジをもう一度開いても増えない
+        self.assertEqual(len(self.live()), 2)
+
+    def test_bought_before_opening_goes_to_books_on_open_with_auto_confirm(self):
+        cs = CompanySettings.objects.get(company=self.fx.company)
+        cs.ai_auto_confirm = True
+        cs.save()
+        self.reopen_fresh()
+        d = self.shoot()
+        self.assertEqual(d["status"], "pending")
+        self.assertIn("開店したとき", self.owner.get(f"/api/expenses/receipts/{d['id']}").json()["auto_note"])
+        undecided = self.shoot(total_amount="800", tax_breakdown=[], suggested_accounts=[])
+        get_or_open_business_day(self.fx.store, self.fx.users["manager"])
+        rec = ExpenseReceipt.objects.get(id=d["id"])
+        self.assertEqual((rec.status, rec.auto_approved, rec.own_journal, rec.cash_movement.amount), ("approved", True, True, D(3240)))
+        # 科目が決まらないものも、レジからは引く（帳簿に入れるのは承認）
+        rec = ExpenseReceipt.objects.get(id=undecided["id"])
+        self.assertEqual((rec.status, rec.cash_movement.amount), ("pending", D(800)))
+
+    def test_opening_another_store_does_not_take_this_stores_receipts(self):
+        self.reopen_fresh()
+        self.shoot()
+        fx2 = make_store("s2", company=self.fx.company, open_register=False)
+        get_or_open_business_day(fx2.store, self.fx.users["owner"])
+        self.assertFalse(CashMovement.objects.filter(kind="expense").exists())
+
     def test_links_to_payout_entered_first_and_void_leaves_it(self):
         mv_id = self.manager.post("/api/cash/movements", {"kind": "expense", "amount": "3240", "reason": "酒屋"}, format="json", **key()).json()["id"]
         d = self.shoot()
@@ -197,7 +245,6 @@ class RegisterCashTests(TestCase):
     def test_business_day_of_another_store_is_rejected_and_payout_stays(self):
         d = self.shoot()
         fx2 = make_store("s2", company=self.fx.company)
-        from apps.cash.services import get_or_open_business_day
 
         other_day = get_or_open_business_day(fx2.store, self.fx.users["owner"])
         full = self.owner.get(f"/api/expenses/receipts/{d['id']}").json()

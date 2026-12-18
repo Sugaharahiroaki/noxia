@@ -64,6 +64,8 @@ export type Receipt = {
   has_duplicate_warning: boolean;
   /** そのまま登録できず、下書きに残した理由（読み取れなかった項目など）。下書き以外は空 */
   check_note: string;
+  /** 店舗現金で登録済みだが、レジが開いていないのでまだ引いていない（次に開店したときにレジから引いて帳簿に入れる） */
+  register_wait: boolean;
   created_at: string;
   poll_after_ms?: number;
 };

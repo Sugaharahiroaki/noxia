@@ -36,13 +36,22 @@ class ExpenseReceiptStaffSerializer(serializers.ModelSerializer):
     submitted_by_name = serializers.SerializerMethodField()
     register_cash = serializers.SerializerMethodField()
     check_note = serializers.SerializerMethodField()
+    register_wait = serializers.SerializerMethodField()
 
     class Meta:
         model = ExpenseReceipt
         fields = ["id", "status", "status_label", "payment_method", "payment_method_label", "store", "store_name", "file_name", "content_type", "quality_flags",
                   "receipt_date", "vendor", "total_amount", "tax_breakdown", "invoice_number", "summary", "memo", "ocr", "return_reason", "reject_reason",
                   "submitted_at", "submitted_by_name", "reviewed_at", "version", "can_edit", "has_duplicate_warning", "created_at", "auto_approved", "can_void",
-                  "register_cash", "check_note"]
+                  "register_cash", "check_note", "register_wait"]
+
+    def get_register_wait(self, r):
+        """店舗現金で登録済みだが、レジが開いていないのでまだ引いていない（次に開店したときに引いて帳簿に入れる）。"""
+        if r.status not in ("pending", "returned") or r.payment_method != "store_cash" or r.cash_movement_id:
+            return False
+        from . import services
+
+        return services.waits_for_open(r)
 
     def get_check_note(self, r):
         """そのまま登録できず、下書きに残した理由（読み取れなかった項目など）。登録後の確認待ちの理由（auto_note）は承認者にだけ返す。"""

@@ -81,10 +81,15 @@ def get_or_open_business_day(store, user, *, opening_float: Decimal | None = Non
         else:
             st = getattr(store, "settings", None)
             opening_float = st.default_opening_float if st else ZERO
-    return BusinessDay.objects.create(
+    day = BusinessDay.objects.create(
         store=store, date=target, status=BusinessDayStatus.OPEN, opened_at=timezone.now(), opened_by=user,
         opening_float=D(opening_float), opening_float_carried=carried,
     )
+    # 開店の前に登録された店舗現金の領収書（開店前の買い物）を、このレジから引く
+    from apps.expenses.services import take_waiting_register_cash
+
+    take_waiting_register_cash(day)
+    return day
 
 
 def day_summary(day: BusinessDay) -> dict:

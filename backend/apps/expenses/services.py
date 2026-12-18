@@ -5,6 +5,7 @@ views は薄く、判断はここに置く。
 from __future__ import annotations
 
 import io
+import logging
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -28,6 +29,8 @@ from . import duplicates
 from .models import ExpenseReceipt, ExpenseReceiptEvent, OcrStatus, Payable, PayablePayment, ReceiptPaymentMethod, ReceiptStatus
 from .ocr.providers import PROMPT_VERSION, get_provider, server_provider_name
 from .ocr.schema import OcrResult, normalize_invoice_number
+
+log = logging.getLogger("yorumiru.expenses")
 
 EDITABLE_STATUSES = (ReceiptStatus.DRAFT, ReceiptStatus.PENDING, ReceiptStatus.RETURNED)
 # 税率の内訳が無いときに、税区分から決める税率（purchase_10 は内訳なし＝10%）
@@ -471,7 +474,55 @@ def _wants_register_cash(r: ExpenseReceipt) -> bool:
 
 def _in_register_day(r: ExpenseReceipt, day) -> bool:
     """レシートの日付が、開いている営業日のもの（深夜 0 時を過ぎたレシートは日付が翌日）か。古いレシートをいまのレジから引かない"""
-    return day.date <= r.receipt_date <= day.date + timedelta(days=1)
+    return _register_window_start(day) <= r.receipt_date <= day.date + timedelta(days=1)
+
+
+def _register_window_start(day):
+    """この営業日のレジから払ったとみなす、いちばん古いレシートの日付: 前の営業日の翌日（休みの日・開店前の買い物を含める）。前の営業日が無ければ当日。"""
+    from apps.cash.models import BusinessDay
+
+    prev = BusinessDay.objects.filter(store=day.store, date__lt=day.date).order_by("-date").values_list("date", flat=True).first()
+    return prev + timedelta(days=1) if prev else day.date
+
+
+def waits_for_open(r: ExpenseReceipt) -> bool:
+    """登録済みの店舗現金で、レジが開いていないのでまだ引いていない（次に開店したときに引く）。"""
+    from apps.cash.models import BusinessDay
+    from apps.cash.services import current_open_day
+
+    if r.cash_movement_id or not _wants_register_cash(r) or current_open_day(r.store) is not None:
+        return False
+    last = BusinessDay.objects.filter(store=r.store).order_by("-date").values_list("date", flat=True).first()
+    return last is None or r.receipt_date > last
+
+
+def take_waiting_register_cash(day) -> int:
+    """
+    開店したとき: 開店の前に登録された店舗現金の領収書（開店前の買い物・休みの日の買い物）を、開いたレジから出金し、
+    AI の仕分けのまま帳簿に入れられるものは入れる。1 件の失敗で開店を止めない。戻り値は出金にした件数。
+    """
+    ids = list(ExpenseReceipt.objects.filter(
+        store=day.store, status__in=(ReceiptStatus.PENDING, ReceiptStatus.RETURNED), payment_method=ReceiptPaymentMethod.STORE_CASH,
+        cash_movement__isnull=True, submitted_at__isnull=False, total_amount__gt=0,
+        receipt_date__gte=_register_window_start(day), receipt_date__lte=day.date + timedelta(days=1),
+    ).order_by("id").values_list("id", flat=True))
+    taken = 0
+    for rid in ids:
+        try:
+            with transaction.atomic():
+                r = ExpenseReceipt.objects.select_for_update().get(pk=rid)
+                sync_register_cash(r, None)
+                if not r.cash_movement_id:
+                    continue
+                r.save(update_fields=["cash_movement", "cash_reserved", "updated_at"])
+                event(r, "register_take", None, reason=f"開店（{day.date.isoformat()}）のレジから出金")
+                taken += 1
+                # 人が一度見て差し戻したものは、これまでどおり人が承認する
+                if r.status == ReceiptStatus.PENDING and r.reviewed_by_id is None:
+                    auto_confirm(r)
+        except Exception:  # noqa: BLE001
+            log.exception("could not take receipt %s from the register on open", rid)
+    return taken
 
 
 def _register_cash_reason(r: ExpenseReceipt) -> str:
@@ -583,7 +634,9 @@ def _auto_plan(r: ExpenseReceipt) -> tuple[dict | None, str]:
             return data, ""
         day = current_open_day(r.store)
         # いま開いている営業日のレジから払ったものとして出金にする（深夜 0 時を過ぎたレシートは日付が翌日になる）
-        if day is None or not (day.date <= r.receipt_date <= day.date + timedelta(days=1)):
+        if day is None and waits_for_open(r):
+            return None, "レジが開いていません。開店したときに、そのレジから引いて帳簿に入れます。"
+        if day is None or not _in_register_day(r, day):
             return None, "レシートの日付の営業日のレジが開いていないため、レジの出金にできません。"
         mv = CashMovement.objects.filter(store=r.store, business_day=day, kind="expense", is_voided=False, amount=r.total_amount,
                                          expense_receipt__isnull=True).order_by("occurred_at").first()

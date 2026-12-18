@@ -154,7 +154,7 @@ export default function ReceiptDetailPage() {
           {r.can_edit && r.status === "pending" && (
             // 確認待ち = もう登録済み。登録し直しはできない（サーバーが断る）ので、直すのは保存だけ。帳簿に入れるのは承認
             <div className="grid gap-3 pt-2" data-testid="receipt-pending-actions">
-              <p className="card-2 text-sm">登録済みです。オーナー・経理が「経費・領収書管理」で承認すると帳簿に入ります。</p>
+              <p className="card-2 text-sm">{r.register_wait ? "登録済みです。開店したときに、レジから引いて帳簿に入れます。" : "登録済みです。オーナー・経理が「経費・領収書管理」で承認すると帳簿に入ります。"}</p>
               {canApprove && (
                 <button className="btn btn-lg btn-primary" disabled={busy} onClick={() => router.push("/accounting/expenses")}>
                   経費・領収書管理で承認する
@@ -231,6 +231,7 @@ const EVENT_LABELS: Record<string, string> = {
   resubmit: "再登録",
   approve: "承認",
   auto_approve: "AI の仕分けで帳簿に入れた",
+  register_take: "開店したレジから出金",
   auto_hold: "読み取れない・疑わしいため未登録",
   auto_skip: "自動では仕分けできず確認待ち",
   return: "差戻し",

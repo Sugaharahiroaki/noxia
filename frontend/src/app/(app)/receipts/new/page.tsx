@@ -87,7 +87,7 @@ export default function NewReceiptPage() {
   function leaveRegistered(r: Receipt) {
     draft.current = null;
     const how = PAYMENT_METHODS.find((m) => m.key === r.payment_method)?.label ?? "";
-    const state = r.status === "approved" ? "AI が仕分けて帳簿に入れました" : "確認待ち";
+    const state = r.status === "approved" ? "AI が仕分けて帳簿に入れました" : r.register_wait ? "開店したときにレジから引いて帳簿に入れます" : "確認待ち";
     // 店舗現金は登録した時点でレジから引く（レジ締めで差し引かれる）
     const fromRegister = r.register_cash ? `・レジから ${yen(r.register_cash.amount)} 引きました` : "";
     toast.show({
