@@ -380,8 +380,8 @@ export const PRICING_FORM: FormDef = {
     {
       title: "入店画面の刻み",
       fields: [
-        { key: "entry_price_step", label: "入店時に料金を選ぶ刻み（円）", type: "int", hint: "入店画面でセットの料金を横にスワイプしたときに、何円ずつ変わるか。" },
-        { key: "entry_minutes_step", label: "入店時に時間を選ぶ刻み（分）", type: "int", hint: "入店画面でセットの時間を横にスワイプしたときに、何分ずつ変わるか。0 分 = 時間無制限も選べます。" },
+        { key: "entry_price_step", label: "入店・延長で料金を選ぶ刻み（円）", type: "int", hint: "入店画面のセットの料金と、延長の確認画面の料金を横にスワイプしたときに、何円ずつ変わるか。" },
+        { key: "entry_minutes_step", label: "入店・延長で時間を選ぶ刻み（分）", type: "int", hint: "入店画面のセットの時間と、延長の確認画面の時間を横にスワイプしたときに、何分ずつ変わるか。入店では 0 分 = 時間無制限も選べます。" },
       ],
     },
   ],

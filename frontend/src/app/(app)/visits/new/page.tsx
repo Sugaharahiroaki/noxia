@@ -6,7 +6,7 @@ import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useFloor } from "@/components/AppShell";
 import { OpenRegisterCard } from "@/components/OpenRegister";
 import { sortByShift, StaffButton, useShiftGuard } from "@/components/ShiftGuard";
-import { SwipePicker } from "@/components/SwipePicker";
+import { pickMinuteValues, pickPriceValues, SwipePicker } from "@/components/SwipePicker";
 import { useToast } from "@/components/Toast";
 import { ErrorBox, Spinner } from "@/components/ui";
 import { api, ApiError, errorMessage, newIdempotencyKey } from "@/lib/api";
@@ -22,7 +22,6 @@ type GuestDraft = { employee: number | null; designation: Designation; courseId:
 
 /** セット構成のとおり（チャージは最初は 0円） */
 const termsOf = (c: Course): Terms => ({ price: Number(c.price), minutes: c.duration_minutes ?? 0, charge: false });
-const MAX_PICK_MINUTES = 360;
 
 const DESIGNATIONS: {
   key: Exclude<Designation, "">;
@@ -584,24 +583,6 @@ function Row({ label, value }: { label: string; value: string }) {
   );
 }
 
-/** 料金の候補: 0 円から（セット料金の 2 倍・刻み 10 個ぶんの大きい方）まで、店舗設定の刻みで。セット料金と今の値は必ず入れる */
-function priceValues(base: number, step: number, current: number): number[] {
-  const s = step > 0 ? step : 500;
-  const max = Math.ceil(Math.max(base * 2, base + s * 10) / s) * s;
-  const set = new Set<number>([base, current]);
-  for (let v = 0; v <= max; v += s) set.add(v);
-  return [...set].sort((a, b) => a - b);
-}
-
-/** 時間の候補: 0（無制限）と、刻みごとに 6 時間まで。セットの時間と今の値は必ず入れる */
-function minuteValues(base: number | null, step: number, current: number): number[] {
-  const s = step > 0 ? step : 30;
-  const set = new Set<number>([0, current]);
-  if (base) set.add(base);
-  for (let m = s; m <= MAX_PICK_MINUTES; m += s) set.add(m);
-  return [...set].sort((a, b) => a - b);
-}
-
 /**
  * セットの時間・料金を横にスワイプして選ぶ。チャージ料のあるセットは「チャージ 0円／○円」も選ぶ（最初は 0円）。
  * 時間 0 は時間無制限（卓一覧では経過時間を数え上げる）。30 分以上なら残り時間を数え、設定に応じて残り 10・5 分でアラーム。
@@ -624,8 +605,8 @@ function TermsEditor({
   const base = termsOf(course);
   const priceStep = settings?.entry_price_step ?? 500;
   const minutesStep = settings?.entry_minutes_step ?? 30;
-  const prices = useMemo(() => priceValues(base.price, priceStep, terms.price), [base.price, priceStep, terms.price]);
-  const minutes = useMemo(() => minuteValues(course.duration_minutes, minutesStep, terms.minutes), [course.duration_minutes, minutesStep, terms.minutes]);
+  const prices = useMemo(() => pickPriceValues(base.price, priceStep, terms.price), [base.price, priceStep, terms.price]);
+  const minutes = useMemo(() => pickMinuteValues(course.duration_minutes, minutesStep, terms.minutes, true), [course.duration_minutes, minutesStep, terms.minutes]);
   const charge = Number(course.charge_amount ?? 0);
   const changed = terms.price !== base.price || terms.minutes !== base.minutes;
   return (

@@ -13,7 +13,7 @@ import { TermsProvider } from "@/lib/terms";
 import type { ExtendOption, FloorAlarm, FloorState } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 import { computeAlarm, syncServerClock, useNow } from "@/lib/useServerClock";
-import { CourseActionDialog, type CourseActionKind } from "./CourseActionDialog";
+import { CourseActionDialog, extendLabel, type CourseActionKind } from "./CourseActionDialog";
 import { PosHeader } from "./PosHeader";
 import { SETTINGS_HREF } from "./settings/sections";
 import { TabletLock } from "./TabletLock";
@@ -371,11 +371,6 @@ function ShellInner({ children }: { children: React.ReactNode }) {
   );
 }
 
-/** 延長ボタンの文言: 60 分の倍数は「1時間延長」、それ以外は「30分延長」 */
-function extendLabel(minutes: number): string {
-  return minutes > 0 && minutes % 60 === 0 ? `${minutes / 60}時間延長` : `${minutes}分延長`;
-}
-
 /**
  * 通知の延長ボタン。延長の候補（店舗設定 → セット構成 → 延長の候補）ごとに 1 つ出す（30分・1時間 など）。
  * 候補の無いセットは、セットに保存した延長の 1 つ。読み込み中は押せない「延長」、読めなかったときは従来の延長 1 つ。
@@ -472,6 +467,7 @@ function AlarmBanner({ alarms, mode, onChanged, top = "var(--app-bar-h)" }: { al
           entryId={action.alarm.entry_id}
           kind={action.kind}
           optionId={action.option?.option_id ?? null}
+          initial={action.option ?? null}
           title={`${action.alarm.table_name} ${action.kind === "extend" ? (action.option ? extendLabel(action.option.minutes) : "延長") : "時間無制限へ変更"}`}
           onClose={() => setAction(null)}
           onDone={async (r) => {

@@ -213,15 +213,16 @@ class ExtendView(APIView):
     @idempotent
     def post(self, request, visit_id, entry_id):
         entry, line = services.extend_entry(request.store, request.user, visit_id, entry_id, request.data.get("option_id"),
-                                            guest_count=request.data.get("guest_count"))
-        audit(request, "visit.extend", target=entry.visit, changes={"entry_id": entry.id, "planned_end_at": entry.planned_end_at, "amount": line.amount})
+                                            guest_count=request.data.get("guest_count"), minutes=request.data.get("minutes"), price=request.data.get("price"))
+        audit(request, "visit.extend", target=entry.visit, changes={"entry_id": entry.id, "planned_end_at": entry.planned_end_at, "amount": line.amount,
+                                                                    "minutes": line.extension_minutes, "unit_price": line.unit_price})
         resp = _visit_response(request, visit_id)
         resp.data["created_line_id"] = line.id
         return resp
 
 
 class ExtendPreviewView(APIView):
-    """延長したときの料金と新しい終了予定時刻（確認画面用）。"""
+    """延長したときの料金と新しい終了予定時刻（確認画面用）。minutes・price を渡すと、その時間・単価にしたときの見込み。"""
 
     def get_permissions(self):
         return [StoreCaps(CAP_FLOOR)]
@@ -235,14 +236,16 @@ class ExtendPreviewView(APIView):
         if entry.is_unlimited or entry.planned_end_at is None:
             raise ApiError("not_extendable", "時間無制限のコースは延長できません。", status=409)
         st = _settings(request.store)
-        cand = services.resolve_extension(entry, request.query_params.get("option_id"))
-        return Response(_extension_row(st, entry, cand, request.query_params.get("guest_count")))
+        qp = request.query_params
+        cand = services.resolve_extension(entry, qp.get("option_id"), qp.get("minutes"), qp.get("price"))
+        return Response(_extension_row(st, entry, cand, qp.get("guest_count")))
 
 
 def _extension_row(st, entry, cand: dict, guest_count=None) -> dict:
     """
     延長 1 候補の見込み（料金・新しい終了予定）。guest_count = 延長する人数（指定が無ければ前の延長と同じ人数・初めては在席の全員）、
     max_guest_count = 選べる上限（在席人数。1 組あたりの料金の店舗は人数を選ばないので guest_count と同じ）。
+    base_minutes・base_unit_price = 候補のままの時間・単価、price_step・minutes_step = 確認画面で横にスワイプして選ぶ刻み（入店時と同じ店舗設定）。
     """
     from datetime import timedelta
 
@@ -255,6 +258,11 @@ def _extension_row(st, entry, cand: dict, guest_count=None) -> dict:
         "amount": str(services.course_amount(st, cand["price"], present)),
         "unit_price": str(cand["price"]),
         "minutes": minutes,
+        "base_unit_price": str(cand.get("base_price", cand["price"])),
+        "base_minutes": cand.get("base_minutes", minutes),
+        "per_person": st.price_basis == "per_person",
+        "price_step": st.entry_price_step,
+        "minutes_step": st.entry_minutes_step,
         "from_planned_end_at": timezone.localtime(entry.planned_end_at).isoformat(),
         "to_planned_end_at": timezone.localtime(entry.planned_end_at + timedelta(minutes=minutes)).isoformat(),
         "guest_count": present,

@@ -387,14 +387,46 @@ def extension_candidates(entry: CourseEntry) -> list[dict]:
     return [{"option_id": o.id, "minutes": o.minutes, "price": D(o.price)} for o in options]
 
 
-def resolve_extension(entry: CourseEntry, option_id=None) -> dict:
-    """option_id を省いたら従来どおり（セットに保存した延長料金・分数）。指定したら、そのコースの候補に限る。"""
+def resolve_extension(entry: CourseEntry, option_id=None, minutes=None, price=None) -> dict:
+    """
+    option_id を省いたら従来どおり（セットに保存した延長料金・分数）。指定したら、そのコースの候補に限る。
+    minutes・price を渡すと、その候補の時間・単価を変える（延長の確認画面で横にスワイプして選ぶ。入店時の entry_terms と同じ）。
+    返り値の base_minutes・base_price は候補のままの値（「候補の時間・料金に戻す」と記録用）。
+    """
     if option_id in (None, ""):
-        return {"option_id": None, "minutes": entry.extension_minutes or 60, "price": D(entry.extension_price)}
-    for c in extension_candidates(entry):
-        if c["option_id"] is not None and str(c["option_id"]) == str(option_id):
-            return c
-    raise ApiError("validation_error", "このコースで選べない延長が指定されました。")
+        cand = {"option_id": None, "minutes": entry.extension_minutes or 60, "price": D(entry.extension_price)}
+    else:
+        cand = next((c for c in extension_candidates(entry) if c["option_id"] is not None and str(c["option_id"]) == str(option_id)), None)
+        if cand is None:
+            raise ApiError("validation_error", "このコースで選べない延長が指定されました。")
+    cand = {**cand, "base_minutes": cand["minutes"], "base_price": cand["price"]}
+    if price not in (None, ""):
+        try:
+            p = Decimal(str(price))
+        except (ArithmeticError, ValueError, TypeError):
+            raise ApiError("validation_error", "延長の料金を数字で入力してください。")
+        if not p.is_finite() or p < 0 or p > MAX_ENTRY_PRICE or p != p.to_integral_value():
+            raise ApiError("validation_error", "延長の料金は 0 円以上の円単位で入力してください。")
+        cand["price"] = p.quantize(Decimal("0.01"))  # DB の金額と同じ桁にそろえる
+    if minutes not in (None, ""):
+        try:
+            m = int(minutes)
+        except (TypeError, ValueError):
+            raise ApiError("validation_error", "延長の時間を分で入力してください。")
+        if m < 1 or m > MAX_ENTRY_MINUTES:
+            raise ApiError("validation_error", "延長の時間は 1 分〜24 時間で入力してください。")
+        cand["minutes"] = m
+    return cand
+
+
+def extension_change_note(cand: dict) -> str:
+    """延長の確認画面で候補と違う時間・料金にしたときの記録（入店時の「入店時に変更: …」と同じ書き方）。変えていなければ空。"""
+    changed = []
+    if cand["minutes"] != cand["base_minutes"]:
+        changed.append(f"時間 {cand['base_minutes']}分 → {cand['minutes']}分")
+    if D(cand["price"]) != D(cand["base_price"]):
+        changed.append(f"料金 {int(D(cand['base_price'])):,}円 → {int(D(cand['price'])):,}円")
+    return ("延長時に変更: " + "・".join(changed)) if changed else ""
 
 
 @transaction.atomic
@@ -470,7 +502,11 @@ def extension_count_choice(st, entry: CourseEntry, raw=None) -> tuple[int, int]:
 
 
 @transaction.atomic
-def extend_entry(store: Store, user, visit_id, entry_id, option_id=None, guest_count=None) -> tuple[CourseEntry, OrderLine]:
+def extend_entry(store: Store, user, visit_id, entry_id, option_id=None, guest_count=None, minutes=None, price=None) -> tuple[CourseEntry, OrderLine]:
+    """
+    延長する。option_id = 延長の候補（省くとセットに保存した延長）。minutes・price を渡すと、その候補の時間・単価を変えて延長する
+    （延長の確認画面で横にスワイプして選んだ値。金額は人数ぶんをここで計算する）。
+    """
     visit = _lock_visit(visit_id, store)
     _require_open(visit)
     entry = CourseEntry.objects.select_for_update().filter(id=entry_id, visit=visit, is_active=True).first()
@@ -479,7 +515,7 @@ def extend_entry(store: Store, user, visit_id, entry_id, option_id=None, guest_c
     if entry.is_unlimited or entry.planned_end_at is None:
         raise ApiError("not_extendable", "時間無制限のコースは延長できません。", status=409)
     st = store_settings(store)
-    cand = resolve_extension(entry, option_id)
+    cand = resolve_extension(entry, option_id, minutes, price)
     minutes = cand["minutes"]
     if entry_present_count(entry) < 1:
         raise ApiError("no_present_guest", "このセットに在席のお客様がいないため延長できません。", status=409)
@@ -499,7 +535,8 @@ def extend_entry(store: Store, user, visit_id, entry_id, option_id=None, guest_c
     entry.planned_end_at = to_end
     entry.extension_count += 1
     entry.save(update_fields=["planned_end_at", "extension_count", "updated_at"])
-    CourseEvent.objects.create(course_entry=entry, kind="extend", performed_by=user, from_planned_end_at=from_end, to_planned_end_at=to_end, amount=amount)
+    CourseEvent.objects.create(course_entry=entry, kind="extend", performed_by=user, from_planned_end_at=from_end, to_planned_end_at=to_end, amount=amount,
+                               note=extension_change_note(cand)[:200])
     return entry, line
 
 

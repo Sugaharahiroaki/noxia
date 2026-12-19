@@ -116,3 +116,28 @@ export function SwipePicker({
     </div>
   );
 }
+
+/** 時間の候補の上限（6 時間） */
+export const MAX_PICK_MINUTES = 360;
+
+/** 料金の候補: 0 円から（基準の料金の 2 倍・刻み 10 個ぶんの大きい方）まで、店舗設定の刻みで。基準の料金と今の値は必ず入れる */
+export function pickPriceValues(base: number, step: number, current: number): number[] {
+  const s = step > 0 ? step : 500;
+  const max = Math.ceil(Math.max(base * 2, base + s * 10) / s) * s;
+  const set = new Set<number>([base, current]);
+  for (let v = 0; v <= max; v += s) set.add(v);
+  return [...set].sort((a, b) => a - b);
+}
+
+/**
+ * 時間の候補: 刻みごとに 6 時間まで。基準の時間と今の値は必ず入れる。
+ * withUnlimited = 0（時間無制限）も選べる（入店時のセット）。延長では選ばない（無制限は「無制限へ変更」）。
+ */
+export function pickMinuteValues(base: number | null, step: number, current: number, withUnlimited: boolean): number[] {
+  const s = step > 0 ? step : 30;
+  const set = new Set<number>([current]);
+  if (withUnlimited) set.add(0);
+  if (base) set.add(base);
+  for (let m = s; m <= MAX_PICK_MINUTES; m += s) set.add(m);
+  return [...set].sort((a, b) => a - b);
+}

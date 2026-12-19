@@ -232,6 +232,14 @@ export type ExtendOption = {
   can_choose_count: boolean;
   table_name: string;
   label: string;
+  /** 候補のままの時間・単価（確認画面で時間・料金を変えたときの「戻す」の先） */
+  base_minutes: number;
+  base_unit_price: Money;
+  /** 1 人あたりの料金か（false = 1 組あたり） */
+  per_person: boolean;
+  /** 確認画面で横にスワイプして時間・料金を選ぶ刻み（入店時と同じ店舗設定） */
+  price_step: number;
+  minutes_step: number;
 };
 
 export type BackTarget = { employee: number; employee_name: string; share_type: "percent" | "fixed"; share_value: Money };

@@ -5,15 +5,15 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useFloor } from "@/components/AppShell";
-import { CourseActionDialog, ExtendCountStepper } from "@/components/CourseActionDialog";
+import { CourseActionDialog, extendLabel } from "@/components/CourseActionDialog";
 import { GuestLeaveDialog } from "@/components/GuestLeaveDialog";
 import { CheckoutPrintButtons, VisitSlipsDialog } from "@/components/Printing";
 import { sortByShift, StaffButton, useShiftGuard } from "@/components/ShiftGuard";
 import { TagChip, TagPicker } from "@/components/TagPicker";
 import { useToast } from "@/components/Toast";
-import { ConfirmDialog, ErrorBox, Modal, Spinner } from "@/components/ui";
+import { ErrorBox, Modal, Spinner } from "@/components/ui";
 import { CANCEL_REASONS, DiscountModal, ProductDiscountModal, ReasonModal } from "@/components/VisitDialogs";
-import { api, ApiError, errorMessage, newIdempotencyKey } from "@/lib/api";
+import { api, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
 import { fmtTime, LINE_TYPE_LABELS, toInt, yen } from "@/lib/format";
 import { fmtElapsed, fmtRemainShort, noServiceChargeSetNames, undoLines } from "@/lib/pos";
@@ -70,10 +70,8 @@ export default function VisitDetailPage() {
   const [tagOpen, setTagOpen] = useState(false);
   const [leaveOpen, setLeaveOpen] = useState(false);
   const [slipsOpen, setSlipsOpen] = useState(false);
+  /** 押した延長の候補（確認画面で人数・時間・料金を変えて確定する） */
   const [extendAsk, setExtendAsk] = useState<{ entry: CourseEntry; option: ExtendOption } | null>(null);
-  const [extendBusy, setExtendBusy] = useState(false);
-  const [extendError, setExtendError] = useState<string | null>(null);
-  const extendIdem = useRef(newIdempotencyKey());
 
   const visit = visitQ.data;
   useEffect(() => {
@@ -113,67 +111,6 @@ export default function VisitDetailPage() {
         },
       },
     });
-  }
-
-  /** 延長する人数を変える（2 人のうち 1 人だけ延長など）。金額はサーバーに聞き直す */
-  async function changeExtendCount(n: number) {
-    if (!extendAsk || extendBusy) return;
-    const { entry, option } = extendAsk;
-    setExtendBusy(true);
-    setExtendError(null);
-    try {
-      const q = `guest_count=${n}${option.option_id === null ? "" : `&option_id=${option.option_id}`}`;
-      const next = await api<ExtendOption>(`/api/visits/${visitId}/course-entries/${entry.id}/extend-preview?${q}`);
-      extendIdem.current = newIdempotencyKey();
-      setExtendAsk({ entry, option: next });
-    } catch (e) {
-      setExtendError(errorMessage(e));
-    } finally {
-      setExtendBusy(false);
-    }
-  }
-
-  /** 延長（候補を選んで確認したあと）。確定は 1 回だけ（同じ確認の再送は同じキー） */
-  async function doExtend() {
-    if (!extendAsk || !visit || extendBusy) return;
-    const { entry, option } = extendAsk;
-    setExtendBusy(true);
-    setExtendError(null);
-    try {
-      const r = await api<Visit & { created_line_id?: number }>(`/api/visits/${visitId}/course-entries/${entry.id}/extend`, {
-        method: "POST",
-        idempotencyKey: extendIdem.current,
-        // 人数は確認画面に出ている人数（サーバーが在席人数の範囲か確かめる）
-        body: { ...(option.option_id === null ? {} : { option_id: option.option_id }), guest_count: option.guest_count },
-      });
-      visitQ.setData(r);
-      setExtendAsk(null);
-      extendIdem.current = newIdempotencyKey();
-      reloadFloor();
-      const lineId = r.created_line_id;
-      toast.show({
-        message: tx(`${visit.table_name} ${option.minutes}分 延長しました`) + `（${fmtTime(option.to_planned_end_at)}まで ＋${yen(option.amount)}）`,
-        action: lineId
-          ? {
-              label: "取り消す",
-              onClick: async () => {
-                try {
-                  visitQ.setData(await undoLines(visitId, [lineId]));
-                  reloadFloor();
-                  toast.show({ message: tx("延長を取り消しました"), tone: "info" });
-                } catch (e) {
-                  toast.show({ message: `取り消せませんでした: ${errorMessage(e)}`, tone: "error" });
-                }
-              },
-            }
-          : undefined,
-      });
-    } catch (e) {
-      setExtendError(errorMessage(e));
-      if (!(e instanceof ApiError && (e.code === "network" || e.code === "in_progress"))) extendIdem.current = newIdempotencyKey();
-    } finally {
-      setExtendBusy(false);
-    }
   }
 
   if (visitQ.loading || !visit) return visitQ.error ? <ErrorBox error={visitQ.error} onRetry={() => visitQ.reload(false)} /> : <Spinner label="伝票を読み込み中…" />;
@@ -444,11 +381,7 @@ export default function VisitDetailPage() {
                 entry={e}
                 showName={activeEntries.length > 1}
                 refreshKey={`${e.planned_end_at}:${e.present_count}`}
-                onPick={(option) => {
-                  extendIdem.current = newIdempotencyKey();
-                  setExtendError(null);
-                  setExtendAsk({ entry: e, option });
-                }}
+                onPick={(option) => setExtendAsk({ entry: e, option })}
                 onUnlimited={() => setUnlimited(e)}
               />
             ))}
@@ -653,28 +586,40 @@ export default function VisitDetailPage() {
         />
       )}
 
+      {/* --- 延長（候補を押したあとの確認。人数・時間・料金はその場で変えられる。確定は 1 回だけ） --- */}
       {extendAsk && (
-        <ConfirmDialog title={tx(`${visit.table_name} ${extendAsk.option.minutes}分 延長しますか？`)} confirmLabel={tx("延長する")} busy={extendBusy} onCancel={() => setExtendAsk(null)} onConfirm={doExtend}>
-          <div className="space-y-2 text-center">
-            <div className="text-xl num">
-              終了 {fmtTime(extendAsk.option.from_planned_end_at)} → <strong className="text-4xl">{fmtTime(extendAsk.option.to_planned_end_at)}</strong>
-            </div>
-            <div className="text-5xl font-bold num" style={{ color: "var(--color-orange)" }}>
-              ＋{yen(extendAsk.option.amount)}
-            </div>
-            {extendAsk.option.can_choose_count && (
-              <ExtendCountStepper count={extendAsk.option.guest_count} max={extendAsk.option.max_guest_count} busy={extendBusy} onChange={changeExtendCount} />
-            )}
-            <div style={{ color: "var(--color-muted)" }}>
-              {yen(extendAsk.option.unit_price)} × {extendAsk.option.guest_count}名（元の終了予定時刻から加算）
-            </div>
-            {extendError && (
-              <p className="text-lg font-bold" role="alert" style={{ color: "var(--color-danger)" }}>
-                {extendError}
-              </p>
-            )}
-          </div>
-        </ConfirmDialog>
+        <CourseActionDialog
+          visitId={visitId}
+          entryId={extendAsk.entry.id}
+          kind="extend"
+          optionId={extendAsk.option.option_id}
+          initial={extendAsk.option}
+          title={`${visit.table_name} ${extendLabel(extendAsk.option.minutes)}`}
+          onClose={() => setExtendAsk(null)}
+          onDone={(r) => {
+            visitQ.setData(r.visit);
+            setExtendAsk(null);
+            reloadFloor();
+            const lineId = r.visit.created_line_id;
+            toast.show({
+              message: tx(`${visit.table_name} ${r.minutes}分 延長しました`) + `（${fmtTime(r.toEnd)}まで ＋${yen(r.amount)}）`,
+              action: lineId
+                ? {
+                    label: "取り消す",
+                    onClick: async () => {
+                      try {
+                        visitQ.setData(await undoLines(visitId, [lineId]));
+                        reloadFloor();
+                        toast.show({ message: tx("延長を取り消しました"), tone: "info" });
+                      } catch (e) {
+                        toast.show({ message: `取り消せませんでした: ${errorMessage(e)}`, tone: "error" });
+                      }
+                    },
+                  }
+                : undefined,
+            });
+          }}
+        />
       )}
 
       {/* 下端: 現在の金額と操作 */}
