@@ -147,8 +147,10 @@ GUEST_DESIGNATIONS = ("", "nomination", "jounai", "yobi", "douhan")
 
 def _parse_guests(store: Store, st, raw, entries_in: list) -> list[dict]:
     """
-    客ごとの指定 [{label?, employee_id?, designation?, entry_index?}] を検証する。None / 空なら客の行を作らない（従来の動き）。
+    客ごとの指定 [{label?, employee_id?, designation?, entry_index?, yobi_employee_id?}] を検証する。None / 空なら客の行を作らない（従来の動き）。
     指定するなら全員分（各セットの人数ぶん）を渡す。料金が未設定の指定は、伝票を作る前に拒否する。
+    yobi_employee_id: 同伴のお客様に、呼びも一緒に付ける（同伴ではバックを付けず、呼びでバックを付ける店がある）。
+    呼びのキャストは同伴のキャストと同じ人でも別の人でもよい。同伴でない指定と一緒には付けない（呼びは designation=yobi で付ける）。
     """
     if not raw:
         return []
@@ -175,7 +177,14 @@ def _parse_guests(store: Store, st, raw, entries_in: list) -> list[dict]:
             if emp is None:
                 raise ApiError("validation_error", "本指名・場内・呼び・同伴は、キャストを選んでから指定してください。")
             fee_setting(st, designation)  # 未設定なら fee_unset
-        out.append({"entry_index": idx, "label": (g.get("label") or "")[:60], "employee": emp, "designation": designation})
+        yobi_emp = None
+        if g.get("yobi_employee_id") not in (None, ""):
+            if designation != "douhan":
+                raise ApiError("validation_error", "呼びを一緒に付けられるのは、同伴のお客様だけです。")
+            yobi_emp = _employee_in_store(store, g.get("yobi_employee_id"))
+            fee_setting(st, "yobi")  # 呼びを使わない店・料金が未設定なら拒否
+        out.append({"entry_index": idx, "label": (g.get("label") or "")[:60], "employee": emp, "designation": designation,
+                    "yobi_employee": yobi_emp})
     if used != counts:
         raise ApiError("validation_error", "お客様の指定の人数が、セットの人数と合っていません。")
     return out
@@ -190,6 +199,9 @@ def _create_guests(visit: Visit, st, user, guests_in: list[dict], entries: list,
     for g in guests_in:
         entry = entries[g["entry_index"]]
         fee_line = _create_fee_line(visit, st, user, g["designation"], g["employee"]) if g["designation"] else None
+        if g.get("yobi_employee"):
+            # 同伴と一緒の呼び。卓詳細の「＋呼び」と同じ明細（客の行の fee_line は同伴のまま）
+            _create_fee_line(visit, st, user, "yobi", g["yobi_employee"])
         created.append(VisitGuest.objects.create(
             visit=visit, store=visit.store, seq=seq, label=g["label"], course_entry=entry, employee=g["employee"],
             designation=g["designation"], fee_line=fee_line, joined_at=joined_at or entry.started_at,
@@ -234,11 +246,11 @@ def preview_visit(store: Store, data: dict) -> dict:
             inputs.extend(LineInput(id=None, line_type="charge", amount=fee, tax_rate=D(course.tax_rate), tax_included=st.prices_include_tax)
                           for _ in range(n))
     for g in _parse_guests(store, st, data.get("guests"), entries_in):
-        if not g["designation"]:
-            continue
-        fee, label, line_type = fee_setting(st, g["designation"])
-        lines.append({"line_type": str(line_type), "name": f"{label}（{g['employee'].display_name}）", "unit_price": str(fee), "quantity": 1, "amount": str(D(fee))})
-        inputs.append(LineInput(id=None, line_type=str(line_type), amount=D(fee), tax_rate=D(st.default_tax_rate), tax_included=st.prices_include_tax))
+        fees = ([(g["designation"], g["employee"])] if g["designation"] else []) + ([("yobi", g["yobi_employee"])] if g["yobi_employee"] else [])
+        for kind, emp in fees:
+            fee, label, line_type = fee_setting(st, kind)
+            lines.append({"line_type": str(line_type), "name": f"{label}（{emp.display_name}）", "unit_price": str(fee), "quantity": 1, "amount": str(D(fee))})
+            inputs.append(LineInput(id=None, line_type=str(line_type), amount=D(fee), tax_rate=D(st.default_tax_rate), tax_included=st.prices_include_tax))
     # 「サービス料をかけない」のセットを選んでいれば、入店後の伝票と同じくサービス料なしで見積もる
     no_sc = any(c.no_service_charge for c in chosen)
     return {"lines": lines, "quote": compute_totals(inputs, st, no_service_charge=no_sc).as_dict(), "no_service_charge": no_sc,

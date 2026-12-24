@@ -214,6 +214,100 @@ class PreviewTests(Base):
         self.assertEqual(client_for(self.fx.users["cast"], self.store).post("/api/visits/preview", self.body([{}]), format="json").status_code, 403)
 
 
+class DouhanWithYobiTests(Base):
+    """同伴のお客様に、呼びも一緒に付ける（同伴ではバックを付けず、呼びでバックを付ける店がある）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.fx.settings.yobi_fee = Decimal(500)  # テスト用の料金。本番の値ではない
+        self.fx.settings.save()
+
+    def guest(self, **kw):
+        return {"employee_id": self.cast1.id, "designation": "douhan", **kw}
+
+    def test_douhan_and_yobi_for_same_cast_back_only_on_yobi(self):
+        # 同伴のバックは無し、呼びのバックだけ有る店（テスト用の額）
+        BackRule.objects.create(store=self.store, name="呼び", target_type="yobi", calc_type="fixed", value=Decimal(300), effective_from=PAST)
+        BackRule.objects.create(store=self.store, name="呼びのある会計", target_type="yobi_subtotal", calc_type="percent", value=Decimal(10),
+                                effective_from=PAST)
+        r = self.post(self.body([self.guest(yobi_employee_id=self.cast1.id)]))
+        self.assertEqual(r.status_code, 201, r.content)
+        v = r.json()
+        self.assertEqual([(l["line_type"], l["name"], Decimal(l["amount"])) for l in v["lines"] if l["line_type"] != "course_set"],
+                         [("douhan", "同伴料（cast1）", Decimal(2000)), ("yobi", "呼び（cast1）", Decimal(500))])
+        self.assertEqual(Decimal(v["quote"]["total"]), Decimal(3500 + 2000 + 500))
+        # 客の行は同伴のまま（呼びは伝票の明細として付く）
+        self.assertEqual([(g["employee_name"], g["designation"]) for g in v["guests"]], [("cast1", "douhan")])
+        self.assertEqual(VisitGuest.objects.get(visit_id=v["id"]).fee_line.line_type, "douhan")
+        self.assertEqual({(b.kind, b.employee_id, b.amount) for b in BackEntry.objects.filter(visit_id=v["id"])},
+                         {("yobi", self.cast1.id, Decimal(300))})
+        # 会計で「呼びのある会計」のバックも付く（小計 6,000 × 10%）
+        co = services.confirm_checkout(self.store, self.user, v["id"], {"payments": [{"method": "cash", "amount": "6000", "tendered": "6000"}]})
+        sub = BackEntry.objects.get(checkout=co, kind="yobi_subtotal")
+        self.assertEqual((sub.employee_id, sub.amount), (self.cast1.id, Decimal(600)))
+        self.assertFalse(BackEntry.objects.filter(checkout=co, kind__in=["douhan", "douhan_subtotal"]).exists())
+
+    def test_yobi_cast_can_be_another_cast(self):
+        r = self.post(self.body([self.guest(yobi_employee_id=self.cast2.id)]))
+        self.assertEqual(r.status_code, 201, r.content)
+        lines = {l["line_type"]: l for l in r.json()["lines"]}
+        self.assertEqual(lines["douhan"]["name"], "同伴料（cast1）")
+        self.assertEqual(lines["yobi"]["name"], "呼び（cast2）")
+        line = OrderLine.objects.get(id=lines["yobi"]["id"])
+        self.assertEqual([t.employee_id for t in line.back_targets.all()], [self.cast2.id])
+
+    def test_preview_shows_yobi_and_matches_visit(self):
+        b = self.body([self.guest(yobi_employee_id=self.cast1.id), {}])
+        p = self.c.post("/api/visits/preview", b, format="json")
+        self.assertEqual(p.status_code, 200, p.content)
+        self.assertEqual([(l["line_type"], l["name"], Decimal(l["amount"])) for l in p.json()["lines"]],
+                         [("course_set", "セット60分", Decimal(7000)), ("douhan", "同伴料（cast1）", Decimal(2000)), ("yobi", "呼び（cast1）", Decimal(500))])
+        self.assertFalse(Visit.objects.exists())
+        v = self.post(b).json()
+        self.assertEqual(p.json()["quote"]["total"], v["quote"]["total"])
+
+    def test_yobi_together_only_with_douhan(self):
+        for g in ({"employee_id": self.cast1.id, "designation": "nomination", "yobi_employee_id": self.cast1.id},
+                  {"employee_id": self.cast1.id, "designation": "yobi", "yobi_employee_id": self.cast2.id},
+                  {"employee_id": self.cast1.id, "yobi_employee_id": self.cast1.id}):
+            self.assertEqual(self.post(self.body([g])).status_code, 400, g)
+            self.assertEqual(self.c.post("/api/visits/preview", self.body([g]), format="json").status_code, 400, g)
+        self.assertFalse(Visit.objects.exists())
+        self.assertFalse(OrderLine.objects.exists())
+
+    def test_yobi_unset_or_not_used_is_rejected_and_nothing_is_created(self):
+        self.fx.settings.yobi_fee = None
+        self.fx.settings.save()
+        r = self.post(self.body([self.guest(yobi_employee_id=self.cast1.id)]))
+        self.assertEqual((r.status_code, r.json()["error"]["code"]), (409, "fee_unset"))
+        self.fx.settings.yobi_fee = Decimal(500)
+        self.fx.settings.yobi_enabled = False
+        self.fx.settings.save()
+        r = self.post(self.body([self.guest(yobi_employee_id=self.cast1.id)]))
+        self.assertEqual((r.status_code, r.json()["error"]["code"]), (409, "designation_disabled"))
+        self.assertFalse(Visit.objects.exists())
+        self.assertFalse(OrderLine.objects.exists())
+        # 呼びを付けなければ、同伴だけで入店できる
+        self.assertEqual(self.post(self.body([self.guest()])).status_code, 201)
+
+    def test_other_company_yobi_cast_is_rejected(self):
+        other = standard_fixture("s2", company_code="c2")
+        b = self.body([self.guest(yobi_employee_id=other.employees["cast1"].id)])
+        self.assertEqual(self.post(b).status_code, 400)
+        self.assertEqual(self.c.post("/api/visits/preview", b, format="json").status_code, 400)
+        self.assertFalse(Visit.objects.exists())
+        self.assertFalse(OrderLine.objects.exists())
+
+    def test_replay_does_not_add_second_yobi(self):
+        k = key()
+        b = self.body([self.guest(yobi_employee_id=self.cast1.id)])
+        r1 = self.post(b, **k)
+        r2 = self.post(b, **k)
+        self.assertEqual((r1.status_code, r2.status_code), (201, 201))
+        self.assertEqual(Visit.objects.count(), 1)
+        self.assertEqual(OrderLine.objects.filter(line_type="yobi").count(), 1)
+
+
 class CourseKindTests(Base):
     def test_course_kind_is_served_and_editable(self):
         owner = client_for(self.fx.users["owner"], self.store)

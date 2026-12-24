@@ -18,7 +18,12 @@ import { useLoad } from "@/lib/useLoad";
 type Step = "kind" | "count" | "guests" | "course";
 /** 入店時に選ぶセットの料金・時間・チャージ（minutes = 0 は時間無制限） */
 type Terms = { price: number; minutes: number; charge: boolean };
-type GuestDraft = { employee: number | null; designation: Designation; courseId: number | null; terms: Terms | null };
+/**
+ * yobiEmployee: 同伴のお客様に一緒に付ける呼びのキャスト（同伴ではバックを付けず、呼びでバックを付ける店がある）。
+ * designation が douhan のときだけ持つ。最初は同伴のキャストと同じ人で、別のキャストにも変えられる。
+ */
+type GuestDraft = { employee: number | null; designation: Designation; yobiEmployee: number | null; courseId: number | null; terms: Terms | null };
+const emptyGuest = (): GuestDraft => ({ employee: null, designation: "", yobiEmployee: null, courseId: null, terms: null });
 
 /** セット構成のとおり（チャージは最初は 0円） */
 const termsOf = (c: Course): Terms => ({ price: Number(c.price), minutes: c.duration_minutes ?? 0, charge: false });
@@ -63,8 +68,10 @@ function NewVisitInner() {
   const [tableId, setTableId] = useState<number | null>(params.get("table") ? Number(params.get("table")) : null);
   const [step, setStep] = useState<Step>("kind");
   const [kind, setKind] = useState<string | null>(null);
-  const [guests, setGuests] = useState<GuestDraft[]>([{ employee: null, designation: "", courseId: null, terms: null }]);
+  const [guests, setGuests] = useState<GuestDraft[]>([emptyGuest()]);
   const [active, setActive] = useState(0);
+  // 右のキャストの一覧で、同伴のお客様の「呼びのキャスト」を選んでいる
+  const [yobiPick, setYobiPick] = useState(false);
   const [individual, setIndividual] = useState(false);
   const [courseId, setCourseId] = useState<number | null>(null);
   const [terms, setTerms] = useState<Terms | null>(null);
@@ -105,9 +112,35 @@ function NewVisitInner() {
   }
   function setCount(n: number) {
     const next = Math.max(1, Math.min(MAX_GUESTS, n));
-    setGuests((gs) => (next > gs.length ? [...gs, ...Array.from({ length: next - gs.length }, () => ({ employee: null, designation: "" as Designation, courseId: null, terms: null }))] : gs.slice(0, next)));
+    setGuests((gs) => (next > gs.length ? [...gs, ...Array.from({ length: next - gs.length }, emptyGuest)] : gs.slice(0, next)));
     setActive((a) => Math.min(a, next - 1));
     touch();
+  }
+  /**
+   * 呼び・同伴・本指名・場内のボタン。どれか 1 つだけを選ぶが、同伴と呼びは一緒に付けられる
+   * （同伴ではバックを付けず、呼びでバックを付ける店がある）。一緒に付けた呼びのキャストは、最初は同伴のキャストと同じ人。
+   */
+  function toggleDesignation(i: number, key: Exclude<Designation, "">) {
+    const g = guests[i];
+    if (!g?.employee) return;
+    if (key === "yobi" && g.designation === "douhan") {
+      setGuest(i, { yobiEmployee: g.yobiEmployee !== null ? null : g.employee });
+      if (g.yobiEmployee !== null) setYobiPick(false);
+      return;
+    }
+    if (key === "douhan" && g.designation === "yobi") {
+      // 呼びは外さずに同伴を足す（呼びのキャストは今のキャスト）
+      setGuest(i, { designation: "douhan", yobiEmployee: g.employee });
+      return;
+    }
+    if (key === "douhan" && g.designation === "douhan" && g.yobiEmployee !== null) {
+      // 同伴だけ外して呼びを残す（呼びのキャストがこのお客様のキャストになる）
+      setGuest(i, { designation: "yobi", employee: g.yobiEmployee, yobiEmployee: null });
+      setYobiPick(false);
+      return;
+    }
+    setGuest(i, { designation: g.designation === key ? "" : key, yobiEmployee: null });
+    setYobiPick(false);
   }
 
   /** API に送る内容。全員同じなら 1 つのセット、個別ならコース・料金・時間・チャージが同じ人ごとにまとめる */
@@ -134,7 +167,13 @@ function NewVisitInner() {
           charge: x.terms!.charge,
         };
       }),
-      guests: guests.map((g, i) => ({ entry_index: order.indexOf(keyOf(perGuest[i])), employee_id: g.employee, designation: g.employee ? g.designation : "" })),
+      guests: guests.map((g, i) => ({
+        entry_index: order.indexOf(keyOf(perGuest[i])),
+        employee_id: g.employee,
+        designation: g.employee ? g.designation : "",
+        // 同伴と一緒に付ける呼び（同伴のときだけ送る）
+        ...(g.employee && g.designation === "douhan" && g.yobiEmployee !== null ? { yobi_employee_id: g.yobiEmployee } : {}),
+      })),
     };
   }, [tableId, guests, individual, courseId, terms, primary, customerId, customerName]);
 
@@ -235,6 +274,10 @@ function NewVisitInner() {
   const fee = (d: (typeof DESIGNATIONS)[number]) => settings.data?.[d.fee] ?? null;
   // 店舗設定で使わないことにした種類は出さない（店舗設定「呼び・同伴・指名」）
   const designations = DESIGNATIONS.filter((d) => settings.data?.[d.enabled] !== false);
+  const activeGuest = guests[active] ?? null;
+  // 選んでいるお客様が同伴＋呼び。右の一覧は「お客様に付くキャスト」と「呼びのキャスト」を切り替えて選ぶ
+  const activeWithYobi = !!activeGuest?.employee && activeGuest.designation === "douhan" && activeGuest.yobiEmployee !== null;
+  const pickingYobi = yobiPick && activeWithYobi;
   const goBack = () => (stepIndex <= 0 ? router.push("/floor") : setStep(steps[stepIndex - 1].key));
   const goNext = () => setStep(steps[stepIndex + 1].key);
   const courseName = (id: number | null) => courses.data?.find((c) => c.id === id)?.name ?? "";
@@ -317,23 +360,34 @@ function NewVisitInner() {
             {guests.map((g, i) => {
               const on = i === active;
               const emp = g.employee ? empMap.get(g.employee) : null;
+              const withYobi = g.designation === "douhan" && g.yobiEmployee !== null;
               return (
                 <div key={i} className={`rounded-xl px-3 py-2 ${on ? "pos-selected" : ""}`} style={on ? undefined : { background: "var(--color-panel2)", border: "1px solid var(--color-border)" }}>
-                  <button type="button" className="w-full flex items-center justify-between text-left" style={{ minHeight: 44 }} onClick={() => setActive(i)} aria-pressed={on} aria-label={`お客様${i + 1}`}>
+                  <button
+                    type="button"
+                    className="w-full flex items-center justify-between text-left"
+                    style={{ minHeight: 44 }}
+                    onClick={() => {
+                      setActive(i);
+                      setYobiPick(false);
+                    }}
+                    aria-pressed={on}
+                    aria-label={`お客様${i + 1}`}
+                  >
                     <span className="text-xl font-bold">お客様{i + 1}</span>
                     <span className="text-lg">{emp ? emp.display_name : "キャストなし"}</span>
                   </button>
                   <div className="grid gap-2 mt-1" style={{ gridTemplateColumns: `repeat(${Math.max(designations.length, 1)}, minmax(0, 1fr))` }} role="group" aria-label={`お客様${i + 1} の指定`}>
                     {designations.map((d) => {
                       const f = fee(d);
-                      const selected = g.designation === d.key;
+                      const selected = g.designation === d.key || (d.key === "yobi" && withYobi);
                       return (
                         <button
                           key={d.key}
                           type="button"
                           className={`btn btn-sm flex-col h-auto py-1 ${selected ? "btn-primary" : ""}`}
                           disabled={!g.employee || f === null}
-                          onClick={() => setGuest(i, { designation: selected ? "" : d.key })}
+                          onClick={() => toggleDesignation(i, d.key)}
                           aria-pressed={selected}
                           title={f === null ? `${d.label}の料金が未設定です` : undefined}
                         >
@@ -345,32 +399,92 @@ function NewVisitInner() {
                       );
                     })}
                   </div>
+                  {withYobi && (
+                    // 同伴と一緒に付けた呼びのキャスト。押すと右の一覧で選び直せる
+                    <button
+                      type="button"
+                      className="btn btn-sm w-full justify-between mt-2"
+                      data-testid={`yobi-cast-${i + 1}`}
+                      onClick={() => {
+                        setActive(i);
+                        setYobiPick(true);
+                      }}
+                    >
+                      <span>
+                        <Tx>呼びのキャスト</Tx>: <strong>{empMap.get(g.yobiEmployee!)?.display_name ?? ""}</strong>
+                      </span>
+                      <span className="font-normal">変える ▸</span>
+                    </button>
+                  )}
                 </div>
               );
             })}
           </section>
           <section className="col-span-6 card space-y-2 overflow-y-auto" style={{ maxHeight: "calc(100vh - 290px - var(--safe-top))" }} aria-label="キャスト">
-            <h2 className="text-lg font-bold">お客様{active + 1} に付くキャスト</h2>
-            <div className="grid grid-cols-3 gap-2">
-              <button className={`btn ${guests[active]?.employee === null ? "btn-primary" : ""}`} onClick={() => setGuest(active, { employee: null, designation: "" })}>
-                なし
-              </button>
-              {casts.map((e) => (
-                <StaffButton
-                  key={e.id}
-                  e={e}
-                  size="md"
-                  selected={guests[active]?.employee === e.id}
-                  onClick={async () => {
-                    if (guests[active]?.employee !== e.id && !(await guard(e))) return;
-                    setGuest(active, { employee: e.id });
-                    // 次の、まだキャストを決めていないお客様へ進む
-                    const next = guests.findIndex((g, j) => j > active && g.employee === null);
-                    if (next >= 0) setActive(next);
+            {activeWithYobi ? (
+              // 同伴と呼びを一緒に付けたお客様は、どちらのキャストを選ぶかを切り替える
+              <div className="grid grid-cols-2 gap-2" role="group" aria-label={`お客様${active + 1} のどちらのキャストを選ぶか`}>
+                <button type="button" className={`btn h-auto py-2 flex-col ${!pickingYobi ? "btn-primary" : ""}`} aria-pressed={!pickingYobi} onClick={() => setYobiPick(false)}>
+                  <span className="text-sm font-normal">
+                    お客様{active + 1} に付くキャスト（<Tx>同伴</Tx>）
+                  </span>
+                  <span className="text-lg font-bold">{empMap.get(activeGuest!.employee!)?.display_name ?? ""}</span>
+                </button>
+                <button type="button" className={`btn h-auto py-2 flex-col ${pickingYobi ? "btn-primary" : ""}`} aria-pressed={pickingYobi} onClick={() => setYobiPick(true)}>
+                  <span className="text-sm font-normal">
+                    <Tx>呼びのキャスト</Tx>
+                  </span>
+                  <span className="text-lg font-bold">{empMap.get(activeGuest!.yobiEmployee!)?.display_name ?? ""}</span>
+                </button>
+              </div>
+            ) : (
+              <h2 className="text-lg font-bold">お客様{active + 1} に付くキャスト</h2>
+            )}
+            {pickingYobi ? (
+              <div className="grid grid-cols-3 gap-2">
+                {casts.map((e) => (
+                  <StaffButton
+                    key={e.id}
+                    e={e}
+                    size="md"
+                    selected={activeGuest?.yobiEmployee === e.id}
+                    onClick={async () => {
+                      if (activeGuest?.yobiEmployee !== e.id && !(await guard(e))) return;
+                      setGuest(active, { yobiEmployee: e.id });
+                    }}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  className={`btn ${activeGuest?.employee === null ? "btn-primary" : ""}`}
+                  onClick={() => {
+                    setGuest(active, { employee: null, designation: "", yobiEmployee: null });
+                    setYobiPick(false);
                   }}
-                />
-              ))}
-            </div>
+                >
+                  なし
+                </button>
+                {casts.map((e) => (
+                  <StaffButton
+                    key={e.id}
+                    e={e}
+                    size="md"
+                    selected={activeGuest?.employee === e.id}
+                    onClick={async () => {
+                      const g = activeGuest;
+                      if (g?.employee !== e.id && !(await guard(e))) return;
+                      // 呼びのキャストが同伴のキャストと同じ人なら、一緒に変える（別の人にしていればそのまま）
+                      setGuest(active, { employee: e.id, ...(g && g.yobiEmployee !== null && g.yobiEmployee === g.employee ? { yobiEmployee: e.id } : {}) });
+                      // 次の、まだキャストを決めていないお客様へ進む
+                      const next = guests.findIndex((x, j) => j > active && x.employee === null);
+                      if (next >= 0) setActive(next);
+                    }}
+                  />
+                ))}
+              </div>
+            )}
             {casts.length === 0 && <p style={{ color: "var(--color-muted)" }}>この店舗に配属されたキャストがいません。</p>}
           </section>
         </div>
