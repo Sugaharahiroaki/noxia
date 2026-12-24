@@ -25,7 +25,7 @@ from apps.core.exceptions import ApiError
 from apps.core.models import CompanySettings
 from apps.core.money import D, ZERO
 
-from . import duplicates
+from . import account_lines, duplicates
 from .models import ExpenseReceipt, ExpenseReceiptEvent, OcrStatus, Payable, PayablePayment, ReceiptPaymentMethod, ReceiptStatus
 from .ocr.providers import PROMPT_VERSION, get_provider, server_provider_name
 from .ocr.schema import OcrResult, normalize_invoice_number
@@ -40,6 +40,8 @@ AI_EXCLUDED_ACCOUNT_KEYS = {"opening_inventory", "closing_inventory", "salary", 
                             "card_fee", "interest"}
 APPROVABLE_STATUSES = (ReceiptStatus.PENDING,)
 EXPENSE_PAID_FROM = {"owner_personal": "owner_personal", "bank": "bank", "card": "card"}
+# AI が科目を決められなかったレシートを入れる科目（お店で使う消耗品として。あとから PC の「経費・領収書管理」で直せる）
+FALLBACK_ACCOUNT = "supplies"
 
 
 # --- 共通 ---------------------------------------------------------------------------------
@@ -205,6 +207,7 @@ def apply_ocr_result(r: ExpenseReceipt, res: OcrResult, *, auto_submit: bool = F
     r.ocr_invoice_number = res.invoice_number
     r.ocr_summary = res.summary[:100]
     r.ocr_suggested_account_key = res.suggested_accounts[0]["key"] if res.suggested_accounts else ""
+    r.ocr_account_lines = res.account_lines
     r.ocr_confidence = {"missing_fields": res.missing_fields, "warnings": res.warnings, "suggested_accounts": res.suggested_accounts, "is_receipt": res.is_receipt,
                         "receipt_count": res.receipt_count}
     r.ocr_cost_jpy = res.cost_jpy
@@ -249,7 +252,8 @@ def _hold_reason(r: ExpenseReceipt, res: OcrResult) -> str:
         return "領収書・レシートではない可能性があります。"
     if res.receipt_count > 1:
         return "1 枚の写真に複数の領収書が写っています。1 枚ずつ撮ってください。"
-    missing = [label for label, v in (("金額", r.total_amount), ("日付", r.receipt_date), ("お店の名前", r.vendor)) if not v]
+    # お店の名前は無くても帳簿に入れられるので止めない（金額・日付が無いものだけ止める）
+    missing = [label for label, v in (("金額", r.total_amount), ("日付", r.receipt_date)) if not v]
     if missing:
         return f"{'・'.join(missing)}を読み取れませんでした。"
     if r.receipt_date > timezone.localdate():
@@ -606,19 +610,25 @@ def _auto_plan(r: ExpenseReceipt) -> tuple[dict | None, str]:
         return None, "支払方法が「その他」のため、どこから払ったかを決めてください。"
     if r.total_amount is None or r.receipt_date is None:
         return None, "金額か日付が読み取れていません。"
-    if not r.ocr_suggested_account_key:
-        return None, "AI が勘定科目を決められませんでした。"
     tp = r.taxpayer or taxpayer_for(r.store)
     if tp is None:
         return None, "この店舗の事業者が未設定です。"
-    books.ensure_accounts(tp)
-    acc = Account.objects.filter(taxpayer=tp, key=r.ocr_suggested_account_key, is_active=True, category__in=("expense", "cogs")).first()
-    if acc is None:
-        return None, "AI が選んだ勘定科目が使えません。"
+    accounts = {k: a for k, a in books.ensure_accounts(tp).items() if a.is_active and a.category in ("expense", "cogs")}
     breakdown = list(r.tax_breakdown or [])
     if breakdown and sum(D(x.get("taxable_incl") or 0) for x in breakdown) != r.total_amount:
         return None, "税率ごとの内訳の合計が金額と合いません。"
-    data: dict = {"account": acc.id}
+    data: dict = {}
+    # 品目ごとに科目を分ける（科目が 1 つなら空）。代表の科目は金額のいちばん大きい行
+    lines = account_lines.normalize(r.ocr_account_lines, total=r.total_amount, breakdown=breakdown, account_keys=set(accounts))
+    key = account_lines.primary_account(lines) or r.ocr_suggested_account_key
+    if key not in accounts:
+        # AI が科目を決められなかった・使えない科目を選んだ: お店で使う消耗品として入れる（あとから PC で直せる）
+        key = FALLBACK_ACCOUNT if FALLBACK_ACCOUNT in accounts else "misc_expense"
+        if key not in accounts:
+            return None, "AI が勘定科目を決められませんでした。"
+        data["note"] = f"AI が科目を決められなかったので{accounts[key].name}にしました"
+    data["account"] = accounts[key].id
+    data["account_lines"] = lines
     if r.payment_method == ReceiptPaymentMethod.STORE_CASH:
         from apps.cash.models import CashMovement
         from apps.cash.services import current_open_day
@@ -637,7 +647,11 @@ def _auto_plan(r: ExpenseReceipt) -> tuple[dict | None, str]:
         if day is None and waits_for_open(r):
             return None, "レジが開いていません。開店したときに、そのレジから引いて帳簿に入れます。"
         if day is None or not _in_register_day(r, day):
-            return None, "レシートの日付の営業日のレジが開いていないため、レジの出金にできません。"
+            # レシートの日付の営業日のレジがもう締め済み・開店記録が無い（何日も前のレシートをあとから撮った）:
+            # 締め済みのレジは変えず、レジ以外の手許現金で払った経費として入れる（承認画面の「手許現金払いの経費として登録」と同じ）
+            data["closed_day_mode"] = "office_cash"
+            data["note"] = (data.get("note", "") + "・レシートの日のレジが締め済みのため手許現金（レジ以外）").strip("・")
+            return data, ""
         mv = CashMovement.objects.filter(store=r.store, business_day=day, kind="expense", is_voided=False, amount=r.total_amount,
                                          expense_receipt__isnull=True).order_by("occurred_at").first()
         if mv is not None:
@@ -734,10 +748,6 @@ def approve(r: ExpenseReceipt, user, data: dict, *, request_store=None, auto: bo
     pm = data.get("payment_method") or r.payment_method
     if pm not in ReceiptPaymentMethod.values or pm == ReceiptPaymentMethod.OTHER:
         raise ApiError("validation_error", "支払方法を「店舗現金／オーナー個人資金／銀行振込／クレジットカード」のどれかに決めてください。", details={"payment_method": "その他は承認不可"})
-    acc = _account(tp, data)
-    tax_category = data.get("tax_category") or acc.default_tax or "purchase_10"
-    if tax_category not in TAX_CATEGORIES:
-        raise ApiError("validation_error", "税区分が不正です。", details={"tax_category": "不正"})
     store = _store_of_taxpayer(tp, r.store, data.get("store"))
     from rest_framework import serializers as drf
 
@@ -747,6 +757,12 @@ def approve(r: ExpenseReceipt, user, data: dict, *, request_store=None, auto: bo
         raise ApiError("validation_error", "税率内訳が正しくありません。", details={"tax_breakdown": e.detail})
     if breakdown and sum(D(x["taxable_incl"]) for x in breakdown) > amount:
         raise ApiError("validation_error", "税率内訳の合計が金額を超えています。", details={"tax_breakdown": "合計超過"})
+    # 品目ごとに科目を分ける行（送られなければ分けない）。代表の科目（acc）は金額のいちばん大きい行の科目にする
+    lines = account_lines.validate(data.get("account_lines"), accounts=books.ensure_accounts(tp), amount=amount, breakdown=breakdown)
+    acc = _account(tp, {"account_key": account_lines.primary_account(lines)} if lines else data)
+    tax_category = data.get("tax_category") or acc.default_tax or "purchase_10"
+    if tax_category not in TAX_CATEGORIES:
+        raise ApiError("validation_error", "税区分が不正です。", details={"tax_category": "不正"})
     if not breakdown and tax_category in NO_BREAKDOWN_RATE:
         # 税率の内訳が無いときは、税区分（科目の既定。8%・非課税・対象外）を 1 行の内訳にして仕訳に反映する（無ければ 10% として計上される）
         breakdown = [{"rate": NO_BREAKDOWN_RATE[tax_category], "taxable_incl": str(amount.quantize(Decimal(1))), "tax": None}]
@@ -781,6 +797,7 @@ def approve(r: ExpenseReceipt, user, data: dict, *, request_store=None, auto: bo
         r.expense = exp
     r.approved_date, r.approved_vendor, r.approved_amount = d, vendor, amount
     r.approved_tax_breakdown, r.account, r.approved_tax_category = breakdown, acc, tax_category
+    r.approved_account_lines = lines
     r.approved_store, r.approved_payment_method = store, pm
     r.approved_note = (data.get("note") or "")[:200]
     r.duplicate_override_reason = override[:200]
@@ -1052,11 +1069,16 @@ def void_payable(p: Payable, user, *, reason: str) -> Payable:
 def build_hook(taxpayer, start: date, end: date) -> int:
     """journals.build からの差し込み: 買掛金の発生と支払い（レジ現金以外）を仕訳にする。"""
     count = 0
-    for p in Payable.objects.filter(taxpayer=taxpayer, invoice_date__gte=start, invoice_date__lte=end).select_related("account", "store"):
+    for p in Payable.objects.filter(taxpayer=taxpayer, invoice_date__gte=start, invoice_date__lte=end).select_related("account", "store").prefetch_related("receipts"):
         key = p.account.key if p.account_id else "misc_expense"
         liab = _liability_key(p.account)
         lines = []
-        if p.tax_breakdown:
+        split = next((x.approved_account_lines for x in p.receipts.all() if x.status == ReceiptStatus.APPROVED and x.approved_account_lines), None)
+        if split and sum(D(x["amount"]) for x in split) == p.amount:
+            # 領収書を品目ごとに科目で分けて買掛金にしたもの
+            lines = journals.split_debit_lines(taxpayer, split, memo=p.description, counterparty=p.counterparty, total=p.amount, fallback_key=key,
+                                               fallback_tax=journals._purchase_tax(p.tax_rate))
+        elif p.tax_breakdown:
             allocated = ZERO
             for row in p.tax_breakdown:
                 amt = D(row.get("taxable_incl") or 0)
@@ -1091,6 +1113,12 @@ def _receipt_cash_lines(r: ExpenseReceipt, mv) -> list[dict]:
     vendor = r.approved_vendor
     memo = f"{vendor} {r.summary or r.memo}".strip() or mv.reason
     base_tax = r.approved_tax_category if r.approved_tax_category in TAX_CATEGORIES else "purchase_10"
+    if r.approved_account_lines:
+        # 品目ごとに科目を分けた行（合計がレジ出金と合わない分は代表の科目に寄せる）
+        lines = journals.split_debit_lines(r.taxpayer, r.approved_account_lines, memo=memo, counterparty=vendor, total=mv.amount, fallback_key=key,
+                                           fallback_tax=base_tax)
+        lines.append(journals._line("credit", "cash", mv.amount, memo=f"現金経費 {memo}".strip()))
+        return lines
     lines, allocated = [], ZERO
     for row in r.approved_tax_breakdown or []:
         amt = D(row.get("taxable_incl") or 0)
@@ -1115,7 +1143,8 @@ def _build_receipt_cash_journals(taxpayer, start: date, end: date) -> int:
     """
     built: set[str] = set()
     qs = ExpenseReceipt.objects.filter(taxpayer=taxpayer, own_journal=True, cash_movement__isnull=False, cash_movement__business_day__date__gte=start,
-                                       cash_movement__business_day__date__lte=end).select_related("cash_movement__business_day", "cash_movement__store", "account")
+                                       cash_movement__business_day__date__lte=end).select_related("cash_movement__business_day", "cash_movement__store", "account",
+                                                                                                  "taxpayer")
     for r in qs:
         mv = r.cash_movement
         journals.upsert(taxpayer, store=mv.store, source_type="receipt_cash", source_id=r.id, issue_date=mv.business_day.date,

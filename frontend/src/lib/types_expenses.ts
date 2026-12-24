@@ -4,6 +4,8 @@ import type { Money } from "./types";
 export type ReceiptStatus = "draft" | "ocr_running" | "pending" | "approved" | "returned" | "rejected" | "voided";
 export type ReceiptPaymentMethod = "store_cash" | "owner_personal" | "bank" | "card" | "other";
 export type TaxBreakdownRow = { rate: string; taxable_incl: string; tax: string | null };
+/** 品目ごとに科目を分けた 1 行（rate は "8" / "10" / "0"、税率の記載が無い分は ""。amount は税込の円） */
+export type AccountLine = { account: string; rate: string; amount: string; items: string; account_name?: string };
 
 export type OcrInfo = {
   status: "none" | "running" | "done" | "failed" | "skipped";
@@ -25,6 +27,8 @@ export type OcrInfo = {
   suggested_account_key?: string;
   /** AI が選んだ勘定科目の名前（承認できる人にだけ返る） */
   suggested_account_name?: string;
+  /** AI が品目ごとに科目を分けた案（税率ごとの内訳・金額に合わせ済み。科目が 1 つなら空。承認できる人にだけ返る） */
+  account_lines?: AccountLine[];
   cost_jpy?: Money;
 };
 
@@ -86,6 +90,8 @@ export type ReceiptFull = Receipt & {
   account: number | null;
   account_key: string | null;
   account_name: string | null;
+  /** 品目ごとに科目を分けて帳簿に入れた行。空なら account の 1 科目 */
+  account_lines: AccountLine[];
   approved_tax_category: string;
   approved_store: number | null;
   approved_store_name: string | null;

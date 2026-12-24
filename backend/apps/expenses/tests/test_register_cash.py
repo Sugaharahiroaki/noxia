@@ -221,9 +221,9 @@ class RegisterCashTests(TestCase):
         get_or_open_business_day(self.fx.store, self.fx.users["manager"])
         rec = ExpenseReceipt.objects.get(id=d["id"])
         self.assertEqual((rec.status, rec.auto_approved, rec.own_journal, rec.cash_movement.amount), ("approved", True, True, D(3240)))
-        # 科目が決まらないものも、レジからは引く（帳簿に入れるのは承認）
+        # 科目が決まらないものも、開店したレジから引いて消耗品費で帳簿に入れる
         rec = ExpenseReceipt.objects.get(id=undecided["id"])
-        self.assertEqual((rec.status, rec.cash_movement.amount), ("pending", D(800)))
+        self.assertEqual((rec.status, rec.cash_movement.amount, rec.account.key), ("approved", D(800), "supplies"))
 
     def test_opening_another_store_does_not_take_this_stores_receipts(self):
         self.reopen_fresh()

@@ -94,14 +94,35 @@ class ExpenseReceiptSerializer(ExpenseReceiptStaffSerializer):
     sha256 = serializers.CharField(source="evidence.sha256", read_only=True)
     origin = serializers.CharField(source="evidence.origin", read_only=True)
     journal = serializers.SerializerMethodField()
+    account_lines = serializers.SerializerMethodField()
 
     class Meta(ExpenseReceiptStaffSerializer.Meta):
         fields = ExpenseReceiptStaffSerializer.Meta.fields + [
             "taxpayer_id", "evidence_id", "sha256", "origin", "approved_date", "approved_vendor", "approved_amount", "approved_tax_breakdown", "account",
             "account_key", "account_name", "approved_tax_category", "approved_store", "approved_store_name", "approved_payment_method", "approved_note",
             "duplicate_candidates", "duplicate_override_reason", "cash_movement", "expense", "payable", "reviewed_by_name", "corrected_from",
-            "auto_note", "own_journal", "journal",
+            "auto_note", "own_journal", "journal", "account_lines",
         ]
+
+    def _account_name(self, r, key: str) -> str:
+        if not key or not r.taxpayer_id:
+            return ""
+        names = self.context.get("account_names")
+        if names is not None and (r.taxpayer_id, key) in names:
+            return names[(r.taxpayer_id, key)]
+        cache = self.context.setdefault("_account_name_cache", {})
+        if (r.taxpayer_id, key) not in cache:
+            from apps.accounting.models import Account
+
+            cache[(r.taxpayer_id, key)] = Account.objects.filter(taxpayer_id=r.taxpayer_id, key=key).values_list("name", flat=True).first() or ""
+        return cache[(r.taxpayer_id, key)]
+
+    def _named(self, r, lines: list[dict]) -> list[dict]:
+        return [{**x, "account_name": self._account_name(r, x["account"])} for x in lines]
+
+    def get_account_lines(self, r):
+        """品目ごとに科目を分けて帳簿に入れた行（科目名つき）。空なら account 1 つ。"""
+        return self._named(r, r.approved_account_lines or [])
 
     def get_ocr(self, r):
         data = _ocr_payload(r, with_accounts=True)
@@ -117,6 +138,12 @@ class ExpenseReceiptSerializer(ExpenseReceiptStaffSerializer):
 
                 name = Account.objects.filter(taxpayer_id=r.taxpayer_id, key=key).values_list("name", flat=True).first() or ""
         data["suggested_account_name"] = name
+        # AI が品目ごとに分けた科目（金額・税率の内訳に合わせたもの）。承認画面の初期値
+        from . import account_lines
+
+        lines = account_lines.normalize(r.ocr_account_lines, total=r.total_amount if r.total_amount is not None else r.ocr_total,
+                                        breakdown=r.tax_breakdown or r.ocr_tax_breakdown)
+        data["account_lines"] = self._named(r, lines)
         return data
 
     def get_journal(self, r):

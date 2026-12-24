@@ -7,6 +7,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { FieldErrors, MonthPicker, ReasonPicker, RequireCaps, Tabs } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
+import { AccountLinesEditor, accountLinesProblems, accountLinesText, primaryOf, startLines } from "@/components/AccountLinesEditor";
 import { FileViewer } from "@/components/FileViewer";
 import { ReceiptCsvExport } from "@/components/ReceiptCsvExport";
 import { useToast } from "@/components/Toast";
@@ -18,7 +19,7 @@ import { useSession } from "@/lib/session";
 import type { Account, AccountsResponse } from "@/lib/types_books";
 import {
   DUPLICATE_REASON_LABELS, PAYMENT_METHODS, STATUS_BADGE, TAX_CATEGORY_LABELS, statusLabel, taxBreakdownText, type AiSettings, type Payable, type PendingCounts,
-  type ReceiptEvent, type ReceiptFull, type ReceiptList, type RegisterCheckRange, type TaxBreakdownRow,
+  type AccountLine, type ReceiptEvent, type ReceiptFull, type ReceiptList, type RegisterCheckRange, type TaxBreakdownRow,
 } from "@/lib/types_expenses";
 import { useLoad } from "@/lib/useLoad";
 
@@ -89,7 +90,7 @@ function ReceiptsTab({ tab, onChanged }: { tab: TabKey; onChanged: () => void })
     for (const r of bulkTargets) {
       const key = r.ocr.suggested_account_key || "misc_expense";
       try {
-        await api(`/api/expenses/receipts/${r.id}/approve`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { account: key, version: r.version } });
+        await api(`/api/expenses/receipts/${r.id}/approve`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { account: key, account_lines: plainLines(r.ocr.account_lines ?? []), version: r.version } });
         ok += 1;
       } catch (e) {
         errors.push(`#${r.id}: ${errorMessage(e)}`);
@@ -133,7 +134,8 @@ function ReceiptsTab({ tab, onChanged }: { tab: TabKey; onChanged: () => void })
                 key: "account_name",
                 label: "科目・税率",
                 render: (r) => {
-                  const name = r.account_name || (r.status !== "approved" ? r.ocr.suggested_account_name : "") || "";
+                  const split = accountLinesText(r.status === "approved" ? r.account_lines : r.ocr.account_lines);
+                  const name = split || r.account_name || (r.status !== "approved" ? r.ocr.suggested_account_name : "") || "";
                   const tax = taxBreakdownText(r.status === "approved" ? r.approved_tax_breakdown : r.tax_breakdown, yen);
                   return (
                     <span className="text-sm">
@@ -200,7 +202,7 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
   const q = useLoad<ReceiptFull>(`/api/expenses/receipts/${id}`, [id]);
   const events = useLoad<ReceiptEvent[]>(`/api/expenses/receipts/${id}/events`, [id]);
   const r = q.data;
-  const [form, setForm] = useState<{ date: string; vendor: string; amount: string; account: string; tax_category: string; store: string; payment_method: string; note: string; override: string; cash_movement_id: string; closed_day_mode: string; bd8: string; bd10: string; bdTouched: boolean } | null>(null);
+  const [form, setForm] = useState<{ date: string; vendor: string; amount: string; account: string; tax_category: string; store: string; payment_method: string; note: string; override: string; cash_movement_id: string; closed_day_mode: string; bd8: string; bd10: string; bdTouched: boolean; bdOrig: TaxBreakdownRow[]; lines: AccountLine[] } | null>(null);
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [dialog, setDialog] = useState<"return" | "reject" | "correct" | "void" | null>(null);
@@ -228,6 +230,9 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
         bd8: sumRate(8) ? String(sumRate(8)) : "",
         bd10: sumRate(10) ? String(sumRate(10)) : "",
         bdTouched: false,
+        bdOrig: rows,
+        // 品目ごとに科目を分けた行: 帳簿に入っていればその行、まだなら AI の案
+        lines: plainLines(r.status === "approved" ? r.account_lines : (r.ocr.account_lines ?? [])),
       });
     }
   }, [r, form, expenseAccounts]);
@@ -237,6 +242,17 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
   if (!r || !form) return null;
   const canApprove = can("expenses.approve");
   const pending = r.status === "pending";
+  const editable = pending || dialog === "correct";
+  // 税率ごとの内訳（ここで直していれば直した値、直していなければ読み取った内訳）。科目を分けるときはこれに合わせる
+  const breakdownRows = (): TaxBreakdownRow[] =>
+    form.bdTouched
+      ? [
+          ...(Number(form.bd8) > 0 ? [{ rate: "8", taxable_incl: form.bd8, tax: null }] : []),
+          ...(Number(form.bd10) > 0 ? [{ rate: "10", taxable_incl: form.bd10, tax: null }] : []),
+        ]
+      : form.bdOrig;
+  const split = form.lines.length > 0;
+  const lineProblems = accountLinesProblems(form.lines, form.amount, breakdownRows());
 
   async function act(action: "approve" | "return" | "reject" | "correct" | "void", body: Record<string, unknown>) {
     if (!r) return;
@@ -264,7 +280,9 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
     date: form.date,
     vendor: form.vendor,
     amount: form.amount,
-    account: form.account,
+    account: split ? primaryOf(form.lines) : form.account,
+    // 品目ごとの科目（空なら 1 科目。訂正で 1 つにまとめたときも空で送る）
+    account_lines: plainLines(form.lines),
     tax_category: form.tax_category,
     store: form.store,
     payment_method: form.payment_method,
@@ -272,13 +290,8 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
     duplicate_override_reason: form.override,
     cash_movement_id: form.cash_movement_id || undefined,
     closed_day_mode: form.closed_day_mode || undefined,
-    // 税率の内訳は、ここで直したときだけ送る（直していなければ読み取った内訳のまま）
-    tax_breakdown: form.bdTouched
-      ? [
-          ...(Number(form.bd8) > 0 ? [{ rate: "8", taxable_incl: form.bd8, tax: null }] : []),
-          ...(Number(form.bd10) > 0 ? [{ rate: "10", taxable_incl: form.bd10, tax: null }] : []),
-        ]
-      : undefined,
+    // 税率の内訳は、ここで直したとき・科目を分けるときだけ送る（直していなければ読み取った内訳のまま。分けた行はこの内訳に合わせてある）
+    tax_breakdown: form.bdTouched || split ? breakdownRows() : undefined,
   });
 
   return (
@@ -359,34 +372,61 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
             {r.ocr.tax_breakdown.length > 0 ? `AI が読み取った内訳: ${taxBreakdownText(r.ocr.tax_breakdown, yen)}` : "レシートに税率の記載が読み取れなかったので、内訳が空のときは下の税区分で計上します。"}
             {r.invoice_number ? ` ・ 登録番号 ${r.invoice_number}` : ""}
           </div>
-          <Field label="勘定科目" hint={r.ocr.suggested_accounts?.length ? `AI の案: ${r.ocr.suggested_accounts.map((s) => `${accounts.find((a) => a.key === s.key)?.name ?? s.key}（${s.reason}）`).join("、")}` : undefined}>
-            <select
-              className="input"
-              value={form.account}
-              disabled={!pending && dialog !== "correct"}
-              onChange={(e) => {
-                const acc = expenseAccounts.find((a) => a.key === e.target.value);
-                setForm({ ...form, account: e.target.value, tax_category: acc?.default_tax ?? form.tax_category });
+          {split ? (
+            <AccountLinesEditor
+              lines={form.lines}
+              accounts={expenseAccounts}
+              amount={form.amount}
+              breakdown={breakdownRows()}
+              disabled={!editable}
+              onChange={(lines) => setForm({ ...form, lines })}
+              onMerge={() => {
+                const key = primaryOf(form.lines) || form.account;
+                const acc = expenseAccounts.find((a) => a.key === key);
+                setForm({ ...form, lines: [], account: key, tax_category: acc?.default_tax ?? form.tax_category });
               }}
-            >
-              <option value="">選んでください</option>
-              {expenseAccounts.map((a) => (
-                <option key={a.key} value={a.key}>
-                  {a.name}
-                </option>
-              ))}
-            </select>
-          </Field>
+            />
+          ) : (
+            <>
+              <Field label="勘定科目" hint={r.ocr.suggested_accounts?.length ? `AI の案: ${r.ocr.suggested_accounts.map((s) => `${accounts.find((a) => a.key === s.key)?.name ?? s.key}（${s.reason}）`).join("、")}` : undefined}>
+                <select
+                  className="input"
+                  value={form.account}
+                  disabled={!pending && dialog !== "correct"}
+                  onChange={(e) => {
+                    const acc = expenseAccounts.find((a) => a.key === e.target.value);
+                    setForm({ ...form, account: e.target.value, tax_category: acc?.default_tax ?? form.tax_category });
+                  }}
+                >
+                  <option value="">選んでください</option>
+                  {expenseAccounts.map((a) => (
+                    <option key={a.key} value={a.key}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              {editable && (
+                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setForm({ ...form, lines: startLines(form.account, form.amount, breakdownRows()) })}>
+                  品目ごとに科目を分ける（例: 飲み物は仕入高、ストローは消耗品費）
+                </button>
+              )}
+            </>
+          )}
           <div className="grid grid-cols-2 gap-2">
-            <Field label="税区分">
-              <select className="input" value={form.tax_category} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, tax_category: e.target.value })}>
-                {Object.entries(TAX_CATEGORY_LABELS).map(([k, v]) => (
-                  <option key={k} value={k}>
-                    {v}
-                  </option>
-                ))}
-              </select>
-            </Field>
+            {split ? (
+              <div />
+            ) : (
+              <Field label="税区分">
+                <select className="input" value={form.tax_category} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, tax_category: e.target.value })}>
+                  {Object.entries(TAX_CATEGORY_LABELS).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            )}
             <Field label="支払方法">
               <select className="input" value={form.payment_method} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, payment_method: e.target.value, closed_day_mode: "" })}>
                 <option value="">選んでください</option>
@@ -416,14 +456,14 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
           </Field>
           {r.status === "approved" && (
             <div className="card-2 text-sm">
-              {r.auto_approved ? "AI の仕分けでそのまま帳簿に入りました" : `承認: ${r.reviewed_by_name}`} {fmtDateTime(r.reviewed_at)} ・ 科目 {r.account_name} ・ {TAX_CATEGORY_LABELS[r.approved_tax_category] ?? r.approved_tax_category} ・ 店舗 {r.approved_store_name}
+              {r.auto_approved ? "AI の仕分けでそのまま帳簿に入りました" : `承認: ${r.reviewed_by_name}`} {fmtDateTime(r.reviewed_at)} ・ 科目 {r.account_lines.length ? accountLinesText(r.account_lines) : `${r.account_name} ・ ${TAX_CATEGORY_LABELS[r.approved_tax_category] ?? r.approved_tax_category}`} ・ 店舗 {r.approved_store_name}
               {r.cash_movement ? " ・ レジ出金に反映" : r.expense ? " ・ 経費として登録" : r.payable ? " ・ 買掛金として登録" : ""}
               {r.journal ? ` ・ 伝票番号 ${r.journal.journal_id}${r.journal.exported_at ? `（freee 用 CSV に出力済み ${fmtDateTime(r.journal.exported_at)}）` : "（freee 用 CSV は未出力）"}` : ""}
             </div>
           )}
           {canApprove && pending && (
             <div className="grid grid-cols-3 gap-2 pt-2">
-              <button className="btn btn-lg btn-ok" disabled={busy || !form.account || !form.payment_method || !form.amount} onClick={() => act("approve", approveBody())}>
+              <button className="btn btn-lg btn-ok" disabled={busy || (split ? lineProblems.length > 0 : !form.account) || !form.payment_method || !form.amount} onClick={() => act("approve", approveBody())}>
                 承認
               </button>
               <button className="btn btn-lg" disabled={busy} onClick={() => setDialog("return")}>
@@ -459,7 +499,7 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
               <p className="font-semibold">上の項目を直して、理由を入れて「訂正を確定」。元の記録は取消として残ります。</p>
               <input className="input" placeholder="訂正の理由（必須）" value={reason} onChange={(e) => setReason(e.target.value)} />
               <div className="flex gap-2">
-                <button className="btn btn-primary" disabled={busy || !reason} onClick={() => act("correct", { ...approveBody(), reason })}>
+                <button className="btn btn-primary" disabled={busy || !reason || (split && lineProblems.length > 0)} onClick={() => act("correct", { ...approveBody(), reason })}>
                   訂正を確定
                 </button>
                 <button className="btn" onClick={() => setDialog(null)}>
@@ -856,4 +896,9 @@ function AiSettingsPanel() {
       )}
     </div>
   );
+}
+
+/** 送るときは科目名を外す（サーバーは account・rate・amount・items だけ見る）。 */
+function plainLines(lines: AccountLine[]): AccountLine[] {
+  return lines.map(({ account, rate, amount, items }) => ({ account, rate, amount, items }));
 }

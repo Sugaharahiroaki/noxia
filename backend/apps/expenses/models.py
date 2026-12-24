@@ -128,6 +128,8 @@ class ExpenseReceipt(TimestampedModel):
     ocr_invoice_number = models.CharField(max_length=14, blank=True)
     ocr_summary = models.CharField(max_length=100, blank=True)
     ocr_suggested_account_key = models.CharField(max_length=40, blank=True)
+    # 品目ごとの科目（AI の読取のまま。account_lines.normalize で金額・税率の内訳に合わせてから使う）。科目が 1 つなら空
+    ocr_account_lines = models.JSONField("AI の科目ごとの行", default=list, blank=True)
     ocr_confidence = models.JSONField("missing_fields・warnings など", default=dict, blank=True)
     ocr_cost_jpy = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0"))
     ocr_error = models.CharField(max_length=300, blank=True)
@@ -148,6 +150,9 @@ class ExpenseReceipt(TimestampedModel):
     approved_amount = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     approved_tax_breakdown = models.JSONField(default=list, blank=True)
     account = models.ForeignKey("accounting.Account", null=True, blank=True, on_delete=models.SET_NULL, related_name="receipts")
+    # 1 枚を品目ごとに科目で分けて帳簿に入れたときの行（[{account, rate, amount, items}]、合計＝approved_amount）。空なら account 1 つ。
+    # account は金額のいちばん大きい行の科目（代表）。仕訳はこの行ごとに借方を立てる
+    approved_account_lines = models.JSONField("科目ごとの行", default=list, blank=True)
     approved_tax_category = models.CharField(max_length=20, blank=True)
     approved_store = models.ForeignKey(Store, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     approved_payment_method = models.CharField(max_length=20, blank=True)

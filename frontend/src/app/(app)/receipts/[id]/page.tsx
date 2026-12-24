@@ -37,6 +37,8 @@ export default function ReceiptDetailPage() {
   const r = q.data;
   if (!r || !form) return null;
   const canApprove = can("expenses.approve");
+  // 品目ごとに科目を分けた行（承認できる人にだけ返る）。帳簿に入っていればその行、まだなら AI の案
+  const splitLines = (r.status === "approved" ? r.account_lines : r.ocr.account_lines) ?? [];
 
   async function save(andSubmit: boolean) {
     if (!r || !form) return;
@@ -123,10 +125,21 @@ export default function ReceiptDetailPage() {
               <div className="card-2">{r.memo || "—"}</div>
             )}
           </Field>
-          {(r.tax_breakdown.length > 0 || r.account_name || r.ocr.suggested_account_name) && (
+          {(r.tax_breakdown.length > 0 || r.account_name || r.ocr.suggested_account_name || splitLines.length > 0) && (
             <div className="card-2">
               <div className="label">{r.auto_approved ? "AI の仕分け（このまま帳簿に入っています）" : "勘定科目・税率の内訳"}</div>
-              {(r.account_name || r.ocr.suggested_account_name) && (
+              {splitLines.map((x, i) => (
+                <div key={i} className="flex justify-between gap-2">
+                  <span>
+                    {x.account_name || x.account}
+                    {r.status !== "approved" ? "（AI の案）" : ""}
+                    {x.items ? <span style={{ color: "var(--color-muted)" }}> {x.items}</span> : null}
+                    {x.rate ? <span style={{ color: "var(--color-muted)" }}> {Number(x.rate) === 0 ? "対象外" : `${x.rate}%`}</span> : null}
+                  </span>
+                  <strong className="num">{yen(x.amount)}</strong>
+                </div>
+              ))}
+              {!splitLines.length && (r.account_name || r.ocr.suggested_account_name) && (
                 <div className="flex justify-between">
                   <span>勘定科目{r.status !== "approved" ? "（AI の案）" : ""}</span>
                   <strong>{r.account_name || r.ocr.suggested_account_name}</strong>
@@ -238,4 +251,5 @@ const EVENT_LABELS: Record<string, string> = {
   reject: "却下",
   void: "取消",
   correct: "承認後の訂正",
+  restore: "取消から戻した",
 };

@@ -482,7 +482,7 @@ def build(taxpayer: TaxPayer, start: date, end: date) -> dict:
                description=f"源泉所得税の納付（{r.month.period_start:%Y年%m月}分）",
                lines=[_line("debit", "withholding_payable", r.amount), _line("credit", credit, r.amount)], void=r.is_voided)
         count += 1
-    for e in Expense.objects.filter(taxpayer=taxpayer, date__gte=start, date__lte=end).select_related("account"):
+    for e in Expense.objects.filter(taxpayer=taxpayer, date__gte=start, date__lte=end).select_related("account", "receipt"):
         credit = {"bank": "bank", "card": "accrued_card", "office_cash": "cash", "owner_personal": "owner_in"}[e.paid_from]
         upsert(taxpayer, store=e.store, source_type="expense", source_id=e.id, issue_date=e.date,
                description=f"経費 {e.counterparty} {e.description}".strip(),
@@ -523,10 +523,44 @@ def register_build_hook(fn) -> None:
         _BUILD_HOOKS.append(fn)
 
 
+def split_debit_lines(taxpayer: TaxPayer, rows: list[dict], *, memo: str, counterparty: str, total, fallback_key: str, fallback_tax: str) -> list[dict]:
+    """
+    1 枚の領収書を品目ごとに科目で分けた行（expenses.account_lines の形: account・rate・amount・items）を借方行にする。
+    税率の記載が無い行（rate が空）は科目の既定の税区分。合計が total に足りない分は fallback_key に寄せる。
+    """
+    out, allocated = [], ZERO
+    for row in rows:
+        amt = D(row.get("amount") or 0)
+        if amt <= 0:
+            continue
+        key = row.get("account") or fallback_key
+        rate = str(row.get("rate") or "")
+        if rate == "":
+            tax = _account_tax(taxpayer, key, fallback_tax)
+        elif D(rate) == 0:
+            base = _account_tax(taxpayer, key, "out_of_scope")
+            tax = base if base in ("non_taxable", "out_of_scope") else "out_of_scope"
+        else:
+            tax = _purchase_tax(rate)
+        label = f"{memo} {row['items']}".strip() if row.get("items") else memo
+        out.append(_line("debit", key, amt, tax, label, counterparty=counterparty))
+        allocated += amt
+    rest = D(total) - allocated
+    if rest:
+        out.append(_line("debit", fallback_key, rest, fallback_tax, memo, counterparty=counterparty))
+    return out
+
+
 def expense_lines(e: Expense) -> list[dict]:
-    """経費の借方行。8%/10% の内訳があれば税率ごとに分ける。科目は Account（無ければ account_key）。"""
+    """経費の借方行。8%/10% の内訳があれば税率ごとに分ける。科目は Account（無ければ account_key）。
+    領収書から品目ごとに科目を分けて入れた経費は、その行ごと（expenses の approved_account_lines）。"""
     key = e.account.key if getattr(e, "account", None) is not None else e.account_key
     cp = e.counterparty
+    receipt = getattr(e, "receipt", None)
+    split = getattr(receipt, "approved_account_lines", None) if receipt is not None else None
+    if split and sum(D(x.get("amount") or 0) for x in split) == e.amount:
+        return split_debit_lines(e.taxpayer, split, memo=e.description, counterparty=cp, total=e.amount, fallback_key=key,
+                                 fallback_tax=_purchase_tax(e.tax_rate))
     if e.tax_breakdown:
         out = []
         allocated = ZERO

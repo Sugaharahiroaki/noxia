@@ -177,25 +177,34 @@ class AutoConfirmTests(TestCase):
         self.assertEqual(mv.business_day_id, day.id)
         self.assertEqual(Journal.objects.get(source_type="receipt_cash").issue_date, self.yesterday)
 
-    def test_things_ai_cannot_decide_stay_pending_with_a_reason(self):
-        # 科目を決められなかった
+    def test_undecided_account_goes_in_as_supplies(self):
+        """AI が科目を決められなかったものも、お店で使う消耗品（消耗品費）として帳簿に入れる。あとから PC で直せる。"""
         d = self.shoot(suggested_accounts=[])
-        self.assertEqual(d["status"], "pending")
-        self.assertFalse(d["auto_approved"])
+        self.assertEqual((d["status"], d["auto_approved"]), ("approved", True))
         full = self.owner.get(f"/api/expenses/receipts/{d['id']}").json()
-        self.assertIn("勘定科目", full["auto_note"])
-        self.assertEqual(ExpenseReceiptEvent.objects.filter(receipt_id=d["id"], action="auto_skip").count(), 1)
+        self.assertEqual(full["account_key"], "supplies")
+        self.assertIn("決められなかった", full["approved_note"])
+        self.assertFalse(ExpenseReceiptEvent.objects.filter(receipt_id=d["id"], action="auto_skip").exists())
+
+    def test_old_store_cash_goes_in_as_office_cash(self):
+        """店舗現金でも、レシートの日のレジがもう締め済み・開店記録なし（何日も前のレシート）なら、手許現金（レジ以外）の経費で入れる。締め済みのレジは変えない。"""
+        d = self.shoot(method="store_cash", date=(self.today - timedelta(days=10)).isoformat(), total_amount="777", tax_breakdown=[])
+        self.assertEqual(d["status"], "approved")
+        rec = ExpenseReceipt.objects.get(id=d["id"])
+        self.assertIsNone(rec.cash_movement)
+        self.assertEqual((rec.expense.paid_from, rec.expense.amount, rec.approved_payment_method), ("office_cash", Decimal("777"), "store_cash"))
+        self.assertIn("手許現金", rec.approved_note)
+        self.assertFalse(CashMovement.objects.filter(amount=Decimal("777")).exists())
+        jr = Journal.objects.get(source_type="expense", source_id=str(rec.expense_id), is_void=False)
+        self.assertEqual(JournalLine.objects.get(journal=jr, side="credit").account.key, "cash")
+
+    def test_things_ai_cannot_decide_stay_pending_with_a_reason(self):
         # 同じファイル（重複の疑い）は人が確認する
         data = pattern_png(900)
         a = self.shoot(data=data, total_amount="5500", tax_breakdown=[])
         b = self.shoot(data=data, total_amount="5500", tax_breakdown=[])
         self.assertEqual((a["status"], b["status"]), ("approved", "pending"))
         self.assertIn("同じ領収書", self.owner.get(f"/api/expenses/receipts/{b['id']}").json()["auto_note"])
-        # レジ現金だが、その日付の営業日が開いていない
-        d = self.shoot(method="store_cash", date=(self.today - timedelta(days=10)).isoformat(), total_amount="777", tax_breakdown=[])
-        self.assertEqual(d["status"], "pending")
-        self.assertIn("レジ", self.owner.get(f"/api/expenses/receipts/{d['id']}").json()["auto_note"])
-        self.assertFalse(CashMovement.objects.filter(amount=Decimal("777")).exists())
         # 支払方法が「その他」・複数枚・領収書でない
         self.assertEqual(self.shoot(method="other", total_amount="801", tax_breakdown=[])["status"], "pending")
         self.assertEqual(self.shoot(receipt_count=2, total_amount="802", tax_breakdown=[])["status"], "pending")
@@ -224,18 +233,20 @@ class AutoConfirmTests(TestCase):
         self.assertFalse(Expense.objects.exists())
 
     def test_resubmit_after_return_is_not_auto_confirmed(self):
-        d = self.shoot(suggested_accounts=[])
+        d = self.shoot(method="other")
+        self.assertEqual(d["status"], "pending")
         full = self.owner.get(f"/api/expenses/receipts/{d['id']}").json()
         r = self.owner.post(f"/api/expenses/receipts/{d['id']}/return", {"reason": "写真がぼけている", "version": full["version"]}, format="json", **key())
         self.assertEqual(r.status_code, 200, r.content)
-        ExpenseReceipt.objects.filter(id=d["id"]).update(ocr_suggested_account_key="supplies")
+        ExpenseReceipt.objects.filter(id=d["id"]).update(payment_method="bank")
         r = self.staff.post(f"/api/expenses/receipts/{d['id']}/submit", {}, format="json", **key())
         self.assertEqual(r.json()["status"], "pending")  # 差し戻した人がもう一度見る
 
     def test_business_day_of_another_store_is_rejected(self):
         fx2 = make_store("s2", company=self.fx.company)
         other_day = get_or_open_business_day(fx2.store, self.fx.users["owner"])
-        d = self.shoot(method="store_cash", date=self.today.isoformat(), suggested_accounts=[])
+        d = self.shoot(method="store_cash", date=self.today.isoformat(), receipt_count=2)
+        self.assertEqual(d["status"], "pending")
         full = self.owner.get(f"/api/expenses/receipts/{d['id']}").json()
         r = self.owner.post(f"/api/expenses/receipts/{d['id']}/approve", {"account": "supplies", "version": full["version"], "business_day_id": other_day.id},
                             format="json", **key())
@@ -433,7 +444,7 @@ class AutoSubmitTests(TestCase):
     def test_unreadable_or_doubtful_receipt_waits_for_a_person(self):
         self.snap(total_amount="9000", vendor="酒のやまや")
         cases = [
-            ({"total_amount": None}, "金額"), ({"date": None}, "日付"), ({"vendor": None}, "お店の名前"),
+            ({"total_amount": None}, "金額"), ({"date": None}, "日付"),
             ({"is_receipt": False}, "ではない"), ({"receipt_count": 2}, "複数"),
             ({"date": (self.today + timedelta(days=5)).isoformat()}, "先の日"),
             ({"tax_breakdown": [{"rate": "10", "taxable_incl": "1000", "tax": None}]}, "内訳"),
@@ -459,10 +470,14 @@ class AutoSubmitTests(TestCase):
         d = self.snap(error=providers.OcrError("AI のエラー (400)"))
         self.assertEqual((d["status"], d["ocr"]["status"]), ("draft", "failed"))
 
-    def test_undecided_account_is_registered_and_left_to_the_approver(self):
+    def test_undecided_account_or_missing_vendor_is_registered_as_is(self):
+        """科目が決まらない・お店の名前が読めないものも、確認なしで帳簿に入れる（金額・日付があれば入れられる）。"""
         d = self.snap(suggested_accounts=[])
-        self.assertEqual((d["status"], d["check_note"]), ("pending", ""))
+        self.assertEqual((d["status"], d["check_note"]), ("approved", ""))
         self.assertNotIn("auto_note", d)  # 科目の話はスタッフに出さない
+        self.assertEqual(ExpenseReceipt.objects.get(id=d["id"]).account.key, "supplies")
+        d = self.snap(vendor=None, total_amount="4321")
+        self.assertEqual((d["status"], d["vendor"]), ("approved", ""))
 
     def test_payment_method_can_be_changed_while_reading(self):
         d = self.snap(method="store_cash", run=False)

@@ -13,6 +13,7 @@ import { ReceiptCsvExport } from "@/components/ReceiptCsvExport";
 import { Empty, ErrorBox, PageHeader, Spinner } from "@/components/ui";
 import { fmtDate, fmtDateTime, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
+import { accountLinesText } from "@/components/AccountLinesEditor";
 import { PAYMENT_METHODS, STATUS_BADGE, statusLabel, taxBreakdownText, type PendingCounts, type Receipt, type ReceiptFull, type ReceiptList } from "@/lib/types_expenses";
 import { useLoad } from "@/lib/useLoad";
 
@@ -62,7 +63,8 @@ export default function ReceiptsPage() {
       {q.data && q.data.items.length === 0 && <Empty>この状態のレシートはありません。</Empty>}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {q.data?.items.map((r: Row) => {
-          const account = r.account_name || (r.status !== "approved" ? r.ocr.suggested_account_name : "") || "";
+          const account =
+            accountLinesText(r.status === "approved" ? r.account_lines : r.ocr.account_lines) || r.account_name || (r.status !== "approved" ? r.ocr.suggested_account_name : "") || "";
           const tax = taxBreakdownText(r.status === "approved" ? r.approved_tax_breakdown : r.tax_breakdown, yen);
           return (
             <Link key={r.id} href={`/receipts/${r.id}`} className="card block" style={{ borderColor: r.status === "returned" ? "var(--color-danger)" : undefined }}>
