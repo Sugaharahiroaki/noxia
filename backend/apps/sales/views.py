@@ -661,7 +661,7 @@ class CheckoutDeleteView(APIView):
     @idempotent
     def post(self, request, checkout_id):
         void_pin.verify(request.store, str(request.data.get("pin") or ""))
-        # 履歴に残すのは、タブレット用アカウントで、会社の設定（運営者が切り替える）が「残す」のときだけ。PC からの取消はどの会社も残さない
+        # 会社オーナーの PC からの取消は残さない。タブレットは会社の一覧どおり（pixis は残さない）、店長・スタッフなどの PC は残す（sales.void_policy）
         keep = void_policy.keeps_history(getattr(request, "store_access", None))
         # mode=refund: お客様に全額返す（伝票も取消・女の子のバックは給与に残す）／redo: 打ち間違い（伝票を会計前に戻す）
         if request.data.get("mode") == "refund":

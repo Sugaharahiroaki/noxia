@@ -992,25 +992,26 @@ def cash_history(store, year: int, month: int) -> dict:
             "totals": {k: str(v) for k, v in totals.items()}, "profit_kind_note": PROFIT_KIND_NOTE}
 
 
-# 削除履歴に出す操作。「売上・会計履歴」から暗証番号で消した会計は、店舗の方針で操作履歴に書かないので、ここにも出ない。
-# ただし、タブレットからの取消を残す会社（sales.void_policy の一覧）のタブレットで消したものは checkout.delete.tablet で書くので出る。
+# 削除履歴に出す操作。「売上・会計履歴」から暗証番号で消した会計は、会社オーナーの PC から消したものだけ操作履歴に書かないので、ここにも出ない。
+# タブレット（残す会社だけ）・店長・スタッフなどオーナー以外が消したものは checkout.delete.tablet で書くので出る（sales.void_policy）。
 # 以前に書かれた checkout.delete（方針を決める前の PC からの取消）は出さない
 DELETION_ACTIONS = {
     "visit.cancel": "伝票の取消",
     "checkout.void": "会計の取消",
-    "checkout.delete.tablet": "会計の取消（タブレット）",
+    "checkout.delete.tablet": "会計の取消（売上・会計履歴）",
     "checkout.refund": "返金",
     "line.cancel": "明細の取消",
     "line.cancel.batch": "明細の取消（まとめて）",
 }
 DELETION_MODE_LABELS = {"refund": "お客様に全額返す", "redo": "打ち間違い（会計し直す）"}
 DELETION_NOTE = (
-    "卓から取り消した伝票・明細と、返金の記録です（操作履歴から作っています）。印刷の履歴はありません。"
-    "「売上・会計履歴」から暗証番号で取り消した会計は、店舗の方針で操作履歴にもこの履歴にも残しません。"
+    "卓から取り消した伝票・明細、「売上・会計履歴」からオーナー以外（タブレット・店長・スタッフなど）が取り消した会計と、返金の記録です"
+    "（操作履歴から作っています）。印刷の履歴はありません。会社オーナーの PC から暗証番号で取り消した会計は、操作履歴にもこの履歴にも残しません。"
 )
-DELETION_NOTE_TABLET_LOGGED = (
-    "卓から取り消した伝票・明細、タブレットの「売上・会計履歴」から取り消した会計と、返金の記録です（操作履歴から作っています）。印刷の履歴はありません。"
-    "PC から暗証番号で取り消した会計は、店舗の方針で操作履歴にもこの履歴にも残しません。"
+DELETION_NOTE_TABLET_UNLOGGED = (
+    "卓から取り消した伝票・明細、「売上・会計履歴」から店長・スタッフなど（タブレット用でない、オーナー以外のアカウント）が取り消した会計と、"
+    "返金の記録です（操作履歴から作っています）。印刷の履歴はありません。会社オーナーの PC とタブレットから暗証番号で取り消した会計は、"
+    "操作履歴にもこの履歴にも残しません。"
 )
 
 
@@ -1075,5 +1076,5 @@ def deletion_history(store, f: date, t: date) -> dict:
         })
     from apps.sales.void_policy import tablet_void_logged
 
-    note = DELETION_NOTE_TABLET_LOGGED if tablet_void_logged(store.company) else DELETION_NOTE
+    note = DELETION_NOTE if tablet_void_logged(store.company) else DELETION_NOTE_TABLET_UNLOGGED
     return {"from": f.isoformat(), "to": t.isoformat(), "cancelled": cancelled, "logs": out, "note": note}

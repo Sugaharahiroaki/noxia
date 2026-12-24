@@ -1266,7 +1266,7 @@ def cancel_checkout_full(store: Store, user, checkout_id, *, keep_history: bool 
     会計の取消（お客様に全額返す）。理由は聞かない。会計・支払い・ツケの記録を消し、伝票の明細も取り消して伝票を閉じる。
     売上・レジの理論現金からこの会計は消える。女の子のバック（指名・同伴を含む）は確定のまま残し、給与に入る（お店の負担）。
     締めた営業日の会計・一部返金を記録した会計・ツケを回収済みの会計は取り消せない。
-    keep_history: 取消になった伝票を取消済みの一覧・削除履歴に出す（タブレットからの取消を履歴に残す会社のタブレット。void_policy）。
+    keep_history: 取消になった伝票を取消済みの一覧・削除履歴に出す（void_policy.keeps_history: オーナーの PC と、残さない会社のタブレット以外）。
     """
     from apps.cash.models import BusinessDay
 

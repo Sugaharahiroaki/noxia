@@ -146,9 +146,11 @@ class CheckoutDeleteTests(FlowBase):
         self.assertFalse(Checkout.objects.filter(id=co["id"]).exists())
         self.assertFalse(Payment.objects.filter(checkout_id=co["id"]).exists())
         visit = Visit.objects.get(id=v["id"])
-        self.assertEqual((visit.status, visit.hide_from_history), ("cancelled", True))
+        # 店長の PC（タブレット用でない・オーナー以外）からの取消は、取消済みの一覧と操作履歴に残す（2026-12-24 から。sales.void_policy）
+        self.assertEqual((visit.status, visit.hide_from_history), ("cancelled", False))
         self.assertFalse(OrderLine.objects.filter(visit_id=v["id"], status="active").exists())
         self.assertFalse(AuditLog.objects.filter(action="checkout.delete").exists())
+        self.assertTrue(AuditLog.objects.filter(action="checkout.delete.tablet", target_id=str(co["id"])).exists())
         # 売上ゼロ、レジは会計前と同じ（全額返した）
         hist = self.c.get("/api/sales/history").json()["summary"]
         self.assertEqual((hist["checkout_count"], Decimal(hist["total"])), (0, Decimal("0")))
