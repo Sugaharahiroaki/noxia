@@ -369,7 +369,7 @@ function DayPanel({ day, onMovement, onClose, onReload, onDeposit, onRevise, onR
           <h2 className="font-bold">締めの詳細（数えた現金・差額）</h2>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
             <Stat label="実際の現金" value={yen(day.counted_cash)} />
-            <Stat label="差額（実際－理論）" value={yen(day.difference, { sign: true })} accent={toInt(day.difference) === 0 ? "ok" : "danger"} sub={day.difference_reason || undefined} />
+            <Stat label="差額（実際－理論）" value={yen(day.difference, { sign: true })} accent={toInt(day.difference) === 0 ? "ok" : "danger"} sub={differenceNote(day)} />
             <Stat label="翌日釣銭準備金" value={yen(day.next_day_float)} />
             {toInt(day.shortage_amount) > 0 ? (
               <Stat label="不足・補充必要額" value={yen(day.shortage_amount)} accent="danger" sub="実際の現金が翌日準備金に足りません" />
@@ -589,6 +589,8 @@ function MovementModal({ employees, canPay, onClose, onSubmit }: { employees: Em
 }
 
 const DIFF_REASONS = ["お釣りの渡し間違い", "原因不明"];
+/** 足りないときの理由ボタン → 帳簿での扱い（原因不明 → 個人事業主は事業主貸、渡し間違い → 雑損失）。「その他」は送らずサーバーが理由の文字で決める */
+const DIFF_KIND: Record<string, "unknown" | "loss"> = { お釣りの渡し間違い: "loss", 原因不明: "unknown" };
 
 /**
  * レジ締め（順番に進むだけ）:
@@ -654,6 +656,7 @@ function CloseWizard({ day, canPayout, onCancel, onFinished }: { day: BusinessDa
     setError(null);
     try {
       const body: Record<string, unknown> = { business_day_id: day.id, counted_cash: countedN, next_day_float: toInt(nextFloat), difference_reason: diff === 0 ? "" : reasonText };
+      if (diff < 0 && reason && DIFF_KIND[reason]) body.difference_kind = DIFF_KIND[reason];
       if (useDenoms) body.denominations = Object.fromEntries(DENOMS.map((d) => [String(d), toInt(denoms[String(d)] ?? 0)]));
       const r = await api<BusinessDay>("/api/cash/close", { method: "POST", idempotencyKey: idem.current, body });
       toast.hide(); // 締める前に出ていた「取り消す」は締めた後は使えないので消す
@@ -876,12 +879,23 @@ function DepositModal({ day, onClose, onSubmit }: { day: BusinessDay; onClose: (
   );
 }
 
+/** 締めの詳細の差額の下に出す文: 理由と、足りないときは帳簿の科目（例「原因不明 ・ 帳簿: 事業主貸」） */
+function differenceNote(day: BusinessDay): string | undefined {
+  const account = toInt(day.difference) < 0 && day.difference_kind ? day.shortage_accounts?.[day.difference_kind] : "";
+  const parts = [day.difference_reason, account ? `帳簿: ${account}` : ""].filter(Boolean);
+  return parts.length ? parts.join(" ・ ") : undefined;
+}
+
 function ReviseModal({ day, onClose, onSubmit }: { day: BusinessDay; onClose: () => void; onSubmit: (changes: Record<string, unknown>, reason: string) => Promise<void> }) {
   const [counted, setCounted] = useState(String(toInt(day.counted_cash)));
   const [nextFloat, setNextFloat] = useState(String(toInt(day.next_day_float)));
   const [diffReason, setDiffReason] = useState(day.difference_reason);
+  const [diffKind, setDiffKind] = useState<"unknown" | "loss">(day.difference_kind || "unknown");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
+  // 修正後も足りないときだけ扱いを選ぶ（理論現金はサーバーが修正時に計算し直す。ここは締めたときの値で目安。履歴の一覧の行には summary が無い）
+  const short = toInt(counted) - toInt(day.theoretical_cash) < 0;
+  const acc = day.shortage_accounts ?? {};
   return (
     <Modal
       title={`締め後の修正（営業日 ${fmtDate(day.date)}）`}
@@ -897,7 +911,9 @@ function ReviseModal({ day, onClose, onSubmit }: { day: BusinessDay; onClose: ()
             onClick={async () => {
               setBusy(true);
               try {
-                await onSubmit({ counted_cash: toInt(counted), next_day_float: toInt(nextFloat), difference_reason: diffReason }, reason.trim());
+                const changes: Record<string, unknown> = { counted_cash: toInt(counted), next_day_float: toInt(nextFloat), difference_reason: diffReason };
+                if (short) changes.difference_kind = diffKind;
+                await onSubmit(changes, reason.trim());
               } catch {
                 /* 表示済み */
               } finally {
@@ -923,6 +939,14 @@ function ReviseModal({ day, onClose, onSubmit }: { day: BusinessDay; onClose: ()
         <Field label="差額理由">
           <input className="input" value={diffReason} onChange={(e) => setDiffReason(e.target.value)} />
         </Field>
+        {short && (
+          <Field label="足りない分の扱い">
+            <select className="input" value={diffKind} onChange={(e) => setDiffKind(e.target.value as "unknown" | "loss")}>
+              <option value="unknown">原因不明{acc.unknown ? `（帳簿: ${acc.unknown}）` : ""}</option>
+              <option value="loss">お釣りの渡し間違い・なくした{acc.loss ? `（帳簿: ${acc.loss}）` : ""}</option>
+            </select>
+          </Field>
+        )}
         <Field label="修正理由（必須）">
           <input className="input" value={reason} onChange={(e) => setReason(e.target.value)} />
         </Field>

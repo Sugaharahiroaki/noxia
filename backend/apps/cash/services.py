@@ -18,9 +18,32 @@ from apps.core.exceptions import ApiError
 from apps.core.ids import format_public_id
 from apps.core.money import D, ZERO
 
-from .models import BankDeposit, BusinessDay, BusinessDayStatus, CashMovement, CashMovementKind, ClosingRevision
+from .models import BankDeposit, BusinessDay, BusinessDayStatus, CashMovement, CashMovementKind, ClosingRevision, DifferenceKind
 
 DENOMINATIONS = [10000, 5000, 2000, 1000, 500, 100, 50, 10, 5, 1]
+
+# 「理由が分からない」とみなす差額理由（締めの画面の「原因不明」ボタン、手入力の「不明」「わからない」など）
+UNKNOWN_REASON_WORDS = ("不明", "わから", "分から", "わかん", "?", "？")
+
+
+def infer_difference_kind(reason: str) -> str:
+    """差額理由の文字から、足りない分の扱いを決める（扱いの指定がない古い画面・API と、既存データの移行用）。"""
+    text = (reason or "").strip()
+    if not text or any(w in text for w in UNKNOWN_REASON_WORDS):
+        return DifferenceKind.UNKNOWN
+    return DifferenceKind.LOSS
+
+
+def resolve_difference_kind(difference, kind, reason: str) -> str:
+    """
+    足りない分の扱い。現金が足りないときだけ決め、多いとき・差がないときは空。
+    指定（unknown / loss）があればそれ、なければ差額理由から（原因不明 → unknown、ほかの理由 → loss）。
+    """
+    if kind not in (None, "") and kind not in DifferenceKind.values:
+        raise ApiError("validation_error", "足りない分の扱いの指定が正しくありません（unknown か loss）。")
+    if difference is None or D(difference) >= 0:
+        return ""
+    return kind or infer_difference_kind(reason)
 
 
 def _sum(qs, field="amount") -> Decimal:
@@ -204,7 +227,8 @@ def count_from_denominations(denoms: dict) -> Decimal:
 
 
 @transaction.atomic
-def close_business_day(day: BusinessDay, user, *, counted_cash=None, denominations=None, next_day_float, difference_reason="", note="") -> BusinessDay:
+def close_business_day(day: BusinessDay, user, *, counted_cash=None, denominations=None, next_day_float, difference_reason="", difference_kind=None,
+                       note="") -> BusinessDay:
     day = BusinessDay.objects.select_for_update().get(pk=day.pk)
     if day.status == BusinessDayStatus.CLOSED:
         raise ApiError("day_closed", "この営業日は既に締め済みです。", status=409)
@@ -233,6 +257,7 @@ def close_business_day(day: BusinessDay, user, *, counted_cash=None, denominatio
     difference = counted_cash - theoretical
     if difference != 0 and not (difference_reason or "").strip():
         raise ApiError("validation_error", f"現金差額 {difference:+,.0f}円 があります。差額理由を入力してください。")
+    kind = resolve_difference_kind(difference, difference_kind, difference_reason)
     set_aside = counted_cash - next_float
     day.cash_sales = D(s["cash_sales"])
     day.card_sales = D(s["card_sales"])
@@ -251,6 +276,7 @@ def close_business_day(day: BusinessDay, user, *, counted_cash=None, denominatio
     day.denominations = denominations or {}
     day.difference = difference
     day.difference_reason = difference_reason or ""
+    day.difference_kind = kind
     day.next_day_float = next_float
     day.set_aside_amount = set_aside if set_aside >= 0 else ZERO
     day.shortage_amount = -set_aside if set_aside < 0 else ZERO
@@ -279,7 +305,7 @@ def purge_old_idempotency_records(days: int = IDEMPOTENCY_RETENTION_DAYS) -> int
     return deleted
 
 
-CLOSING_EDITABLE = {"counted_cash", "denominations", "difference_reason", "next_day_float", "note", "opening_float"}
+CLOSING_EDITABLE = {"counted_cash", "denominations", "difference_reason", "difference_kind", "next_day_float", "note", "opening_float"}
 
 
 @transaction.atomic
@@ -291,7 +317,7 @@ def revise_closing(day: BusinessDay, user, changes: dict, reason: str) -> Busine
         raise ApiError("validation_error", "修正理由を入力してください。")
     before = {k: str(getattr(day, k)) if not isinstance(getattr(day, k), dict) else getattr(day, k) for k in CLOSING_EDITABLE}
     for k, v in changes.items():
-        if k not in CLOSING_EDITABLE:
+        if k not in CLOSING_EDITABLE or k == "difference_kind":
             continue
         if k == "denominations":
             day.denominations = v or {}
@@ -308,6 +334,8 @@ def revise_closing(day: BusinessDay, user, changes: dict, reason: str) -> Busine
         set_aside = D(day.counted_cash) - D(day.next_day_float or 0)
         day.set_aside_amount = set_aside if set_aside >= 0 else ZERO
         day.shortage_amount = -set_aside if set_aside < 0 else ZERO
+    # 足りない分の扱い: 指定があればそれ、なければ今までの扱い（なければ差額理由から）
+    day.difference_kind = resolve_difference_kind(day.difference, changes.get("difference_kind") or day.difference_kind, day.difference_reason)
     day.save()
     after = {k: str(getattr(day, k)) if not isinstance(getattr(day, k), dict) else getattr(day, k) for k in CLOSING_EDITABLE}
     ClosingRevision.objects.create(business_day=day, changed_by=user, reason=reason, before=before, after=after)

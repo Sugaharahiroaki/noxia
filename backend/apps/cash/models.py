@@ -19,6 +19,14 @@ class BusinessDayStatus(models.TextChoices):
     CLOSED = "closed", "締め済"
 
 
+class DifferenceKind(models.TextChoices):
+    """レジ締めで現金が足りなかったときの扱い（多いとき・差がないときは空）。
+    原因不明 → 個人事業主は事業主貸（オーナーが持っていった扱い。経費にしない）、お店の損 → 雑損失（現金不足）。"""
+
+    UNKNOWN = "unknown", "原因不明"
+    LOSS = "loss", "お釣りの渡し間違い・なくした"
+
+
 class BusinessDay(TimestampedModel):
     store = models.ForeignKey(Store, on_delete=models.CASCADE, related_name="business_days")
     date = models.DateField("営業日")
@@ -48,6 +56,7 @@ class BusinessDay(TimestampedModel):
     denominations = models.JSONField(default=dict, blank=True)  # {"10000": 3, "5000": 1, ...}
     difference = models.DecimalField("差額（実際－理論）", max_digits=12, decimal_places=2, null=True, blank=True)
     difference_reason = models.CharField(max_length=300, blank=True)
+    difference_kind = models.CharField("足りない分の扱い", max_length=10, choices=DifferenceKind.choices, blank=True, default="")
     next_day_float = models.DecimalField("翌日釣銭準備金", max_digits=12, decimal_places=2, null=True, blank=True)
     set_aside_amount = models.DecimalField("入金用取り分け額", max_digits=12, decimal_places=2, null=True, blank=True)
     shortage_amount = models.DecimalField("不足・補充必要額", max_digits=12, decimal_places=2, null=True, blank=True)

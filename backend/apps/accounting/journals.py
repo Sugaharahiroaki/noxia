@@ -213,7 +213,7 @@ def upsert(taxpayer: TaxPayer, *, store, source_type: str, source_id, issue_date
 
 # --- 元データごとの仕訳 -----------------------------------------------------------------
 def daily_store_lines(day, taxpayer: TaxPayer | None = None) -> tuple[list[dict], list[str]]:
-    """締め済み営業日の店舗の日次仕訳: 売上・返金・未収回収・現金経費・現金過不足・キャストへの現金支払い。"""
+    """締め済み営業日の店舗の日次仕訳: 売上・返金・未収回収・現金経費・現金過不足（原因不明の不足は cash_shortage_key）・キャストへの現金支払い。"""
     from apps.cash.models import CashMovement
     from apps.sales.models import Checkout, Payment, ReceivableCollection, Refund
     from apps.staff.models import EmployeePayment
@@ -331,12 +331,27 @@ def daily_store_lines(day, taxpayer: TaxPayer | None = None) -> tuple[list[dict]
     # 現金過不足（実際の現金 − 理論上の現金）
     diff = D(day.difference or 0)
     if diff < 0:
-        lines.append(_line("debit", "cash_shortage", -diff, memo=f"現金不足 {day.difference_reason}"))
+        from apps.cash.services import infer_difference_kind
+
+        key = cash_shortage_key(taxpayer, day.difference_kind or infer_difference_kind(day.difference_reason))
+        label = "現金不足（原因不明のため事業主貸）" if key == "owner_out" else "現金不足"
+        lines.append(_line("debit", key, -diff, memo=f"{label} {day.difference_reason}".strip()))
         lines.append(_line("credit", "cash", -diff, memo="現金不足"))
     elif diff > 0:
         lines.append(_line("debit", "cash", diff, memo="現金過剰"))
         lines.append(_line("credit", "cash_overage", diff, memo=f"現金過剰 {day.difference_reason}"))
     return lines, warnings
+
+
+def cash_shortage_key(taxpayer: TaxPayer | None, kind: str) -> str:
+    """
+    レジ締めで足りなかった現金の科目。
+    個人事業主で原因不明（kind が loss 以外）→ 事業主貸（オーナーが持っていった扱い。経費にせず、所得を減らさない）。
+    お釣りの渡し間違い・なくした（loss）と法人 → 雑損失（現金不足）。
+    """
+    if kind != "loss" and taxpayer is not None and taxpayer.entity_type == EntityType.SOLE_PROPRIETOR:
+        return "owner_out"
+    return "cash_shortage"
 
 
 def _month_ends(start: date, end: date) -> list[date]:
@@ -699,7 +714,8 @@ def reconcile(taxpayer: TaxPayer, start: date, end: date) -> dict:
          "ok": (pos_sales - refunds) == journal_sales and open_days == 0,
          "note": f"締めていない営業日が {open_days} 日あります（締めた日だけ仕訳になります）。" if open_days else ""},
         {"code": "cash_difference", "label": "レジ締めの現金差額の合計", "left": str(cash_diff), "right": "0", "ok": cash_diff == 0,
-         "note": "差額は雑損失／雑収入として仕訳しています。原因を確認してください。" if cash_diff else ""},
+         "note": ("足りない分のうち原因不明は事業主貸（個人事業主の場合）、お釣りの渡し間違いなどは雑損失、多い分は雑収入として仕訳しています。"
+                  "原因を確認してください。") if cash_diff else ""},
         {"code": "card", "label": "カード売上（返金差引）と記録したカード入金の対象売上", "left": str(card_sales - card_refunds), "right": str(card_settled),
          "ok": (card_sales - card_refunds) == card_settled, "note": "入金のタイミングで月をまたぐことがあります。"},
         {"code": "withholding", "label": "源泉所得税（徴収額＋訂正）と納付額", "left": str(withheld + adj), "right": str(remitted),

@@ -755,6 +755,10 @@ export type BusinessDay = {
   denominations: Record<string, number>;
   difference: Money | null;
   difference_reason: string;
+  /** 現金が足りなかったときの扱い（unknown = 原因不明、loss = お釣りの渡し間違い・なくした）。多い・差なしは空 */
+  difference_kind: "" | "unknown" | "loss";
+  /** 扱いごとの帳簿の科目名（個人事業主: 原因不明 → 事業主貸）。事業者が未設定なら空 */
+  shortage_accounts?: { unknown?: string; loss?: string };
   next_day_float: Money | null;
   set_aside_amount: Money | null;
   shortage_amount: Money | null;

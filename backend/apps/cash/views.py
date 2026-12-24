@@ -119,8 +119,21 @@ class BusinessDaySerializer(serializers.ModelSerializer):
         return str(obj.closed_by) if obj.closed_by else ""
 
 
+def _shortage_accounts(store) -> dict:
+    """足りない分の扱いごとの帳簿の科目名（{"unknown": "事業主貸", "loss": "雑損失（現金不足）"}）。事業者が未設定なら空。"""
+    from apps.accounting.compensation import taxpayer_for
+    from apps.accounting.journals import account_names, cash_shortage_key
+
+    tp = taxpayer_for(store)
+    if tp is None:
+        return {}
+    names = account_names(tp)
+    return {kind: names.get(cash_shortage_key(tp, kind), "") for kind in ("unknown", "loss")}
+
+
 def _day_payload(day: BusinessDay) -> dict:
     data = BusinessDaySerializer(day).data
+    data["shortage_accounts"] = _shortage_accounts(day.store)
     data["summary"] = services.day_summary(day)
     data["precheck"] = services.precheck(day) if day.status == "open" else []
     data["open_visits"] = services.open_visits_for(day.store) if day.status == "open" else []
@@ -303,10 +316,11 @@ class CloseBusinessDayView(APIView):
         day = services.close_business_day(
             day, request.user, counted_cash=request.data.get("counted_cash"), denominations=request.data.get("denominations"),
             next_day_float=request.data["next_day_float"], difference_reason=request.data.get("difference_reason", ""),
-            note=request.data.get("note", ""),
+            difference_kind=request.data.get("difference_kind"), note=request.data.get("note", ""),
         )
         audit(request, "day.close", target=day, changes={"date": day.date, "counted_cash": day.counted_cash, "difference": day.difference,
-                                                         "set_aside": day.set_aside_amount, "shortage": day.shortage_amount})
+                                                         "difference_kind": day.difference_kind, "set_aside": day.set_aside_amount,
+                                                         "shortage": day.shortage_amount})
         return Response(_day_payload(day))
 
 
@@ -322,7 +336,11 @@ class BusinessDayListView(APIView):
             qs = qs.filter(date__gte=f)
         if t:
             qs = qs.filter(date__lte=t)
-        return Response(BusinessDaySerializer(qs[:120], many=True).data)
+        rows = BusinessDaySerializer(qs[:120], many=True).data
+        accounts = _shortage_accounts(request.store)
+        for row in rows:
+            row["shortage_accounts"] = accounts
+        return Response(rows)
 
 
 class BusinessDayDetailView(APIView):
