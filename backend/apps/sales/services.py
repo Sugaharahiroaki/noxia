@@ -20,7 +20,7 @@ from apps.staff import backs as backs_svc
 from apps.staff.models import BackEntry, BackEntryStatus, Employee
 
 from .models import (
-    Checkout, CheckoutStatus, CourseEntry, CourseEvent, LineStatus, LineType, OrderLine, OrderLineBackTarget, Payment,
+    FEE_LINE_TYPES, Checkout, CheckoutStatus, CourseEntry, CourseEvent, LineStatus, LineType, OrderLine, OrderLineBackTarget, Payment,
     PaymentMethod, Receivable, ReceivableCollection, Refund, Visit, VisitStatus,
 )
 from .pricing import RATE_METHODS, compute_totals, has_method_rates, line_inputs_from_orderlines, rate_method_for_payments
@@ -1128,6 +1128,16 @@ def estimate_tiers(visit: Visit) -> list[dict]:
 
 
 # --- 会計確定 -------------------------------------------------------------------
+def _back_rates(st, lines, discount_total, no_sc: bool) -> tuple[Decimal, Decimal]:
+    """バックの計算に渡す（値引きの按分率, サービス料率）。lines は会計に入る明細。"""
+    gross = sum((D(l.amount) for l in lines if l.line_type != LineType.DISCOUNT), ZERO)
+    net = gross - D(discount_total)
+    discount_ratio = (net / gross).quantize(Decimal("0.000001")) if gross > 0 else Decimal("1")
+    # バックは支払方法で変えない: 支払方法別の料率があっても標準の料率で計算する（サービス料をかけない伝票は 0）
+    sc_rate = D(st.service_charge_rate) if st.service_charge_enabled and not no_sc else ZERO
+    return discount_ratio, sc_rate
+
+
 @transaction.atomic
 def confirm_checkout(store: Store, user, visit_id, data: dict, *, terminal_payment_id=None) -> Checkout:
     """
@@ -1231,11 +1241,7 @@ def confirm_checkout(store: Store, user, visit_id, data: dict, *, terminal_payme
             )
 
     # バック確定（値引き按分率・サービス料率を渡す）
-    gross = sum((D(l.amount) for l in lines if l.line_type != LineType.DISCOUNT), ZERO)
-    net = gross - totals.discount_total
-    discount_ratio = (net / gross).quantize(Decimal("0.000001")) if gross > 0 else Decimal("1")
-    # バックは支払方法で変えない: 支払方法別の料率があっても標準の料率で計算する（サービス料をかけない伝票は 0）
-    sc_rate = D(st.service_charge_rate) if st.service_charge_enabled and not no_sc else ZERO
+    discount_ratio, sc_rate = _back_rates(st, lines, totals.discount_total, no_sc)
     backs_svc.settle_entries_for_checkout(checkout, lines, user=user, discount_ratio=discount_ratio, service_charge_rate=sc_rate, has_receivable=has_receivable, now=now)
 
     # コース終了（セット明細が会計されたら時間制アラームの対象から外す）。セット料金は 1 人 1 行なので、
@@ -1257,6 +1263,96 @@ def confirm_checkout(store: Store, user, visit_id, data: dict, *, terminal_payme
         visit.save(update_fields=["status", "closed_at", "updated_at"])
         visit.course_entries.filter(is_active=True).update(is_active=False, ended_at=now)
     return checkout
+
+
+# --- 会計のあとに呼び・同伴などを付ける（付け忘れ用） --------------------------------------
+def _checkout_for_late_fee(store: Store, checkout_id) -> Checkout:
+    """会計のあとに呼び・同伴などを付け外しできる会計（確定済みで、営業日がまだ締まっていないもの）。行をロックして返す。"""
+    from apps.cash.models import BusinessDay
+
+    checkout = Checkout.objects.select_for_update().filter(id=checkout_id, store=store).first()
+    if checkout is None:
+        raise ApiError("not_found", "会計が見つかりません（取り消されたかもしれません）。", status=404)
+    if checkout.status != CheckoutStatus.CONFIRMED:
+        raise ApiError("already_voided", "取消済みの会計には付けられません。", status=409)
+    if not BusinessDay.objects.filter(store=store, date=checkout.business_date, status="open").exists():
+        raise ApiError("day_closed", "締めた営業日の会計には付けられません。「開店・日締め・現金」でその営業日を再開してから付けてください。", status=409)
+    return checkout
+
+
+def _late_fee_context(checkout: Checkout) -> tuple[list, bool]:
+    """（この会計の有効な明細, 未回収のツケがあるか）"""
+    lines = list(checkout.lines.filter(status=LineStatus.ACTIVE).prefetch_related("back_targets__employee"))
+    return lines, Receivable.objects.filter(checkout=checkout, status="open").exists()
+
+
+@transaction.atomic
+def add_fee_after_checkout(store: Store, user, checkout_id, kind: str, data: dict) -> tuple[OrderLine, list]:
+    """
+    会計のあとに、付け忘れた呼び・同伴・指名などを付ける（その営業日を締めるまで）。
+    お客様の会計（請求額・支払い・税・レジ・売上）は変えない: 明細は 0 円で足し、そのときの料金は uncharged_fee に残す。
+    キャストのバックと、集計の本数・キャスト別の売上には、会計の前に付けたときと同じように入る。
+    料金もお客様からいただくときは、会計を取り消して（打ち間違い）会計し直す。
+    戻り値: (明細, バックの変わった従業員)
+    """
+    checkout = _checkout_for_late_fee(store, checkout_id)
+    visit = Visit.objects.select_for_update().get(pk=checkout.visit_id)
+    st = store_settings(store)
+    emp = _employee_in_store(store, data.get("employee_id"))
+    if emp is None:
+        raise ApiError("validation_error", "対象の従業員を選択してください。")
+    fee, label, line_type = fee_setting(st, kind)
+    line = OrderLine.objects.create(
+        visit=visit, store=store, line_type=line_type, name=f"{label}（{emp.display_name}）", unit_price=ZERO, quantity=Decimal("1"),
+        amount=ZERO, uncharged_fee=fee, tax_rate=st.default_tax_rate, tax_included=st.prices_include_tax, category_kind=kind,
+        checkout=checkout, created_by=user,
+    )
+    _save_targets(line, [{"employee": emp, "share_type": "percent", "share_value": Decimal("100")}])
+    backs_svc.create_entries_for_line(line, user=user, business_date=checkout.business_date, default_timing=st.default_back_confirm_timing)
+    lines, has_receivable = _late_fee_context(checkout)
+    discount_ratio, sc_rate = _back_rates(st, lines, checkout.discount_total, visit_no_service_charge(visit))
+    changed = backs_svc.add_line_after_checkout(checkout, line, lines, user=user, discount_ratio=discount_ratio, service_charge_rate=sc_rate,
+                                                has_receivable=has_receivable)
+    return line, changed
+
+
+@transaction.atomic
+def remove_fee_after_checkout(store: Store, user, checkout_id, line_id) -> tuple[OrderLine, list]:
+    """
+    会計のあとに付けた呼び・同伴などを外す（押し間違い用。その営業日を締めるまで）。
+    お客様に請求していない明細（uncharged_fee）だけ。会計のときに付いていた明細は、会計の金額に入っているので外せない。
+    """
+    checkout = _checkout_for_late_fee(store, checkout_id)
+    line = OrderLine.objects.select_for_update().filter(id=line_id, checkout=checkout, status=LineStatus.ACTIVE).first()
+    if line is None:
+        raise ApiError("not_found", "明細が見つかりません（すでに外したかもしれません）。", status=404)
+    if line.uncharged_fee is None:
+        raise ApiError("line_checked_out", "お会計のときに付いていた明細は外せません。会計を取り消して（打ち間違い）直してください。", status=409)
+    line.status = LineStatus.CANCELLED
+    line.cancel_reason = "会計のあとの追加を取り消し"
+    line.cancelled_by = user
+    line.cancelled_at = timezone.now()
+    line.checkout = None
+    line.save()
+    lines, has_receivable = _late_fee_context(checkout)
+    changed = backs_svc.remove_line_after_checkout(checkout, line, lines, user=user, has_receivable=has_receivable)
+    return line, changed
+
+
+def late_fee_payload(store: Store, checkout: Checkout) -> dict:
+    """「会計のあとに付ける」の画面に出すもの: この会計に付いている指名・同伴などと、まだ付けられるか（営業日が開いているか）。"""
+    from apps.cash.models import BusinessDay
+
+    day_open = BusinessDay.objects.filter(store=store, date=checkout.business_date, status="open").exists()
+    lines = checkout.lines.filter(status=LineStatus.ACTIVE, line_type__in=FEE_LINE_TYPES).prefetch_related("back_targets__employee").order_by("id")
+    return {
+        "checkout_id": checkout.id, "public_id": checkout.public_id, "table_name": checkout.visit.table.name, "total": str(checkout.total),
+        "business_date": checkout.business_date.isoformat(), "editable": day_open and checkout.status == CheckoutStatus.CONFIRMED,
+        "lines": [{
+            "id": l.id, "kind": l.line_type, "name": l.name, "casts": [t.employee.display_name for t in l.back_targets.all()],
+            "after_checkout": l.uncharged_fee is not None,
+        } for l in lines],
+    }
 
 
 # --- 取消・返金 -----------------------------------------------------------------

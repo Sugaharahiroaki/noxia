@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from types import SimpleNamespace
 
 from django.utils import timezone
 
@@ -102,6 +103,9 @@ def _matches(rule: BackRule, line) -> bool:
 
 def line_basis(line, rule: BackRule, discount_ratio: Decimal = Decimal("1"), service_charge_rate: Decimal = ZERO) -> Decimal:
     amount = D(line.amount)
+    if getattr(line, "uncharged_fee", None) is not None:
+        # 会計のあとに付けた呼び・同伴など: お客様への請求は 0 円だが、バックは会計の前に付けたときと同じ料金で計算する
+        amount = D(line.uncharged_fee) * D(line.quantity)
     if rule.basis == "tax_excluded" and line.tax_included:
         amount = amount - tax_from_included(amount, line.tax_rate, "floor")
     elif rule.basis == "tax_included" and not line.tax_included:
@@ -165,6 +169,13 @@ def settle_entries_for_checkout(checkout, lines, *, user, discount_ratio: Decima
     timing=payment で未収がある場合は、未収回収完了まで未確定のまま checkout に関連付ける。
     """
     now = now or timezone.now()
+    _settle_line_entries(checkout, lines, user=user, discount_ratio=discount_ratio, service_charge_rate=service_charge_rate,
+                         has_receivable=has_receivable, now=now)
+    create_subtotal_entries(checkout, lines, user=user, has_receivable=has_receivable, now=now)
+
+
+def _settle_line_entries(checkout, lines, *, user, discount_ratio: Decimal, service_charge_rate: Decimal, has_receivable: bool, now):
+    """明細ごとのバック（1 回ごと・商品）を会計に結び付けて確定する。エントリが無い明細はここで作る。"""
     for line in lines:
         if line.line_type != "product" and line.line_type not in FEE_KINDS:
             continue
@@ -188,7 +199,6 @@ def settle_entries_for_checkout(checkout, lines, *, user, discount_ratio: Decima
                     entry.status = BackEntryStatus.CONFIRMED
                     entry.confirmed_at = now
             entry.save()
-    create_subtotal_entries(checkout, lines, user=user, has_receivable=has_receivable, now=now)
 
 
 # 会計に対するバック（会計の何%）。種類ごとにルールの対象がある。
@@ -249,10 +259,33 @@ def create_subtotal_entries(checkout, lines, *, user, has_receivable: bool = Fal
     取消・返金・会計の削除は、会計に結び付いたエントリとして既存の処理（打消し／削除）に乗る。
     """
     now = now or timezone.now()
-    created = []
+    return [_create_subtotal_entry(checkout, p, user=user, has_receivable=has_receivable, now=now)
+            for p in _plan_subtotal_entries(checkout, lines, SUBTOTAL_BACKS)]
+
+
+# 会計に対するバックの計算に使うルールの項目（snapshot から計算し直すときに要る）
+_SUBTOTAL_RULE_KEYS = ("subtotal_basis", "include_discount", "split_mode", "calc_type", "value", "rounding", "confirm_timing")
+
+
+def _snapshot_rule(entry, target_type):
+    """付いているバックのルール（付けたときの値）。対象の種類が違う・項目が足りないときは None。"""
+    snap = (entry.rule_snapshot or {}) if entry is not None else {}
+    if snap.get("target_type") != target_type or any(k not in snap for k in _SUBTOTAL_RULE_KEYS):
+        return None
+    return SimpleNamespace(**{k: snap[k] for k in _SUBTOTAL_RULE_KEYS})
+
+
+def _plan_subtotal_entries(checkout, lines, groups, *, current: dict | None = None) -> list[dict]:
+    """
+    会計に対するバックの {kind, employee, basis, amount, terms（計算の条件）, rule, snapshot} を計算する（保存しない）。
+    current: {従業員 ID: いま付いているエントリ}。同じ種類のルールで付いている人は、付けたときのルールの値で計算し直す
+    （会計のあとに設定を変えても、付いているバックの率は変えない）。
+    """
+    plan = []
     store = checkout.store
     owners = owner_ids(store)
-    for kind, by_type in SUBTOTAL_BACKS:
+    current = current or {}
+    for kind, by_type in groups:
         employees = {}
         types_of: dict[int, set] = {}
         line_types = {lt for lt, _ in by_type}
@@ -268,11 +301,19 @@ def create_subtotal_entries(checkout, lines, *, user, has_receivable: bool = Fal
             if eid in owners:
                 continue
             emp = employees[eid]
+            old = current.get(eid)
             rule = None
+            snapshot = {}
+            row = None  # 保存する BackRule（付けたときのルールが消えていれば None）
             for line_type, target_type in by_type:
                 if line_type in types_of[eid]:
-                    rule = find_subtotal_rule(store, emp, target_type, checkout.business_date)
+                    rule = _snapshot_rule(old, target_type)
                     if rule is not None:
+                        row, snapshot = old.rule, old.rule_snapshot
+                        break
+                    rule = row = find_subtotal_rule(store, emp, target_type, checkout.business_date)
+                    if rule is not None:
+                        snapshot = rule.snapshot()
                         break
             if rule is None:
                 continue
@@ -286,15 +327,68 @@ def create_subtotal_entries(checkout, lines, *, user, has_receivable: bool = Fal
                 each = round_yen(base / len(ids), "floor")
                 basis = each + (base - each * len(ids) if i == 0 else ZERO)
             amount = round_yen(D(rule.value), rule.rounding) if rule.calc_type == BackCalcType.FIXED else round_yen(basis * D(rule.value) / HUNDRED, rule.rounding)
-            timing = rule.confirm_timing or "checkout"
-            pending = timing == "payment" and has_receivable
-            created.append(BackEntry.objects.create(
-                store=store, employee=emp, visit=checkout.visit, checkout=checkout, kind=kind, business_date=checkout.business_date,
-                basis_amount=basis, share_percent=ZERO, amount=amount, rule=rule, rule_snapshot=rule.snapshot(),
-                status=BackEntryStatus.PENDING if pending else BackEntryStatus.CONFIRMED, confirm_timing=timing,
-                confirmed_at=None if pending else now, created_by=user,
-            ))
-    return created
+            plan.append({"kind": kind, "employee": emp, "basis": basis, "amount": amount, "timing": rule.confirm_timing or "checkout",
+                         "rule": row, "snapshot": snapshot})
+    return plan
+
+
+def _create_subtotal_entry(checkout, p: dict, *, user, has_receivable: bool, now) -> BackEntry:
+    pending = p["timing"] == "payment" and has_receivable
+    return BackEntry.objects.create(
+        store=checkout.store, employee=p["employee"], visit=checkout.visit, checkout=checkout, kind=p["kind"], business_date=checkout.business_date,
+        basis_amount=p["basis"], share_percent=ZERO, amount=p["amount"], rule=p["rule"], rule_snapshot=p["snapshot"],
+        status=BackEntryStatus.PENDING if pending else BackEntryStatus.CONFIRMED, confirm_timing=p["timing"],
+        confirmed_at=None if pending else now, created_by=user,
+    )
+
+
+def _resettle_subtotal(checkout, lines, line_type: str, *, user, has_receivable: bool, reason: str, now) -> list:
+    """
+    会計のあとに指名・同伴などを付けた／外したとき: その種類と同じグループの「会計の%」のバックを、いまの明細（lines）で計算し直す。
+    変わる人の分だけ、前のエントリを打ち消して（会計の営業日で）作り直す。金額の変わった従業員を返す。
+    """
+    group = next(g for g in SUBTOTAL_BACKS if any(lt == line_type for lt, _ in g[1]))
+    current = {e.employee_id: e for e in BackEntry.objects.filter(
+        checkout=checkout, kind=group[0], status__in=[BackEntryStatus.PENDING, BackEntryStatus.CONFIRMED],
+        reversal_of__isnull=True, reversals__isnull=True).select_related("employee", "rule")}
+    changed = []
+    for p in _plan_subtotal_entries(checkout, lines, (group,), current=current):
+        old = current.pop(p["employee"].id, None)
+        if old is not None:
+            if old.amount == p["amount"] and old.basis_amount == p["basis"]:
+                continue
+            reverse_entries([old], user=user, reason=reason, now=now, business_date=old.business_date)
+        _create_subtotal_entry(checkout, p, user=user, has_receivable=has_receivable, now=now)
+        changed.append(p["employee"])
+    for old in current.values():
+        reverse_entries([old], user=user, reason=reason, now=now, business_date=old.business_date)
+        changed.append(old.employee)
+    return changed
+
+
+def add_line_after_checkout(checkout, line, lines, *, user, discount_ratio: Decimal, service_charge_rate: Decimal, has_receivable: bool, now=None) -> list:
+    """
+    会計のあとに付けた明細（line。呼び・同伴など）のバックを、会計の前に付けたときと同じ形で付ける。
+    1 回ごとのバックを作って確定し、「会計の%」のバックは同じグループの人の分も計算し直す（人数で割る店では、先に付いていた人の分も変わる）。
+    lines: この会計の有効な明細すべて（line を含む）。バックの変わった従業員を返す（同じ人は 1 回）。
+    """
+    now = now or timezone.now()
+    _settle_line_entries(checkout, [line], user=user, discount_ratio=discount_ratio, service_charge_rate=service_charge_rate,
+                         has_receivable=has_receivable, now=now)
+    changed = [e.employee for e in _live_entries(line).select_related("employee")]
+    changed += _resettle_subtotal(checkout, lines, line.line_type, user=user, has_receivable=has_receivable, reason=f"会計のあとに追加: {line.name}", now=now)
+    return list({e.id: e for e in changed}.values())
+
+
+def remove_line_after_checkout(checkout, line, lines, *, user, has_receivable: bool, now=None) -> list:
+    """会計のあとに付けた明細を外す: そのバックを打ち消し、「会計の%」を残りの明細（lines）で計算し直す。バックの変わった従業員を返す。"""
+    now = now or timezone.now()
+    reason = f"会計のあとの追加を取り消し: {line.name}"
+    live = list(_live_entries(line).select_related("employee"))
+    reverse_entries(live, user=user, reason=reason, now=now, business_date=checkout.business_date)
+    changed = [e.employee for e in live]
+    changed += _resettle_subtotal(checkout, lines, line.line_type, user=user, has_receivable=has_receivable, reason=reason, now=now)
+    return list({e.id: e for e in changed}.values())
 
 
 def undo_entries_for_checkout(checkout):
@@ -327,19 +421,20 @@ def confirm_payment_timing_entries(checkout, *, now=None):
     )
 
 
-def reverse_entries(entries, *, user, reason: str, now=None):
-    """確定済みは打消しエントリを作成、未確定は取消状態にする。"""
+def reverse_entries(entries, *, user, reason: str, now=None, business_date=None):
+    """確定済みは打消しエントリを作成、未確定は取消状態にする。business_date: 打消しを計上する営業日（既定はいまの営業日）。"""
     now = now or timezone.now()
     created = []
     for entry in entries:
         if entry.status == BackEntryStatus.REVERSED or entry.reversals.exists():
             continue
-        entry.reason = (entry.reason + " / " if entry.reason else "") + reason
+        reason = reason[:200]
+        entry.reason = ((entry.reason + " / " if entry.reason else "") + reason)[:200]
         if entry.status == BackEntryStatus.CONFIRMED:
             # 確定済みは元のエントリを残し、打消し（負の金額）を打消し日の営業日に計上する → 合計は 0 になる
             created.append(BackEntry.objects.create(
                 store=entry.store, employee=entry.employee, visit=entry.visit, order_line=entry.order_line, checkout=entry.checkout,
-                kind=entry.kind, business_date=current_business_date(entry.store), basis_amount=entry.basis_amount, share_percent=entry.share_percent,
+                kind=entry.kind, business_date=business_date or current_business_date(entry.store), basis_amount=entry.basis_amount, share_percent=entry.share_percent,
                 amount=-entry.amount, rule=entry.rule, rule_snapshot=entry.rule_snapshot, status=BackEntryStatus.CONFIRMED,
                 confirm_timing=entry.confirm_timing, confirmed_at=now, reversal_of=entry, reason=reason, created_by=user,
             ))

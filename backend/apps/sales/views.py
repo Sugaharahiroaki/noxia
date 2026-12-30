@@ -564,6 +564,57 @@ class CheckoutDetailView(APIView):
         return Response(CheckoutSerializer(checkout).data)
 
 
+class CheckoutFeeLinesView(APIView):
+    """
+    会計のあとに、付け忘れた呼び・同伴・指名などを付ける（その営業日を締めるまで。お客様の会計は変えない）。
+    GET: この会計に付いている指名・同伴など。POST {kind, employee_id}: 付ける。
+    already_paid: バックが変わった人のうち、その営業日のお渡しがもう済んでいる人（追加のお渡しが要るかもしれない。金額は出さない）
+    """
+
+    def get_permissions(self):
+        return [StoreCaps(CAP_FLOOR)]
+
+    def get(self, request, checkout_id):
+        checkout = Checkout.objects.filter(id=checkout_id, store=request.store).select_related("visit__table").first()
+        if checkout is None:
+            raise ApiError("not_found", "会計が見つかりません。", status=404)
+        return Response(services.late_fee_payload(request.store, checkout))
+
+    @idempotent
+    def post(self, request, checkout_id):
+        kind = request.data.get("kind")
+        if kind not in FEE_LINE_TYPES:
+            raise ApiError("validation_error", "種別が不正です。")
+        line, changed = services.add_fee_after_checkout(request.store, request.user, checkout_id, kind, request.data)
+        return _late_fee_response(request, "checkout.fee.add", line, line.checkout, changed, status=201)
+
+
+class CheckoutFeeLineCancelView(APIView):
+    """会計のあとに付けた呼び・同伴などを外す（押し間違い用。会計のときに付いていた明細は外せない）。"""
+
+    def get_permissions(self):
+        return [StoreCaps(CAP_FLOOR)]
+
+    @idempotent
+    def post(self, request, checkout_id, line_id):
+        line, changed = services.remove_fee_after_checkout(request.store, request.user, checkout_id, line_id)
+        checkout = Checkout.objects.select_related("visit__table").get(pk=checkout_id, store=request.store)
+        return _late_fee_response(request, "checkout.fee.cancel", line, checkout, changed)
+
+
+def _late_fee_response(request, action: str, line, checkout, changed: list, status: int = 200) -> Response:
+    from apps.staff.models import EmployeePayment
+
+    audit(request, action, target=checkout, changes={
+        "number": checkout.number, "line_id": line.id, "kind": line.line_type, "name": line.name, "uncharged_fee": line.uncharged_fee,
+        "back_changed": [e.display_name for e in changed],
+    })
+    paid = set(EmployeePayment.objects.filter(store=request.store, employee__in=changed, work_date=checkout.business_date, is_voided=False)
+               .values_list("employee_id", flat=True))
+    return Response({**services.late_fee_payload(request.store, checkout), "line_id": line.id,
+                     "already_paid": [e.display_name for e in changed if e.id in paid]}, status=status)
+
+
 class CheckoutHandwriteView(APIView):
     """
     手書き領収書への転記用。会計で確定した金額をそのまま返す（再計算しない）。
@@ -584,6 +635,8 @@ class CheckoutHandwriteView(APIView):
         tendered = sum((p.tendered or ZERO for p in payments if p.method == "cash"), ZERO)
         change = sum((p.change_amount for p in payments if p.method == "cash"), ZERO)
         siblings = Checkout.objects.filter(visit=checkout.visit, status="confirmed").exclude(id=checkout.id)
+        # 会計のあとに付けた呼び・同伴など（お客様に請求していない明細）は、お客様の会計の明細に数えない
+        lines = [l for l in checkout.lines.all() if l.uncharged_fee is None]
         visit_total = sum((c.total for c in siblings), ZERO) + (checkout.total if checkout.status == "confirmed" else ZERO)
         return Response({
             "checkout_id": checkout.id,
@@ -597,7 +650,7 @@ class CheckoutHandwriteView(APIView):
             "confirmed_at": checkout.confirmed_at,
             "kind": checkout.kind,
             "scope_note": "伝票全体の会計です。" if checkout.kind == "full" and not siblings.exists()
-            else f"分割会計です。この会計は伝票 {format_public_id(checkout.visit.public_id)} の一部（{len(checkout.lines.all())}明細）です。税額はこの会計分だけです。",
+            else f"分割会計です。この会計は伝票 {format_public_id(checkout.visit.public_id)} の一部（{len(lines)}明細）です。税額はこの会計分だけです。",
             "total": str(checkout.total),
             "total_excl_tax": str(checkout.total_excl_tax),
             "tax_total": str(checkout.tax_total),
@@ -613,7 +666,7 @@ class CheckoutHandwriteView(APIView):
             "cash_change": str(change),
             "visit_total_all_checkouts": str(visit_total),
             "other_checkouts": [{"id": c.id, "number": c.number, "public_id": c.public_id, "total": str(c.total)} for c in siblings],
-            "lines": [{"name": l.name, "amount": str(l.amount), "line_type": l.line_type} for l in checkout.lines.all()],
+            "lines": [{"name": l.name, "amount": str(l.amount), "line_type": l.line_type} for l in lines],
             # 領収書を渡した記録（2 回目からは「再発行」と書く）
             "receipt_amount": str(receipts.receipt_amount(checkout)),
             "receipt_issues": ReceiptIssueSerializer(checkout.receipt_issues.all(), many=True).data,

@@ -368,7 +368,8 @@ def receipt_slip(cfg: PrinterConfig, checkout, present_count: int | None = None,
     """
     labels = labels or {}
     visit = checkout.visit
-    lines = [ln for ln in checkout.lines.all() if ln.status == "active"]
+    # 会計のあとに付けた呼び・同伴など（請求していない）は、お客様に渡す伝票には出さない（お会計のときの内容のまま）
+    lines = [ln for ln in checkout.lines.all() if ln.status == "active" and getattr(ln, "uncharged_fee", None) is None]
     s = Slip(kind="receipt", title="精算伝票", columns=cfg.columns())
     _title(s, "精算伝票", ORN_FRAME)
     if checkout.status == "voided":
@@ -432,6 +433,30 @@ def ryoshusho_amounts(checkout) -> dict:
     return {"cash": cash, "card": card, "receivable": receivable, "amount": cash + card}
 
 
+def ryoshusho_parts(checkout, count: int = 1) -> list[dict]:
+    """
+    領収書を count 枚に分けたときの 1 枚ごとの金額（1 枚なら会計で確定した値のまま）。税・サービス料は計算し直さない。
+    領収額・現金・カード・税率ごとの対象額と消費税を、それぞれ全部の枚の合計が元の金額に戻るように 1 円単位で分ける（receipts.split_rows）。
+    """
+    from apps.sales.receipts import split_rows
+
+    a = ryoshusho_amounts(checkout)
+    rates = [tb for tb in checkout.tax_breakdown or [] if D(tb.get("rate", 0)) != 0]
+    pays = split_rows([a["cash"], a["card"]], count)
+    incl = split_rows([D(tb["total_incl"]) for tb in rates], count)
+    tax = split_rows([D(tb["tax"]) for tb in rates], count)
+    return [{
+        "amount": pays[i][0] + pays[i][1], "cash": pays[i][0], "card": pays[i][1], "receivable": a["receivable"],
+        "tax": [{"rate": tb["rate"], "total_incl": incl[i][j], "tax": tax[i][j]} for j, tb in enumerate(rates)],
+        # 分けたときは No. の後ろに枝番を付ける（同じ会計の領収書が何枚もあることが分かるように）
+        "suffix": f"-{i + 1}" if count > 1 else "",
+    } for i in range(count)]
+
+
+# 日付なしの領収書の日付の欄（手書き用に空ける）
+BLANK_DATE = "　　　　年　　　月　　　日"
+
+
 # 横型の領収書の大きさ（80mm の紙の印字ドット。高さ = 紙の印字幅 72mm、長さ = 150mm）
 RYOSHUSHO_W, RYOSHUSHO_H = 1200, 576
 
@@ -449,13 +474,14 @@ def _corner(c: Canvas, x: int, y: int, dx: int, dy: int) -> None:
     diamond(x + dx * 4, y + dy * 34, 7)
 
 
-def ryoshusho_slip(cfg: PrinterConfig, checkout, *, addressee: str, proviso: str, reissue: bool) -> Slip:
+def ryoshusho_slip(cfg: PrinterConfig, checkout, *, addressee: str, proviso: str, reissue: bool, no_date: bool = False, part: dict | None = None) -> Slip:
     """
     横型の領収書（紙を横に使う。絵として印字する）。
     左上に題と宛名（空なら手書き用に線だけ）、右上に No.、中央に金額・但し書き・日付、右に収入印紙を貼る枠、
     左下に税率ごとの金額と現金／カードの内訳、中央下に店名・住所・電話・登録番号。
+    no_date: 日付を印字せず、手書き用に空ける。part: 何枚かに分けたときの 1 枚分（ryoshusho_parts の 1 つ。省略 = 分けない）
     """
-    a = ryoshusho_amounts(checkout)
+    a = part or ryoshusho_parts(checkout)[0]
     snap = checkout.settings_snapshot or {}
     incl = bool(snap.get("prices_include_tax", True))
     c = Canvas(width=RYOSHUSHO_W, height=RYOSHUSHO_H)
@@ -472,7 +498,7 @@ def ryoshusho_slip(cfg: PrinterConfig, checkout, *, addressee: str, proviso: str
     c.text(270, 106, addressee.strip(), size=38, max_width=540)
     c.text(886, 110, "様", size=44, align="right")
     c.line(250, 122, 890, 122)
-    c.text(930, 84, f"No.{format_public_id(checkout.public_id)}", size=24, max_width=228)
+    c.text(930, 84, f"No.{format_public_id(checkout.public_id)}{a['suffix']}", size=24, max_width=228)
     c.line(925, 94, 1160, 94)
     if reissue:
         c.text(1160, 126, "（再発行）", size=22, align="right")
@@ -484,7 +510,8 @@ def ryoshusho_slip(cfg: PrinterConfig, checkout, *, addressee: str, proviso: str
     c.text(350, 284, proviso.strip() or cfg.ryoshusho_proviso, size=26, max_width=530)
     c.line(290, 296, 890, 296)
     day = checkout.business_date or timezone.localtime(checkout.confirmed_at).date()
-    c.text(590, 328, f"{day.year}年{day.month}月{day.day}日　上記正に領収いたしました", size=22, align="center", max_width=600)
+    date_text = BLANK_DATE if no_date else f"{day.year}年{day.month}月{day.day}日"
+    c.text(590, 328, f"{date_text}　上記正に領収いたしました", size=22, align="center", max_width=600)
 
     # 収入印紙を貼る枠
     c.rect(955, 150, 150, 170, dash=[8, 6])
@@ -493,9 +520,7 @@ def ryoshusho_slip(cfg: PrinterConfig, checkout, *, addressee: str, proviso: str
 
     # 左下: 税率ごとの金額と、現金／カードの内訳（金額は会計で確定した値）
     left, right, y = 64, 440, 374
-    for tb in checkout.tax_breakdown or []:
-        if D(tb.get("rate", 0)) == 0:
-            continue
+    for tb in a["tax"]:
         c.text(left, y, f"{_rate(tb['rate'])}%対象", size=21)
         c.text(right, y, yen(tb["total_incl"]), size=22, align="right")
         c.text(left + 22, y + 27, "内消費税" if incl else "消費税", size=21)

@@ -32,6 +32,8 @@ urlpatterns = router.urls + [
     path("visits/<int:visit_id>/quote", views.VisitQuoteView.as_view()),
     path("visits/<int:visit_id>/checkouts", views.VisitCheckoutsView.as_view()),
     path("checkouts/<int:checkout_id>", views.CheckoutDetailView.as_view()),
+    path("checkouts/<int:checkout_id>/fee-lines", views.CheckoutFeeLinesView.as_view()),
+    path("checkouts/<int:checkout_id>/fee-lines/<int:line_id>/cancel", views.CheckoutFeeLineCancelView.as_view()),
     path("checkouts/<int:checkout_id>/handwrite", views.CheckoutHandwriteView.as_view()),
     path("checkouts/<int:checkout_id>/void", views.CheckoutVoidView.as_view()),
     path("checkouts/<int:checkout_id>/delete", views.CheckoutDeleteView.as_view()),

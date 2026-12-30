@@ -232,6 +232,7 @@ def slip_detail(store, visit_id) -> dict | None:
             "cast": [bt.employee.display_name for bt in l.back_targets.all()],
             "unit_price": str(l.unit_price), "tax_rate": str(l.tax_rate), "tax_included": l.tax_included, "quantity": str(l.quantity),
             "amount": str(l.amount), "status": l.status, "cancel_reason": l.cancel_reason,
+            "after_checkout": l.uncharged_fee is not None,  # 会計のあとに付けた（お客様に請求していない）
             "checkout_number": l.checkout.number if l.checkout_id else None,
             "checkout_public_id": l.checkout.public_id if l.checkout_id else None,
             "paid": l.status == "active" and l.checkout_id is not None and l.checkout.status == "confirmed",

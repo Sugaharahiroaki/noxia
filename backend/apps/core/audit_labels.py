@@ -22,6 +22,7 @@ ACTION_LABELS: dict[str, str] = {
     "checkout.confirm": "会計の確定", "checkout.void": "会計の取消", "checkout.refund": "返金",
     "checkout.delete": "会計の取消（記録ごと削除）",  # いまは書かない。以前に書かれた記録の表示用
     "checkout.delete.tablet": "会計の取消（売上・会計履歴・記録ごと削除）",  # 会社オーナーの PC 以外からの取消（sales.void_policy）
+    "checkout.fee.add": "会計のあとに呼び・同伴などを追加", "checkout.fee.cancel": "会計のあとに追加した呼び・同伴などの取消",
     "receipt.issue": "領収書を渡した記録", "receipt.issue.cancel": "領収書の記録の取消",
     "receivable.collect": "売掛の回収",
     # レジ・営業日

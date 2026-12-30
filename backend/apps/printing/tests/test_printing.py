@@ -520,6 +520,103 @@ class RyoshushoTests(PrintBase):
         self.assertEqual(self.c.get(f"/api/checkouts/{co['id']}/print/ryoshusho").status_code, 409)
 
 
+class RyoshushoSplitTests(PrintBase):
+    """領収書を日付なしで出す・人数などで割って何枚かに分ける。"""
+
+    def url(self, co):
+        return f"/api/checkouts/{co['id']}/print/ryoshusho"
+
+    def labels(self, slip: dict) -> dict:
+        """左下の「見出し: 金額」（見出しのすぐ後ろに描く文字が金額）。"""
+        t = texts(slip).split("\n")
+        return {t[i]: Decimal("".join(ch for ch in t[i + 1] if ch.isdigit()) or 0) for i in range(len(t) - 1)}
+
+    def test_no_date_leaves_blank_and_is_recorded(self):
+        v = self.open_visit()
+        co = self.checkout(v["id"], [{"method": "cash", "amount": "5800", "tendered": "6000"}])
+        day = Checkout.objects.get(id=co["id"]).business_date
+        printed = f"{day.year}年{day.month}月{day.day}日"
+        # 何も指定しなければ、これまでどおり日付あり
+        self.assertIn(printed, texts(self.c.get(self.url(co)).json()["slip"]))
+        d = self.c.get(self.url(co) + "?no_date=1").json()
+        body = texts(d["slip"])
+        self.assertTrue(d["no_date"])
+        self.assertNotIn(printed, body)
+        self.assertNotIn(str(day.year), body)
+        self.assertRegex(body, r"　年　+月　+日　上記正に領収いたしました")
+        self.assertFalse(ReceiptIssue.objects.exists())
+        r = self.c.post(self.url(co), {"no_date": True}, format="json", **key())
+        self.assertNotIn(printed, texts(r.json()["slip"]))
+        issue = ReceiptIssue.objects.get(checkout_id=co["id"])
+        self.assertEqual((issue.date_blank, issue.split_count, issue.amount), (True, 1, Decimal(5800)))
+        self.assertEqual(AuditLog.objects.get(action="print.ryoshusho").changes["date_blank"], True)
+
+    def test_split_by_people(self):
+        v = self.open_visit(guests=4, beers=1)  # 2,500 × 4 + 800 = 10,800
+        co = self.checkout(v["id"], [{"method": "cash", "amount": "10800", "tendered": "10800"}])
+        self.assertEqual(self.c.get(self.url(co)).json()["people"], 4)
+        r = self.c.post(self.url(co), {"split": 4, "addressee": "株式会社テスト"}, format="json", **key())
+        self.assertEqual(r.status_code, 200, r.content)
+        d = r.json()
+        self.assertEqual(d["amounts"], ["2700"] * 4)
+        self.assertEqual(len(d["slips"]), 4)
+        self.assertEqual(d["slips"][0], d["slip"])
+        pub = Checkout.objects.get(id=co["id"]).public_id
+        for i, slip in enumerate(d["slips"], 1):
+            body = texts(slip)
+            for s in ("¥ 2,700.-", f"No.{pub[:4]}-{pub[4:]}-{i}", "株式会社テスト", "収 入"):
+                self.assertIn(s, body)
+            self.assertNotIn("（再発行）", body)  # 分けた 2 枚目以降は再発行ではない
+        # 記録は 1 回分（全部の合計と枚数）。もう一度出すと再発行
+        issue = ReceiptIssue.objects.get(checkout_id=co["id"])
+        self.assertEqual((issue.amount, issue.split_count, issue.date_blank), (Decimal(10800), 4, False))
+        again = self.c.post(self.url(co), {"split": 4, "no_date": True}, format="json", **key()).json()
+        self.assertTrue(all("（再発行）" in texts(s) for s in again["slips"]))
+        row = next(c for c in self.c.get("/api/sales/history").json()["checkouts"] if c["id"] == co["id"])
+        self.assertEqual([(x["split_count"], x["date_blank"]) for x in row["receipt_issues"]], [(4, False), (4, True)])
+
+    def test_uneven_split_adds_back_to_the_original(self):
+        """割り切れない金額・現金＋カード・8% と 10% の混在でも、全部の枚の合計が元の金額に戻る。"""
+        v = self.open_visit(guests=3, beers=1)
+        r = self.c.post(f"/api/visits/{v['id']}/lines", {"kind": "product", "product_id": self.fx.products["food"].id, "quantity": 1}, format="json", **key())
+        self.assertEqual(r.status_code, 201, r.content)
+        co = self.checkout(v["id"], [{"method": "cash", "amount": "1001", "tendered": "1001"}, {"method": "card", "amount": "7799"}])  # 8,800
+        checkout = Checkout.objects.get(id=co["id"])
+        for n in (1, 2, 3, 7):
+            d = self.c.get(self.url(co) + f"?split={n}").json()
+            amounts = [Decimal(a) for a in d["amounts"]]
+            self.assertEqual((len(amounts), sum(amounts)), (n, Decimal(8800)))
+            self.assertLessEqual(max(amounts) - min(amounts), 1)
+            rows = [self.labels(s) for s in d["slips"]]
+            for row, amount in zip(rows, amounts):
+                self.assertEqual(row["現金"] + row["カード"], amount)
+                self.assertEqual(row["10%対象"] + row["8%対象"], amount)
+            self.assertEqual((sum(x["現金"] for x in rows), sum(x["カード"] for x in rows)), (Decimal(1001), Decimal(7799)))
+            for tb in checkout.tax_breakdown:
+                self.assertEqual(sum(x[f"{int(Decimal(tb['rate']))}%対象"] for x in rows), Decimal(tb["total_incl"]))
+            taxes = [Decimal("".join(ch for ch in t if ch.isdigit())) for s in d["slips"] for t in texts(s).split("\n") if t.startswith("(¥")]
+            self.assertEqual(sum(taxes), checkout.tax_total)
+
+    def test_bad_split_is_refused(self):
+        v = self.open_visit()
+        co = self.checkout(v["id"], [{"method": "cash", "amount": "5800", "tendered": "6000"}])
+        for n in (0, -1, 31, "x", 2.5):
+            self.assertEqual(self.c.get(self.url(co) + f"?split={n}").status_code, 400, n)
+            self.assertEqual(self.c.post(self.url(co), {"split": n}, format="json", **key()).status_code, 400, n)
+        self.assertFalse(ReceiptIssue.objects.exists())
+
+    def test_split_rows_never_goes_negative(self):
+        from apps.sales.receipts import split_rows
+
+        for values in ([9, 1], [0, 10], [1, 0], [3, 9998], [10001, 5001]):
+            for n in (1, 2, 3, 4, 7):
+                rows = split_rows([Decimal(x) for x in values], n)
+                self.assertEqual([sum(c) for c in zip(*rows)], values)
+                self.assertTrue(all(x >= 0 for r in rows for x in r), (values, n, rows))
+                totals = [sum(r) for r in rows]
+                self.assertLessEqual(max(totals) - min(totals), 1)
+
+
 class ClosingTests(PrintBase):
     def test_closing_slip_before_close(self):
         v = self.open_visit()

@@ -12,7 +12,7 @@ import { ErrorBox, Field, Modal, Spinner } from "@/components/ui";
 import { api, ApiError, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtTime, toInt, yen } from "@/lib/format";
 import { sendToPrinter } from "@/lib/printing";
-import { drawSlipCanvas, slipCanvasEposXml } from "@/lib/slipCanvas";
+import { drawSlipCanvas, slipCanvasEposXmls } from "@/lib/slipCanvas";
 import type { EstimateTier, PrintResponse, PrintSlip, PrinterConfig, SlipCanvas, SlipCell } from "@/lib/types";
 import { useLoad } from "@/lib/useLoad";
 
@@ -51,9 +51,13 @@ function SlipCols({ cells }: { cells: SlipCell[] }) {
   );
 }
 
-/** プリンターに渡すデータ。ふつうの伝票はサーバーが作った XML、絵の伝票（横型の領収書）はここで画像の XML にする */
-function printXml(resp: PrintResponse): string {
-  return resp.slip.canvas ? slipCanvasEposXml(resp.slip.canvas, resp.paper_width) : resp.epos_xml;
+/**
+ * プリンターに渡すデータ（1 つ = エプソンのアプリに 1 回で渡す分）。ふつうの伝票はサーバーが作った XML、
+ * 絵の伝票（横型の領収書）はここで画像の XML にする。何枚かに分けた領収書はまとめて渡し、多いときだけ何回かに分ける
+ */
+function printXmls(resp: PrintResponse): string[] {
+  if (!resp.slip.canvas) return [resp.epos_xml];
+  return slipCanvasEposXmls((resp.slips ?? [resp.slip]).flatMap((s) => (s.canvas ? [s.canvas] : [])), resp.paper_width);
 }
 
 /** 絵の伝票（横型の領収書）のプレビュー。印字と同じ絵を、横向きのまま見せる */
@@ -148,7 +152,7 @@ export function PrintButton({ resp, label = "印刷する", className = "btn btn
         className={className}
         onClick={() => {
           setSent(true);
-          sendToPrinter(printXml(resp));
+          sendToPrinter(printXmls(resp)[0]);
           onPrinted?.();
         }}
         data-testid="print-button"
@@ -286,16 +290,37 @@ function TierCard({ tier }: { tier: EstimateTier }) {
   );
 }
 
-/** 領収書（横型・収入印紙を貼る枠つき。宛名・但し書きを入れて発行。2 回目からは「再発行」と印字） */
+/** 分けられる枚数の上限（サーバーの receipts.MAX_SPLIT と同じ） */
+const MAX_SPLIT = 30;
+
+/** 1 枚ごとの金額をまとめた言葉（例: 「2,934円 × 1枚・2,933円 × 2枚」）。金額はサーバーが分けた値 */
+function splitText(amounts: string[]): string {
+  const groups = new Map<string, number>();
+  for (const a of amounts) groups.set(a, (groups.get(a) ?? 0) + 1);
+  return [...groups].map(([a, n]) => `${yen(a)} × ${n}枚`).join("・");
+}
+
+/**
+ * 領収書（横型・収入印紙を貼る枠つき。宛名・但し書きを入れて発行。2 回目からは「再発行」と印字）。
+ * 日付はふつう入れる。「日付なしで印刷」を押すと、日付の欄を手書き用に空けて出す。
+ * 「人数で割る」（または枚数を選ぶ）と、領収額を割った金額で人数分の領収書を続けて出す（割り切れない分は 1 円ずつ、はじめの方の枚に足す）。
+ */
 export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; onClose: () => void }) {
   const [addressee, setAddressee] = useState("");
   const [proviso, setProviso] = useState<string | null>(null);
+  const [split, setSplit] = useState(1);
+  /** 画面で見せるだけの店（プリンターなし）で、日付を空けて見せる */
+  const [blankView, setBlankView] = useState(false);
+  const [page, setPage] = useState(0);
   const [preview, setPreview] = useState<PrintResponse | null>(null);
   const [loadError, setLoadError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
-  const idem = useRef(newIdempotencyKey());
+  /** 1 回で渡しきれなかった残り（枚数が多いとき） */
+  const [rest, setRest] = useState<string[]>([]);
+  // 日付あり・なしは別の発行なので、キーも別に持つ
+  const idem = useRef({ dated: newIdempotencyKey(), blank: newIdempotencyKey() });
   // 発行した回数。発行より前に予約・開始したプレビューの取り直し（戻ると「再発行」付き）で、発行した領収書の表示を上書きしない
   const issuedCount = useRef(0);
 
@@ -305,7 +330,7 @@ export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; o
     const at = issuedCount.current;
     const t = setTimeout(async () => {
       try {
-        const qs = new URLSearchParams({ addressee, proviso: proviso ?? "" });
+        const qs = new URLSearchParams({ addressee, proviso: proviso ?? "", split: String(split), no_date: blankView ? "1" : "" });
         const r = await api<PrintResponse>(`/api/checkouts/${checkoutId}/print/ryoshusho?${qs}`);
         if (stop || at !== issuedCount.current) return;
         setPreview(r);
@@ -319,32 +344,51 @@ export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; o
       stop = true;
       clearTimeout(t);
     };
-  }, [checkoutId, addressee, proviso]);
+  }, [checkoutId, addressee, proviso, split, blankView]);
 
   useEffect(() => {
-    idem.current = newIdempotencyKey();
-  }, [addressee, proviso]);
+    idem.current = { dated: newIdempotencyKey(), blank: newIdempotencyKey() };
+  }, [addressee, proviso, split]);
 
-  async function issue() {
+  function changeSplit(n: number) {
+    setSplit(Math.min(Math.max(n, 1), MAX_SPLIT));
+    setPage(0);
+    setRest([]);
+    setError(null);
+  }
+
+  async function issue(noDate: boolean) {
+    const k = noDate ? "blank" : "dated";
     setBusy(true);
     setError(null);
     issuedCount.current++;
     try {
       const r = await api<PrintResponse>(`/api/checkouts/${checkoutId}/print/ryoshusho`, {
         method: "POST",
-        idempotencyKey: idem.current,
-        body: { addressee, proviso: proviso ?? "" },
+        idempotencyKey: idem.current[k],
+        body: { addressee, proviso: proviso ?? "", split, no_date: noDate },
       });
       setPreview(r);
+      setPage(0);
       setDone(true);
-      sendToPrinter(printXml(r));
+      const [first, ...others] = printXmls(r);
+      setRest(others);
+      sendToPrinter(first);
     } catch (e) {
       setError(errorMessage(e));
-      if (!(e instanceof ApiError && (e.code === "network" || e.code === "in_progress"))) idem.current = newIdempotencyKey();
+      if (!(e instanceof ApiError && (e.code === "network" || e.code === "in_progress"))) idem.current[k] = newIdempotencyKey();
     } finally {
       setBusy(false);
     }
   }
+
+  const slips = preview?.slips ?? (preview ? [preview.slip] : []);
+  const amounts = preview?.amounts ?? [];
+  const shown = slips[Math.min(page, slips.length - 1)];
+  const people = preview?.people ?? 0;
+  // 枚数を変えた直後は、新しい金額が届くまで発行できない（画面と違う金額で出さない）
+  const ready = !!preview && proviso !== null && slips.length === split;
+  const sheets = split > 1 ? `${split}枚を` : "";
 
   return (
     <Modal
@@ -357,16 +401,27 @@ export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; o
             閉じる
           </button>
           {preview?.printable ? (
-            <button className="btn btn-xl btn-primary" onClick={issue} disabled={busy || !preview || proviso === null} data-testid="ryoshusho-issue">
-              🖨 {preview.issued_before || done ? "再発行して印刷" : "発行して印刷"}
-            </button>
+            <>
+              <button className="btn btn-xl" onClick={() => issue(true)} disabled={busy || !ready} data-testid="ryoshusho-issue-no-date">
+                🖨 {sheets}日付なしで印刷
+              </button>
+              <button className="btn btn-xl btn-primary" onClick={() => issue(false)} disabled={busy || !ready} data-testid="ryoshusho-issue">
+                🖨 {sheets}
+                {preview.issued_before || done ? "再発行して印刷" : "発行して印刷"}
+              </button>
+            </>
           ) : (
-            <PrintButton resp={preview} />
+            <>
+              <button className="btn btn-xl" onClick={() => setBlankView((v) => !v)} disabled={!preview} aria-pressed={blankView} data-testid="ryoshusho-toggle-date">
+                {blankView ? "日付を入れる" : "日付なしにする"}
+              </button>
+              <PrintButton resp={preview} />
+            </>
           )}
         </>
       }
     >
-      {/* 上に宛名と但し書き、下に横型の領収書のプレビュー */}
+      {/* 上に宛名と但し書き・分ける枚数、下に横型の領収書のプレビュー */}
       <div className="space-y-3">
         <div className="space-y-2">
           <div className="grid grid-cols-2 gap-3">
@@ -377,6 +432,32 @@ export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; o
               <input className="input" value={proviso ?? ""} onChange={(e) => setProviso(e.target.value)} maxLength={40} />
             </Field>
           </div>
+          <div className="flex flex-wrap items-center gap-2" role="group" aria-label="領収書を分ける">
+            <button className={`btn ${split === 1 ? "btn-primary" : ""}`} aria-pressed={split === 1} disabled={busy} onClick={() => changeSplit(1)} data-testid="split-one">
+              分けない（1枚）
+            </button>
+            {people > 1 && people <= MAX_SPLIT && (
+              <button className={`btn ${split === people ? "btn-primary" : ""}`} aria-pressed={split === people} disabled={busy} onClick={() => changeSplit(people)} data-testid="split-people">
+                人数で割る（{people}名）
+              </button>
+            )}
+            <span className="flex items-center gap-1">
+              <button className="btn" style={{ minWidth: 52 }} disabled={busy || split <= 1} onClick={() => changeSplit(split - 1)} aria-label="領収書の枚数を減らす">
+                −
+              </button>
+              <span className="text-lg font-bold num text-center" style={{ minWidth: 48 }} data-testid="split-count">
+                {split}枚
+              </span>
+              <button className="btn" style={{ minWidth: 52 }} disabled={busy || split >= MAX_SPLIT} onClick={() => changeSplit(split + 1)} aria-label="領収書の枚数を増やす">
+                ＋
+              </button>
+            </span>
+            {split > 1 && amounts.length === split && (
+              <span className="text-lg font-bold num" data-testid="split-amounts">
+                {splitText(amounts)}
+              </span>
+            )}
+          </div>
           {preview?.issued_before && !done && (
             <p className="text-base font-bold" style={{ color: "var(--color-warn)" }}>
               この会計の領収書は発行済みです。もう一度出すと「再発行」と印字されます。
@@ -386,6 +467,18 @@ export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; o
             <p className="text-base font-bold" style={{ color: "var(--color-ok)" }}>
               発行を記録しました。エプソンのアプリで印刷します（終わったら画面左上の「◀」で戻ります）。
             </p>
+          )}
+          {rest.length > 0 && (
+            <button
+              className="btn btn-lg btn-ok w-full"
+              onClick={() => {
+                sendToPrinter(rest[0]);
+                setRest(rest.slice(1));
+              }}
+              data-testid="ryoshusho-rest"
+            >
+              🖨 続きを印刷する（あと {rest.length} 回）
+            </button>
           )}
           {preview && !preview.printable && (
             <p className="text-sm" style={{ color: "var(--color-muted)" }} data-testid="ryoshusho-screen-only">
@@ -400,7 +493,20 @@ export function RyoshushoDialog({ checkoutId, onClose }: { checkoutId: number; o
         </div>
         <div>
           <ErrorBox error={loadError} />
-          {preview ? <SlipPreview slip={preview.slip} /> : !loadError && <Spinner label="領収書を作っています…" />}
+          {slips.length > 1 && (
+            <div className="flex items-center justify-center gap-3 mb-2">
+              <button className="btn btn-sm" disabled={page <= 0} onClick={() => setPage(page - 1)} aria-label="前の領収書を見る">
+                ◀
+              </button>
+              <span className="num font-bold" data-testid="split-page">
+                {page + 1} / {slips.length} 枚目
+              </span>
+              <button className="btn btn-sm" disabled={page >= slips.length - 1} onClick={() => setPage(page + 1)} aria-label="次の領収書を見る">
+                ▶
+              </button>
+            </div>
+          )}
+          {shown ? <SlipPreview slip={shown} /> : !loadError && <Spinner label="領収書を作っています…" />}
         </div>
       </div>
     </Modal>

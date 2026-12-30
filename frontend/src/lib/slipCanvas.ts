@@ -86,8 +86,31 @@ function base64(bytes: Uint8Array): string {
   return btoa(s);
 }
 
-/** 絵の伝票を、プリンターに渡す ePOS-Print XML（白黒の画像 1 枚 → 用紙を送ってカット）にする */
-export function slipCanvasEposXml(c: SlipCanvas, paperWidth: 80 | 58): string {
+/** エプソンのアプリに 1 回で渡せる大きさ（URL エンコードしたあとの文字数。アプリの上限 約 750KB より少し小さくする） */
+const MAX_PRINT_CHARS = 700_000;
+
+/**
+ * 絵の伝票（1 枚ずつカット）を、プリンターに渡す ePOS-Print XML にする。
+ * 枚数が多くてアプリの上限を超えるときは、何回かに分ける（戻り値の 1 つが 1 回分）。
+ */
+export function slipCanvasEposXmls(canvases: SlipCanvas[], paperWidth: 80 | 58): string[] {
+  const batches: string[][] = [];
+  let size = 0;
+  for (const c of canvases) {
+    const part = slipCanvasPart(c, paperWidth);
+    const n = encodeURIComponent(part).length;
+    if (batches.length === 0 || size + n > MAX_PRINT_CHARS) {
+      batches.push([]);
+      size = 0;
+    }
+    batches[batches.length - 1].push(part);
+    size += n;
+  }
+  return batches.map((parts) => `<epos-print xmlns="${EPOS_NS}">${parts.join("")}</epos-print>`);
+}
+
+/** 1 枚分（白黒の画像 → 用紙を送ってカット） */
+function slipCanvasPart(c: SlipCanvas, paperWidth: 80 | 58): string {
   const cv = rotatedForPrinter(c, paperWidth);
   const ctx = cv.getContext("2d");
   if (!ctx) throw new Error("canvas");
@@ -103,5 +126,5 @@ export function slipCanvasEposXml(c: SlipCanvas, paperWidth: 80 | 58): string {
       if (lum < BLACK_BELOW) raster[y * rowBytes + (x >> 3)] |= 0x80 >> (x & 7);
     }
   }
-  return `<epos-print xmlns="${EPOS_NS}"><image width="${width}" height="${height}" color="color_1" mode="mono">${base64(raster)}</image><feed line="3"/><cut type="feed"/></epos-print>`;
+  return `<image width="${width}" height="${height}" color="color_1" mode="mono">${base64(raster)}</image><feed line="3"/><cut type="feed"/>`;
 }

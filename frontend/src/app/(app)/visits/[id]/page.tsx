@@ -4,17 +4,19 @@ import { Tx, useTx } from "@/lib/terms";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { AfterCheckoutFeeButton } from "@/components/AfterCheckoutFee";
 import { useFloor } from "@/components/AppShell";
 import { CourseActionDialog, extendLabel } from "@/components/CourseActionDialog";
 import { GuestLeaveDialog } from "@/components/GuestLeaveDialog";
 import { CheckoutPrintButtons, VisitSlipsDialog } from "@/components/Printing";
-import { sortByShift, StaffButton, useShiftGuard } from "@/components/ShiftGuard";
+import { castsFirst, StaffButton, useShiftGuard } from "@/components/ShiftGuard";
 import { TagChip, TagPicker } from "@/components/TagPicker";
 import { useToast } from "@/components/Toast";
 import { ErrorBox, Modal, Spinner } from "@/components/ui";
 import { CANCEL_REASONS, DiscountModal, ProductDiscountModal, ReasonModal } from "@/components/VisitDialogs";
 import { api, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
+import { enabledFeeKinds, FEE_FIELD, FEE_LABELS, type FeeKind } from "@/lib/feeKinds";
 import { fmtTime, LINE_TYPE_LABELS, toInt, yen } from "@/lib/format";
 import { fmtElapsed, fmtRemainShort, noServiceChargeSetNames, undoLines } from "@/lib/pos";
 import type { CourseEntry, Employee, ExtendOption, OrderLine, StoreSettings, Table, Visit } from "@/lib/types";
@@ -22,21 +24,6 @@ import { useLoad } from "@/lib/useLoad";
 import { computeAlarm, syncServerClock, useNow } from "@/lib/useServerClock";
 
 type BatchResult = Visit & { created_line_ids: number[] };
-type FeeKind = "yobi" | "douhan" | "nomination" | "jounai" | "seat_move" | "catch";
-// 並びは設定画面「指名・同伴」と同じ（呼び・同伴・本指名・場内指名・席移動・キャッチ）。席移動・キャッチも名前を選んでその子に付ける
-const FEE_LABELS: Record<FeeKind, string> = { yobi: "呼び", douhan: "同伴", nomination: "本指名", jounai: "場内指名", seat_move: "席移動", catch: "キャッチ" };
-const FEE_FIELD = { yobi: "yobi_fee", douhan: "douhan_fee", nomination: "nomination_fee", jounai: "jounai_fee", seat_move: "seat_move_fee", catch: "catch_fee" } as const;
-/** 店舗設定で使わないことにした種類は出さない（店舗設定「呼び・同伴・指名」） */
-const FEE_ENABLED = {
-  yobi: "yobi_enabled",
-  douhan: "douhan_enabled",
-  nomination: "nomination_enabled",
-  jounai: "jounai_enabled",
-  seat_move: "seat_move_enabled",
-  catch: "catch_enabled",
-} as const;
-/** 初めは「使わない」の種類（設定で「使う」にしたときだけ出す）。ほかの種類は設定が読めるまでも出す */
-const OFF_BY_DEFAULT = new Set<FeeKind>(["seat_move", "catch"]);
 /** セットの時系列に出す明細（延長・無制限へ変更）。セット料金（course_set）は 1 人 1 行で「注文」に出し、取消 = セットカット */
 const TIMELINE_TYPES = new Set(["extension", "course_change"]);
 
@@ -85,10 +72,7 @@ export default function VisitDetailPage() {
     return () => window.removeEventListener("noxia:visit-changed", on);
   }, [reloadVisit]);
 
-  const casts = useMemo(() => {
-    const role = (e: Employee) => (e.this_store_role === "cast" ? 0 : e.this_store_role === "staff" ? 1 : 2);
-    return sortByShift(employees.data ?? []).sort((a, b) => role(a) - role(b));
-  }, [employees.data]);
+  const casts = useMemo(() => castsFirst(employees.data ?? []), [employees.data]);
   const { guard, element: shiftGuard } = useShiftGuard(() => employees.reload());
   const alarmMode = settings.data?.alarm_mode ?? "both";
 
@@ -157,6 +141,8 @@ export default function VisitDetailPage() {
                   <Link href={`/checkouts/${c.id}/handwrite`} className="btn btn-xl">
                     手書き用の金額を見る
                   </Link>
+                  {/* 付け忘れた呼び・同伴など（お客様の会計は変わらない。その営業日を締めるまで） */}
+                  <AfterCheckoutFeeButton checkoutId={c.id} onChanged={() => visitQ.reload(true)} />
                 </div>
               )}
             </div>
@@ -339,7 +325,7 @@ export default function VisitDetailPage() {
                         （{l.back_targets.map((t) => t.employee_name).join("・")}）
                       </span>
                     )}
-                    {l.checkout !== null && <span className="badge badge-accent ml-1">会計済</span>}
+                    {l.checkout !== null && <span className="badge badge-accent ml-1">{l.uncharged_fee != null ? "会計のあとに追加" : "会計済"}</span>}
                   </span>
                   {/* 注文した商品は注文した時刻を出す（明細を登録した時刻） */}
                   {l.line_type === "product" && (
@@ -348,7 +334,7 @@ export default function VisitDetailPage() {
                     </span>
                   )}
                   <span className="font-bold num" style={{ minWidth: 76, textAlign: "right" }}>
-                    {yen(l.amount)}
+                    {l.uncharged_fee != null ? "—" : yen(l.amount)}
                   </span>
                 </button>
                 {/* 注文した商品は、あとから単価そのものを値引きできる（バックも値引き後の金額で付け直す）。会計済みの明細は出さない */}
@@ -451,7 +437,7 @@ export default function VisitDetailPage() {
       {more && (
         <Modal title="その他の操作" onClose={() => setMore(false)}>
           <div className="grid grid-cols-2 gap-3">
-            {(Object.keys(FEE_LABELS) as FeeKind[]).filter((k) => (OFF_BY_DEFAULT.has(k) ? settings.data?.[FEE_ENABLED[k]] === true : settings.data?.[FEE_ENABLED[k]] !== false)).map((k) => (
+            {enabledFeeKinds(settings.data).map((k) => (
               <button key={k} className="btn btn-xl" onClick={() => { setMore(false); setFee(k); }}>
                 ＋ <Tx>{FEE_LABELS[k]}</Tx>
               </button>

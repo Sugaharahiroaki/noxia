@@ -64,6 +64,8 @@ export type SlipDetail = SlipRow & {
     amount: Money;
     status: "active" | "cancelled";
     cancel_reason: string;
+    /** 会計のあとに付けた呼び・同伴など（お客様に請求していない） */
+    after_checkout: boolean;
     checkout_number: number | null;
     checkout_public_id: string | null;
     paid: boolean;

@@ -191,6 +191,8 @@ class RyoshushoPrintView(APIView):
     """
     領収書（横型。収入印紙を貼る枠つき）。GET は宛名なしの下見（記録しない）、POST で発行（宛名・但し書きを入れる。発行の記録を残し、
     2 回目からは「再発行」と印字）。領収額 = 現金＋カード（未収は含めない）。取消済みの会計・領収額 0 円は出さない。
+    no_date: 日付を印字しない（手書き用に空ける）。split: 何枚に分けるか（人数で割るなど。1 = 分けない）。
+    応答の slips は 1 枚ごとの領収書（分けないときは 1 つ）、amounts はその金額、people は「人数で割る」の人数（在席）。
     """
 
     def get_permissions(self):
@@ -202,14 +204,23 @@ class RyoshushoPrintView(APIView):
         if documents.ryoshusho_amounts(checkout)["amount"] <= 0:
             raise ApiError("validation_error", "領収する金額がありません（全額が後日のお支払いです）。")
 
+    def _respond(self, request, cfg, checkout, *, addressee: str, proviso: str, reissue: bool, no_date: bool, split: int):
+        from apps.sales import services as sales_services
+
+        parts = documents.ryoshusho_parts(checkout, split)
+        slips = [documents.ryoshusho_slip(cfg, checkout, addressee=addressee, proviso=proviso, reissue=reissue, no_date=no_date, part=p) for p in parts]
+        return slip_response(cfg, slips[0], slips=[s.as_dict() for s in slips], amounts=[str(p["amount"]) for p in parts],
+                             people=sales_services.visit_present_count(checkout.visit), no_date=no_date,
+                             issued_before=reissue, proviso_default=cfg.ryoshusho_proviso)
+
     def get(self, request, checkout_id):
         checkout = _get_checkout(request, checkout_id)
         self._check(checkout)
         cfg = config_for(request.store)
-        issued = _ryoshusho_issued(request.store, checkout)
-        slip = documents.ryoshusho_slip(cfg, checkout, addressee=request.query_params.get("addressee", ""),
-                                        proviso=request.query_params.get("proviso", ""), reissue=issued)
-        return slip_response(cfg, slip, issued_before=issued, proviso_default=cfg.ryoshusho_proviso)
+        q = request.query_params
+        split = receipts.parse_split(q.get("split"), documents.ryoshusho_amounts(checkout)["amount"])
+        return self._respond(request, cfg, checkout, addressee=q.get("addressee", ""), proviso=q.get("proviso", ""),
+                             reissue=_ryoshusho_issued(request.store, checkout), no_date=q.get("no_date") == "1", split=split)
 
     @idempotent
     def post(self, request, checkout_id):
@@ -217,17 +228,19 @@ class RyoshushoPrintView(APIView):
         self._check(checkout)
         addressee = str(request.data.get("addressee") or "").strip()[:40]
         proviso = str(request.data.get("proviso") or "").strip()[:40]
+        no_date = request.data.get("no_date") is True
+        split = receipts.parse_split(request.data.get("split"), documents.ryoshusho_amounts(checkout)["amount"])
         cfg = config_for(request.store)
         # 発行の記録（売上・会計履歴の「発行済」に出る）。再発行かどうかも記録と同時に決める
         issue = receipts.record_issue(request.store, request.user, checkout.id, addressee=addressee,
-                                      proviso=proviso or cfg.ryoshusho_proviso, method=ReceiptIssueMethod.PRINTED)
+                                      proviso=proviso or cfg.ryoshusho_proviso, method=ReceiptIssueMethod.PRINTED,
+                                      split_count=split, date_blank=no_date)
         issued = issue.reissue
-        slip = documents.ryoshusho_slip(cfg, checkout, addressee=addressee, proviso=proviso, reissue=issued)
         audit(request, "print.ryoshusho", target=checkout, changes={
             "number": checkout.number, "addressee": addressee, "proviso": proviso or cfg.ryoshusho_proviso,
-            "amount": documents.ryoshusho_amounts(checkout)["amount"], "reissue": issued,
+            "amount": documents.ryoshusho_amounts(checkout)["amount"], "reissue": issued, "split_count": split, "date_blank": no_date,
         })
-        return slip_response(cfg, slip, issued_before=issued, proviso_default=cfg.ryoshusho_proviso)
+        return self._respond(request, cfg, checkout, addressee=addressee, proviso=proviso, reissue=issued, no_date=no_date, split=split)
 
 
 class ClosingPrintView(APIView):

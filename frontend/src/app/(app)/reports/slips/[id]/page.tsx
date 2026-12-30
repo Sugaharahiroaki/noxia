@@ -84,6 +84,7 @@ function Inner() {
                   <td>
                     {l.name}
                     {l.status === "cancelled" && <span className="badge badge-danger ml-1">取消{l.cancel_reason ? `: ${l.cancel_reason}` : ""}</span>}
+                    {l.after_checkout && <span className="badge ml-1">会計のあとに追加</span>}
                   </td>
                   <td>{l.cast.join("・") || "--"}</td>
                   <td className="r">{amt(l.unit_price)}</td>

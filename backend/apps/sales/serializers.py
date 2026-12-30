@@ -26,7 +26,7 @@ class OrderLineSerializer(serializers.ModelSerializer):
         model = OrderLine
         fields = ["id", "visit", "line_type", "line_type_label", "course_entry", "product", "name", "unit_price", "quantity", "amount",
                   "tax_rate", "tax_included", "extension_minutes", "category_kind", "status", "cancel_reason", "cancelled_by_name", "cancelled_at",
-                  "discount_reason", "unit_discount", "checkout", "note", "back_targets", "created_at"]
+                  "discount_reason", "unit_discount", "uncharged_fee", "checkout", "note", "back_targets", "created_at"]
 
     def get_cancelled_by_name(self, obj):
         return str(obj.cancelled_by) if obj.cancelled_by else ""
@@ -234,7 +234,8 @@ class ReceiptIssueSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ReceiptIssue
-        fields = ["id", "checkout", "method", "method_label", "amount", "addressee", "proviso", "reissue", "issued_at", "issued_by_name",
+        fields = ["id", "checkout", "method", "method_label", "amount", "addressee", "proviso", "reissue", "split_count", "date_blank",
+                  "issued_at", "issued_by_name",
                   "cancelled_at", "cancelled_by_name"]
 
     def get_issued_by_name(self, obj):

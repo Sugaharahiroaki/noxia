@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useFloor } from "@/components/AppShell";
+import { AfterCheckoutFeeButton } from "@/components/AfterCheckoutFee";
 import { CheckoutPrintButtons } from "@/components/Printing";
 import { openExternalApp } from "@/lib/printing";
 import { TerminalAttentionList, TerminalWaitDialog, rememberTerminal, rememberedTerminal } from "@/components/TerminalPay";
@@ -405,6 +406,8 @@ export default function CheckoutPage() {
             </button>
           )}
         </div>
+        {/* 会計してから付け忘れに気づいたとき（お客様の会計は変わらない） */}
+        <AfterCheckoutFeeButton checkoutId={result.id} className="btn btn-lg w-full" />
       </div>
     );
   }

@@ -267,6 +267,8 @@ export type OrderLine = {
   discount_reason: string;
   /** 商品の値引き: 1 つあたりの値引き額（unit_price・amount は値引き後。0 = 値引きなし。理由は discount_reason） */
   unit_discount: Money;
+  /** 会計のあとに付けた呼び・同伴など: お客様に請求していない料金（amount は 0）。null = ふつうの明細 */
+  uncharged_fee?: Money | null;
   checkout: number | null;
   note: string;
   back_targets: BackTarget[];
@@ -965,6 +967,12 @@ export type PrintResponse = {
   tiers?: EstimateTier[];
   issued_before?: boolean;
   proviso_default?: string;
+  /** 領収書: 1 枚ごとの伝票（分けないときは 1 つ）と、その金額 */
+  slips?: PrintSlip[];
+  amounts?: Money[];
+  /** 領収書: 「人数で割る」の人数（在席） */
+  people?: number;
+  no_date?: boolean;
 };
 
 // --- 経理（源泉所得税・freee） -------------------------------------------------

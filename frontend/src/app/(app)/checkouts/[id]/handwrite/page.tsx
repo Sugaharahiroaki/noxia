@@ -9,7 +9,7 @@ import { fmtId } from "@/components/ReportKit";
 import { fmtDate, fmtDateTime, fmtTime, toInt, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import type { Handwrite } from "@/lib/types";
-import { activeIssues, type ReceiptInfo, type ReceiptIssue } from "@/lib/types_receipt_issue";
+import { activeIssues, issueNote, issuedSheets, type ReceiptInfo, type ReceiptIssue } from "@/lib/types_receipt_issue";
 import { useLoad } from "@/lib/useLoad";
 
 type HandwriteData = Handwrite & ReceiptInfo;
@@ -32,7 +32,7 @@ export default function HandwritePage() {
           <>
             会計 {fmtId(d.checkout_public_id)} ・ 伝票 {fmtId(d.visit_public_id)} ・ {d.table_name} ・ 営業日 {fmtDate(d.business_date)} ・ 確定 {fmtDateTime(d.confirmed_at)}
             {d.status === "voided" && <span className="ml-2 badge badge-danger">この会計は取消済みです</span>}
-            {issued.length > 0 && <span className="ml-2 badge badge-ok">領収書 発行済（{issued.length}枚）</span>}
+            {issued.length > 0 && <span className="ml-2 badge badge-ok">領収書 発行済（{issuedSheets(d)}枚）</span>}
           </>
         }
         actions={
@@ -48,9 +48,10 @@ export default function HandwritePage() {
       />
       {lastIssued && (
         <div className="card-2" style={{ borderColor: "var(--color-warn)" }} data-testid="receipt-issued-banner">
-          <p className="font-semibold">この会計の領収書はお渡し済みです（{issued.length}枚）。</p>
+          <p className="font-semibold">この会計の領収書はお渡し済みです（{issuedSheets(d)}枚）。</p>
           <p className="text-sm num">
             最後に渡した記録: {fmtDateTime(lastIssued.issued_at)} ・ {lastIssued.method_label} ・ {yen(lastIssued.amount)}
+            {issueNote(lastIssued)}
             {lastIssued.addressee && ` ・ 宛名 ${lastIssued.addressee}`}
           </p>
           <p className="text-sm">もう一度渡すときは、領収書に「再発行」と書いてください。</p>

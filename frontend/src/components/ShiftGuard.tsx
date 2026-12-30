@@ -24,6 +24,12 @@ export function sortByShift(list: Employee[]): Employee[] {
   return [...list].sort((a, b) => rank(a) - rank(b));
 }
 
+/** 名前を選ぶ一覧の並び: キャスト → スタッフ → ほか。同じ役割の中は出勤中の人が先 */
+export function castsFirst(list: Employee[]): Employee[] {
+  const role = (e: Employee) => (e.this_store_role === "cast" ? 0 : e.this_store_role === "staff" ? 1 : 2);
+  return sortByShift(list).sort((a, b) => role(a) - role(b));
+}
+
 /** 名前ボタン（下に出勤状態を小さく出す。未出勤・退勤済みは少し暗く） */
 export function StaffButton({ e, selected, onClick, size = "xl" }: { e: Employee; selected: boolean; onClick: () => void; size?: "xl" | "md" }) {
   const on = isOnShift(e);

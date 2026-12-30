@@ -5,6 +5,7 @@ import { useState } from "react";
 import { DateRangeBar, useDateRange } from "@/components/DateRange";
 import { ConfirmDialog, Empty, ErrorBox, Field, Modal, PageHeader, SaveStatus, Spinner, Stat, type SaveState } from "@/components/ui";
 import { PinPad } from "@/components/PinPad";
+import { AfterCheckoutFeeButton } from "@/components/AfterCheckoutFee";
 import { CheckoutPrintButtons } from "@/components/Printing";
 import { api, ApiError, downloadFile, errorMessage, newIdempotencyKey } from "@/lib/api";
 import { fmtId } from "@/components/ReportKit";
@@ -12,7 +13,7 @@ import { fmtDate, fmtDateTime, fmtTime, LINE_TYPE_LABELS, todayJst, toInt, yen }
 import { useSession } from "@/lib/session";
 import { Tx } from "@/lib/terms";
 import type { Checkout, Receivable } from "@/lib/types";
-import { activeIssues, type ReceiptInfo, type ReceiptIssue } from "@/lib/types_receipt_issue";
+import { activeIssues, issueNote, issuedSheets, type ReceiptInfo, type ReceiptIssue } from "@/lib/types_receipt_issue";
 import { useLoad } from "@/lib/useLoad";
 
 /** 会計一覧の 1 行（会計＋領収書を渡した記録） */
@@ -239,10 +240,17 @@ export default function SalesPage() {
                       <span className="badge mr-1"><Tx>{LINE_TYPE_LABELS[l.line_type] ?? l.line_type}</Tx></span>
                       {l.name}
                       {Number(l.quantity) !== 1 && ` ×${Number(l.quantity)}`}
+                      {l.uncharged_fee != null && <span className="badge ml-1">会計のあとに追加</span>}
                     </span>
-                    <span>{yen(l.amount)}</span>
+                    <span>{l.uncharged_fee != null ? "—" : yen(l.amount)}</span>
                   </div>
                 ))}
+                {/* 付け忘れた呼び・同伴など（お客様の会計は変わらない。その営業日を締めるまで） */}
+                {detail.status === "confirmed" && can("floor.operate") && (
+                  <div className="pt-2">
+                    <AfterCheckoutFeeButton checkoutId={detail.id} className="btn" onChanged={() => hist.reload()} />
+                  </div>
+                )}
               </div>
             </div>
             <div className="space-y-1">
@@ -375,7 +383,7 @@ function DeleteCheckoutDialog({ checkout, onClose, onDeleted }: { checkout: Row;
   const [resetKey, setResetKey] = useState(0);
   const [mode, setMode] = useState<"refund" | "redo" | null>(null);
   const hasCard = checkout.payments.some((p) => p.method === "card" && p.status === "valid");
-  const issuedCount = activeIssues(checkout).length;
+  const issuedCount = issuedSheets(checkout);
   const code = err instanceof ApiError ? err.code : "";
   const locked = code === "void_pin_locked" || code === "void_pin_not_set";
 
@@ -543,7 +551,7 @@ function ReceiptCell({ c }: { c: Row }) {
     const last = active[active.length - 1];
     return (
       <div className="leading-tight">
-        <span className="badge badge-ok">発行済{active.length > 1 ? `（${active.length}枚）` : ""}</span>
+        <span className="badge badge-ok">発行済{issuedSheets(c) > 1 ? `（${issuedSheets(c)}枚）` : ""}</span>
         <div className="text-xs mt-1" style={{ color: "var(--color-muted)" }}>
           {issuedWhen(c, last)} {last.method_label}
         </div>
@@ -571,7 +579,7 @@ function ReceiptHistory({ checkout, canCancel, onCancel }: { checkout: Row; canC
       <div className="flex items-center gap-2 flex-wrap">
         <h3 className="font-bold">領収書</h3>
         {active.length > 0 ? (
-          <span className="badge badge-ok">発行済（{active.length}枚）</span>
+          <span className="badge badge-ok">発行済（{issuedSheets(checkout)}枚）</span>
         ) : target ? (
           <span className="badge">未発行</span>
         ) : (
@@ -595,6 +603,7 @@ function ReceiptHistory({ checkout, canCancel, onCancel }: { checkout: Row; canC
                 <div className="font-semibold" style={r.cancelled_at ? { textDecoration: "line-through" } : undefined}>
                   {fmtDateTime(r.issued_at)} ・ {r.method_label}
                   {r.reissue && "（再発行）"} ・ {yen(r.amount)}
+                  {issueNote(r)}
                 </div>
                 <div>
                   宛名 {r.addressee || "なし"}

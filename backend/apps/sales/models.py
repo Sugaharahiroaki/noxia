@@ -221,6 +221,9 @@ class OrderLine(TimestampedModel):
     # バック・サービス料・消費税は値引き後の金額で計算される。理由は discount_reason。0 = 値引きなし。
     # 伝票全体の値引きは、これまでどおり line_type=discount の明細（卓詳細の「値引き」）
     unit_discount = models.DecimalField("1 つあたりの値引き額（商品）", max_digits=12, decimal_places=2, default=Decimal("0"))
+    # 会計のあとに付けた呼び・同伴など（付け忘れ用）: そのときの料金（1 回分）。お客様の会計は変えないので unit_price・amount は 0 円。
+    # この額はお客様に請求していない印で、「料金の %」のバックの基準にだけ使う（backs.line_basis）。null = ふつうの明細
+    uncharged_fee = models.DecimalField("請求していない料金（会計のあとに追加）", max_digits=12, decimal_places=2, null=True, blank=True)
     checkout = models.ForeignKey("Checkout", null=True, blank=True, on_delete=models.SET_NULL, related_name="lines")
     note = models.CharField(max_length=200, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
@@ -401,6 +404,9 @@ class ReceiptIssue(TimestampedModel):
     addressee = models.CharField("宛名", max_length=60, blank=True)
     proviso = models.CharField("但し書き", max_length=40, blank=True)
     reissue = models.BooleanField("再発行", default=False)
+    # 1 回の発行で何枚に分けたか（人数で割るなど。amount は全部の合計）と、日付を空けて出したか（領収書の日付は手書き。発行した日時は issued_at）
+    split_count = models.PositiveSmallIntegerField("分けた枚数", default=1)
+    date_blank = models.BooleanField("日付なし", default=False)
     issued_at = models.DateTimeField()
     issued_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     cancelled_at = models.DateTimeField(null=True, blank=True)
