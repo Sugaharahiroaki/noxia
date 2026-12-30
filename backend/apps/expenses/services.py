@@ -1066,29 +1066,32 @@ def void_payable(p: Payable, user, *, reason: str) -> Payable:
     return p
 
 
+def payable_debit_lines(taxpayer, p: Payable) -> list[dict]:
+    """買掛金の発生の借方行（科目・税率ごと）。仕訳（build_hook）と月次の損益計算書（accounting.statement）で使う。"""
+    key = p.account.key if p.account_id else "misc_expense"
+    split = next((x.approved_account_lines for x in p.receipts.all() if x.status == ReceiptStatus.APPROVED and x.approved_account_lines), None)
+    if split and sum(D(x["amount"]) for x in split) == p.amount:
+        # 領収書を品目ごとに科目で分けて買掛金にしたもの
+        return journals.split_debit_lines(taxpayer, split, memo=p.description, counterparty=p.counterparty, total=p.amount, fallback_key=key,
+                                          fallback_tax=journals._purchase_tax(p.tax_rate))
+    lines = []
+    allocated = ZERO
+    for row in p.tax_breakdown or []:
+        amt = D(row.get("taxable_incl") or 0)
+        if amt > 0:
+            lines.append(journals._line("debit", key, amt, journals._purchase_tax(row.get("rate")), p.description, counterparty=p.counterparty))
+            allocated += amt
+    if p.amount - allocated:
+        lines.append(journals._line("debit", key, p.amount - allocated, journals._purchase_tax(p.tax_rate), p.description, counterparty=p.counterparty))
+    return lines
+
+
 def build_hook(taxpayer, start: date, end: date) -> int:
     """journals.build からの差し込み: 買掛金の発生と支払い（レジ現金以外）を仕訳にする。"""
     count = 0
     for p in Payable.objects.filter(taxpayer=taxpayer, invoice_date__gte=start, invoice_date__lte=end).select_related("account", "store").prefetch_related("receipts"):
-        key = p.account.key if p.account_id else "misc_expense"
         liab = _liability_key(p.account)
-        lines = []
-        split = next((x.approved_account_lines for x in p.receipts.all() if x.status == ReceiptStatus.APPROVED and x.approved_account_lines), None)
-        if split and sum(D(x["amount"]) for x in split) == p.amount:
-            # 領収書を品目ごとに科目で分けて買掛金にしたもの
-            lines = journals.split_debit_lines(taxpayer, split, memo=p.description, counterparty=p.counterparty, total=p.amount, fallback_key=key,
-                                               fallback_tax=journals._purchase_tax(p.tax_rate))
-        elif p.tax_breakdown:
-            allocated = ZERO
-            for row in p.tax_breakdown:
-                amt = D(row.get("taxable_incl") or 0)
-                if amt > 0:
-                    lines.append(journals._line("debit", key, amt, journals._purchase_tax(row.get("rate")), p.description, counterparty=p.counterparty))
-                    allocated += amt
-            if p.amount - allocated:
-                lines.append(journals._line("debit", key, p.amount - allocated, journals._purchase_tax(p.tax_rate), p.description, counterparty=p.counterparty))
-        else:
-            lines.append(journals._line("debit", key, p.amount, journals._purchase_tax(p.tax_rate), p.description, counterparty=p.counterparty))
+        lines = payable_debit_lines(taxpayer, p)
         lines.append(journals._line("credit", liab, p.amount, memo=f"{p.counterparty} 未払", counterparty=p.counterparty))
         journals.upsert(taxpayer, store=p.store, source_type="payable", source_id=p.id, issue_date=p.invoice_date,
                         description=f"{'買掛金' if liab == 'accounts_payable' else '未払金'} {p.counterparty} {p.description}".strip(), lines=lines, void=p.is_voided)
@@ -1107,7 +1110,7 @@ def build_hook(taxpayer, start: date, end: date) -> int:
     return count
 
 
-def _receipt_cash_lines(r: ExpenseReceipt, mv) -> list[dict]:
+def receipt_cash_lines(r: ExpenseReceipt, mv) -> list[dict]:
     """レジ現金で払った領収書の仕訳行: 借方は科目を税率ごとに分け、貸方は現金。"""
     key = r.account.key if r.account_id else "misc_expense"
     vendor = r.approved_vendor
@@ -1148,7 +1151,7 @@ def _build_receipt_cash_journals(taxpayer, start: date, end: date) -> int:
     for r in qs:
         mv = r.cash_movement
         journals.upsert(taxpayer, store=mv.store, source_type="receipt_cash", source_id=r.id, issue_date=mv.business_day.date,
-                        description=f"現金経費 {r.approved_vendor} {r.summary or r.memo}".strip(), lines=_receipt_cash_lines(r, mv),
+                        description=f"現金経費 {r.approved_vendor} {r.summary or r.memo}".strip(), lines=receipt_cash_lines(r, mv),
                         void=mv.is_voided or r.status != ReceiptStatus.APPROVED)
         built.add(str(r.id))
     for j in Journal.objects.filter(taxpayer=taxpayer, source_type="receipt_cash", is_void=False, issue_date__gte=start, issue_date__lte=end):

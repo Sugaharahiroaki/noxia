@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import views, views_books
+from . import views, views_books, views_statement
 
 urlpatterns = [
     # 帳簿基盤（勘定科目・年度・帳簿・手入力仕訳）
@@ -53,6 +53,9 @@ urlpatterns = [
     path("accounting/journals/build", views.JournalsBuildView.as_view()),
     path("accounting/journals.csv", views.JournalsCsvView.as_view()),
     path("accounting/pl", views.ProfitLossView.as_view()),
+    path("accounting/pl-statement", views_statement.StatementView.as_view()),
+    path("accounting/rents", views_statement.RentsView.as_view()),
+    path("accounting/rents/<int:rent_id>", views_statement.RentDetailView.as_view()),
     path("accounting/reconcile", views.ReconcileView.as_view()),
     path("accounting/account-mappings", views.AccountMappingsView.as_view()),
     path("accounting/freee", views.FreeeView.as_view()),

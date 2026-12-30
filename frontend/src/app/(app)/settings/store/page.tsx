@@ -10,6 +10,7 @@ import { AuditTab } from "@/components/settings/AuditLog";
 import { BacksTab } from "@/components/settings/BackRules";
 import { CashItemsCard, TermsCard } from "@/components/settings/CashItemsTerms";
 import { MASTER_SECTIONS, MasterEditor, type Ctx } from "@/components/settings/MasterEditor";
+import { RentPane } from "@/components/settings/RentPane";
 import { HUB_GROUPS, HUB_SECTIONS, SETTINGS_HREF, settingsHref, type HubSection } from "@/components/settings/sections";
 import {
   BackTimingCard,
@@ -238,6 +239,8 @@ function SectionBody({
           <VoidPinSection />
         </ScrollPane>
       );
+    case "rent":
+      return <RentPane onDirty={onDirty} />;
     case "fees":
       return <DesignationSettings variant="pane" title="呼び・同伴・指名（料金・バック）" />;
     case "unlimited":

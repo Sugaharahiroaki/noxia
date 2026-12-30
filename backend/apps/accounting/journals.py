@@ -674,23 +674,32 @@ def freee_csv_rows(taxpayer: TaxPayer, journals) -> list[list[str]]:
     return rows
 
 
-def reconcile(taxpayer: TaxPayer, start: date, end: date) -> dict:
-    """売上・現金・カード入金・源泉所得税・freee 連携の照合。"""
+def pos_sales_and_refunds(store_ids: list[int], start: date, end: date) -> tuple[Decimal, Decimal]:
+    """POS の売上と返金。仕訳と同じ考え方: 会計した日に売上、取り消した日に返金（ツケの会計の取消は取消日に売上を戻す）。"""
     from django.db.models import Sum
 
-    from apps.cash.models import BusinessDay
     from apps.sales.models import Checkout, Payment, Refund
 
-    from .models import WithholdingAdjustment
-
-    store_ids = list(StoreTaxProfile.objects.filter(taxpayer=taxpayer).values_list("store_id", flat=True))
-    # 仕訳と同じ考え方: 会計した日に売上、取り消した日に返金（ツケの会計の取消は取消日に売上を戻す）
-    pos_sales = Checkout.objects.filter(store_id__in=store_ids, business_date__gte=start, business_date__lte=end).aggregate(s=Sum("total"))["s"] or ZERO
+    sales = Checkout.objects.filter(store_id__in=store_ids, business_date__gte=start, business_date__lte=end).aggregate(s=Sum("total"))["s"] or ZERO
     refunds = Refund.objects.filter(store_id__in=store_ids, business_date__gte=start, business_date__lte=end).aggregate(s=Sum("amount"))["s"] or ZERO
     for p in Payment.objects.filter(store_id__in=store_ids, method="receivable", status="refunded", checkout__status="voided").select_related("checkout", "store__settings"):
         vd = business_date_for(p.checkout.voided_at, p.store.settings.business_day_switch_time, store_tz(p.store)) if p.checkout.voided_at else None
         if vd and start <= vd <= end:
             refunds += p.amount
+    return sales, refunds
+
+
+def reconcile(taxpayer: TaxPayer, start: date, end: date) -> dict:
+    """売上・現金・カード入金・源泉所得税・freee 連携の照合。"""
+    from django.db.models import Sum
+
+    from apps.cash.models import BusinessDay
+    from apps.sales.models import Payment, Refund
+
+    from .models import WithholdingAdjustment
+
+    store_ids = list(StoreTaxProfile.objects.filter(taxpayer=taxpayer).values_list("store_id", flat=True))
+    pos_sales, refunds = pos_sales_and_refunds(store_ids, start, end)
     journal_sales = ZERO
     js = list(journals_for(taxpayer, start, end).filter(is_void=False))
     for j in js:

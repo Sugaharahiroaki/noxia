@@ -60,6 +60,22 @@ class StoreTaxProfile(TimestampedModel):
     taxpayer = models.ForeignKey(TaxPayer, on_delete=models.PROTECT, related_name="store_profiles")
 
 
+class StoreRent(TimestampedModel):
+    """
+    店舗の家賃（月額・税込）。月次の損益計算書（statement.py）に日割りで入れるための設定で、仕訳は作らない。
+    from_month の月分から、次の行の月の前まで効く。家賃が変わっても過去の月の損益を書き換えないよう、変わった月から行を足す。
+    """
+
+    store = models.ForeignKey(Store, on_delete=models.CASCADE, related_name="rents")
+    from_month = models.DateField("何月分から（月の初日）")
+    amount = models.DecimalField("月額（税込）", max_digits=12, decimal_places=0)
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+
+    class Meta:
+        ordering = ["store_id", "-from_month"]
+        constraints = [models.UniqueConstraint(fields=["store", "from_month"], name="uniq_store_rent_month")]
+
+
 # --- 記帳代行・税理士等の権限 ------------------------------------------------------
 class AccountingRole(models.TextChoices):
     BOOKKEEPER = "bookkeeper", "記帳代行担当者"

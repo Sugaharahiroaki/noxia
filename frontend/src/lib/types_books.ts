@@ -153,3 +153,37 @@ export type JournalLineDetail = {
   employee: string;
   memo: string;
 };
+
+/** 月次の損益計算書（前日までの概算）の 1 行。kind: item＝項目、total＝粗利、subtotal＝経費の合計、result＝利益 */
+export type PlStatementRow = {
+  key: string;
+  label: string;
+  kind: "item" | "total" | "subtotal" | "result";
+  amount: Money;
+  /** 売上に対する割合（%）。売上が 0 なら null */
+  ratio: string | null;
+  note: string;
+  href: string;
+  subs: { label: string; amount: Money }[];
+  entries: { date: string; vendor: string; memo: string; amount: Money; store: string }[];
+};
+
+export type PlStatement = {
+  month: string;
+  from: string;
+  to: string;
+  /** 集計した最後の日（前日。終わった月は月末）。まだ 1 日分も無ければ null */
+  through: string | null;
+  days: number;
+  month_days: number;
+  store_id: number | null;
+  stores: { id: number; name: string }[];
+  rows: PlStatementRow[];
+  notes: { code: string; text: string; href: string }[];
+};
+
+export type StoreRents = {
+  current_month: string;
+  current_amount: Money | null;
+  rows: { id: number; from_month: string; amount: Money }[];
+};

@@ -30,6 +30,7 @@ export const HUB_SECTIONS: HubSection[] = [
   { key: "table-time", label: "卓の時間・アラート", sub: "合流・5分単位・お知らせ", group: "営業の決まり", keywords: "卓 時間 残り時間 合流 途中 開始時刻 5分 単位 切り上げ 切り捨て アラート アラーム 終了 10分前", tabletKeys: [STORE, POS] },
   { key: "pricing", label: "料金計算", sub: "サービス料・税・丸め・カード手数料", group: "営業の決まり", keywords: "サービス料 TAX 消費税 税率 内税 税込 端数 丸め 四捨五入 カード 手数料 刻み 1人 1組", tabletKeys: [STORE, POS] },
   { key: "void-pin", label: "会計の取消", sub: "暗証番号", group: "営業の決まり", keywords: "会計 取消 取り消し 暗証番号 PIN", tabletKeys: [STORE] },
+  { key: "rent", label: "家賃", sub: "月次損益に入れる月額", group: "営業の決まり", keywords: "家賃 賃料 地代 月額 損益 利益 固定費 経費", anyCaps: ["accounting.view"], tabletKeys: [] },
 
   { key: "tables", label: "テーブル", group: "メニュー・料金", keywords: "卓 テーブル 定員 区分 BOX カウンター 色", tabletKeys: [POS, STORE] },
   { key: "courses", label: "セット構成", sub: "料金・時間・延長・チャージ", group: "メニュー・料金", keywords: "セット コース 料金 時間 延長 チャージ 無制限 サービス料なし 税率", tabletKeys: [POS, PRICING] },

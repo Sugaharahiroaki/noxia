@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { ProfitLossStatement } from "@/components/ProfitLossStatement";
 import { Empty, ErrorBox, Field, Modal, PageHeader, Spinner, Stat } from "@/components/ui";
 import { useToast } from "@/components/Toast";
 import { api, downloadFile, newIdempotencyKey, uploadFile } from "@/lib/api";
@@ -29,8 +30,8 @@ export default function BooksPage() {
     <div className="space-y-4">
       <PageHeader
         title="月次損益・経費・証憑"
-        subtitle="POS の売上・レジ現金・日払い・経費から仕訳を作り、実際の記録に基づいて損益を集計します。売上や経費の削除・修正は取消と再登録で履歴を残します。"
-        actions={<input className="input" type="month" value={month} onChange={(e) => setMonth(e.target.value)} />}
+        subtitle="月次損益は、売上・仕入れ・人件費・家賃・経費から前日までの利益の概算を毎日出します。ほかのタブは帳簿（仕訳）と経費の記録です。"
+        actions={<input className="input" type="month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} />}
       />
       <div className="flex flex-wrap gap-2">
         {TABS.map((t) => (
@@ -39,7 +40,12 @@ export default function BooksPage() {
           </button>
         ))}
       </div>
-      {tab === "pl" && <ProfitLoss from={from} to={to} />}
+      {tab === "pl" && (
+        <>
+          <ProfitLossStatement month={month} onMonth={setMonth} />
+          <BooksProfitLoss from={from} to={to} />
+        </>
+      )}
       {tab === "reconcile" && <Reconcile from={from} to={to} />}
       {tab === "journals" && <Journals from={from} to={to} />}
       {tab === "expenses" && <Expenses from={from} to={to} />}
@@ -50,7 +56,7 @@ export default function BooksPage() {
   );
 }
 
-type PL = { income: { key: string; name: string; amount: string }[]; expense: { key: string; name: string; amount: string }[]; total_income: string; total_expense: string; profit: string; suspense_total: string; notice: string };
+type PL = { income: { key: string; name: string; amount: string }[]; cogs: { key: string; name: string; amount: string }[]; expense: { key: string; name: string; amount: string }[]; total_income: string; total_expense: string; profit: string; suspense_total: string; notice: string };
 
 function BuildButton({ from, to, onBuilt }: { from: string; to: string; onBuilt: () => void }) {
   const { can } = useSession();
@@ -84,6 +90,19 @@ function BuildButton({ from, to, onBuilt }: { from: string; to: string; onBuilt:
   );
 }
 
+/** 帳簿（仕訳）の損益。確定申告・決算に使う数字なので、毎日見る損益計算書とは分けて、開いたときだけ読む */
+function BooksProfitLoss({ from, to }: { from: string; to: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="space-y-3">
+      <button className="btn btn-sm" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+        帳簿（仕訳）の集計を{open ? "閉じる ▴" : "見る ▾"}
+      </button>
+      {open && <ProfitLoss from={from} to={to} />}
+    </div>
+  );
+}
+
 function ProfitLoss({ from, to }: { from: string; to: string }) {
   const q = useLoad<PL>(`/api/accounting/pl?from=${from}&to=${to}`);
   if (q.loading) return <Spinner />;
@@ -107,7 +126,7 @@ function ProfitLoss({ from, to }: { from: string; to: string }) {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {[
               { title: "収益", rows: d.income },
-              { title: "費用", rows: d.expense },
+              { title: "費用（仕入れを含む）", rows: [...d.cogs, ...d.expense] },
             ].map((g) => (
               <div key={g.title} className="card">
                 <h3 className="font-bold mb-2">{g.title}</h3>
