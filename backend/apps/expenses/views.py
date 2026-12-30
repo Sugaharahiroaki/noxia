@@ -55,6 +55,14 @@ def _require_approver(request, r: ExpenseReceipt, *, amount=None) -> None:
             raise ApiError("forbidden", f"店長が承認できるのは1件 {D(limit):,.0f}円 までです。オーナー・経理に回してください。", status=403)
 
 
+def _can_approve(request, r: ExpenseReceipt, *, amount=None) -> bool:
+    try:
+        _require_approver(request, r, amount=amount)
+    except ApiError:
+        return False
+    return True
+
+
 def _paginate(request, qs, serializer_cls):
     p = request.query_params
     total = qs.count()
@@ -151,6 +159,9 @@ class ReceiptDetailView(APIView):
             from . import duplicates
 
             data["cash_movement_candidates"] = duplicates.cash_movement_candidates(r)
+            if r.status in services.CLOSED_STATUSES:
+                # 却下・取消にしたあとで撮り直して登録していることがあるので、もう一度登録する前にいまの重複の候補を出す
+                data["duplicate_candidates"] = duplicates.find_candidates(r)
         return Response(data)
 
     @transaction.atomic
@@ -191,6 +202,24 @@ class ReceiptActionView(APIView):
             elif CAP_EXPENSES_SUBMIT not in access.caps or (not _is_approver(request) and r.submitted_by_id != request.user.id and access.role != "manager"):
                 raise ApiError("forbidden", "自分が登録した領収書だけ取り消せます。", status=403)
             r = services.void(r, request.user, reason=data.get("reason") or "")
+        elif action == "restore":
+            if CAP_EXPENSES_SUBMIT not in access.caps or (not _is_approver(request) and r.submitted_by_id != request.user.id and access.role != "manager"):
+                raise ApiError("forbidden", "自分が登録した領収書だけ、もう一度登録できます。", status=403)
+            amount = data.get("total_amount") or data.get("amount")
+            if data.get("account"):
+                # 科目を決めて送る＝承認と同じ
+                _require_approver(request, r, amount=amount)
+                if access.role == "manager" and data.get("store") and str(data["store"]) != str(request.store.id):
+                    raise ApiError("forbidden", "店長は自分の店舗としてだけ承認できます。", status=403)
+            r = services.restore(r, request.user, data, approver=_can_approve(request, r, amount=amount))
+        elif action == "delete":
+            _require_approver(request, r)
+            changes = {"status": r.status, "date": r.effective_date, "vendor": r.effective_vendor,
+                       "amount": str(r.effective_amount) if r.effective_amount is not None else None,
+                       "reject_reason": r.reject_reason, "file": r.evidence.original_name, "sha256": r.evidence.sha256}
+            purged = services.delete_receipt(r, request.user)
+            audit(request, "expenses.receipt.delete", target_type="ExpenseReceipt", target_id=str(receipt_id), changes={**changes, "photo_deleted": purged})
+            return Response({"id": receipt_id, "deleted": True, "photo_deleted": purged})
         elif action == "approve":
             _require_approver(request, r, amount=data.get("amount"))
             if access.role == "manager" and data.get("store") and str(data["store"]) != str(request.store.id):

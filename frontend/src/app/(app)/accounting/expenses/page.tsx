@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * 経費・領収書管理（PC）: 確認待ちの承認・差戻し・却下、承認後の訂正、重複候補、レジ出金との突合、買掛金。
+ * 経費・領収書管理（PC）: 確認待ちの承認・差戻し・却下、承認後の訂正、却下・取消からの再登録と削除、重複候補、レジ出金との突合、買掛金。
  * 左に原本、右に確定する内容。一括承認は警告の無いものだけ。
  */
 import { useEffect, useMemo, useState } from "react";
@@ -18,8 +18,8 @@ import { fmtDate, fmtDateTime, yen } from "@/lib/format";
 import { useSession } from "@/lib/session";
 import type { Account, AccountsResponse } from "@/lib/types_books";
 import {
-  DUPLICATE_REASON_LABELS, PAYMENT_METHODS, STATUS_BADGE, TAX_CATEGORY_LABELS, statusLabel, taxBreakdownText, type AiSettings, type Payable, type PendingCounts,
-  type AccountLine, type ReceiptEvent, type ReceiptFull, type ReceiptList, type RegisterCheckRange, type TaxBreakdownRow,
+  DELETE_CONFIRM, DUPLICATE_REASON_LABELS, PAYMENT_METHODS, STATUS_BADGE, TAX_CATEGORY_LABELS, restoredMessage, statusLabel, taxBreakdownText, type AiSettings,
+  type Payable, type PendingCounts, type AccountLine, type DuplicateCandidate, type ReceiptEvent, type ReceiptFull, type ReceiptList, type RegisterCheckRange, type TaxBreakdownRow,
 } from "@/lib/types_expenses";
 import { useLoad } from "@/lib/useLoad";
 
@@ -71,6 +71,7 @@ function ReceiptsTab({ tab, onChanged }: { tab: TabKey; onChanged: () => void })
   const accounts = useLoad<AccountsResponse>("/api/accounting/accounts?active=1");
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkErr, setBulkErr] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
     setSelected(new Set());
@@ -104,8 +105,54 @@ function ReceiptsTab({ tab, onChanged }: { tab: TabKey; onChanged: () => void })
     onChanged();
   }
 
+  const deleteTargets = rows.filter((r) => selected.has(r.id) && r.can_restore);
+
+  async function bulkDelete() {
+    setBulkBusy(true);
+    setBulkErr(null);
+    let ok = 0;
+    const errors: string[] = [];
+    for (const r of deleteTargets) {
+      try {
+        await api(`/api/expenses/receipts/${r.id}/delete`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: {} });
+        ok += 1;
+      } catch (e) {
+        errors.push(`#${r.id}: ${errorMessage(e)}`);
+      }
+    }
+    setBulkBusy(false);
+    setConfirmDelete(false);
+    toast.show({ message: `${ok} 件を削除しました${errors.length ? `（${errors.length} 件は削除できませんでした）` : ""}`, tone: errors.length ? "info" : "ok" });
+    if (errors.length) setBulkErr(errors.join(" / "));
+    setSelected(new Set());
+    setActive(null);
+    await q.reload();
+    onChanged();
+  }
+
   return (
     <div className="space-y-3">
+      {canApprove && tab === "rejected" && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button className="btn btn-sm btn-danger" disabled={bulkBusy || deleteTargets.length === 0} onClick={() => setConfirmDelete(true)}>
+            選んだ {deleteTargets.length} 件を削除する
+          </button>
+          <span className="text-sm" style={{ color: "var(--color-muted)" }}>
+            登録したいものは、選んで金額・日付などを入れると、撮り直さずにもう一度登録できます。
+          </span>
+        </div>
+      )}
+      {confirmDelete && (
+        <ConfirmDialog
+          title={`選んだ ${deleteTargets.length} 件を削除しますか`}
+          message={DELETE_CONFIRM}
+          confirmLabel="削除する"
+          danger
+          busy={bulkBusy}
+          onCancel={() => setConfirmDelete(false)}
+          onConfirm={bulkDelete}
+        />
+      )}
       {canApprove && tab === "pending" && (
         <div className="flex flex-wrap items-center gap-2">
           <button className="btn btn-sm btn-ok" disabled={bulkBusy || bulkTargets.length === 0} onClick={bulkApprove}>
@@ -162,7 +209,7 @@ function ReceiptsTab({ tab, onChanged }: { tab: TabKey; onChanged: () => void })
             ]}
             rows={rows}
             rowKey={(r) => r.id}
-            selectable={canApprove && tab === "pending"}
+            selectable={canApprove && (tab === "pending" || tab === "rejected")}
             selected={selected}
             onSelectedChange={setSelected}
             onRowClick={(r) => setActive(r.id)}
@@ -205,7 +252,7 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
   const [form, setForm] = useState<{ date: string; vendor: string; amount: string; account: string; tax_category: string; store: string; payment_method: string; note: string; override: string; cash_movement_id: string; closed_day_mode: string; bd8: string; bd10: string; bdTouched: boolean; bdOrig: TaxBreakdownRow[]; lines: AccountLine[] } | null>(null);
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
-  const [dialog, setDialog] = useState<"return" | "reject" | "correct" | "void" | null>(null);
+  const [dialog, setDialog] = useState<"return" | "reject" | "correct" | "void" | "delete" | null>(null);
   const [reason, setReason] = useState("");
   const expenseAccounts = useMemo(() => accounts.filter((a) => (a.category === "expense" || a.category === "cogs") && a.is_active), [accounts]);
 
@@ -242,7 +289,11 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
   if (!r || !form) return null;
   const canApprove = can("expenses.approve");
   const pending = r.status === "pending";
-  const editable = pending || dialog === "correct";
+  // 却下・取消: ここで直して、もう一度登録できる（撮り直さない）
+  const closed = r.can_restore && canApprove;
+  const editable = pending || closed || dialog === "correct";
+  // 重複の候補。登録・承認で断られたときは、サーバーがいま見つけた候補を出す
+  const duplicates = (err instanceof ApiError && err.code === "duplicate_suspected" ? (err.details as { candidates?: DuplicateCandidate[] } | undefined)?.candidates : undefined) ?? r.duplicate_candidates;
   // 税率ごとの内訳（ここで直していれば直した値、直していなければ読み取った内訳）。科目を分けるときはこれに合わせる
   const breakdownRows = (): TaxBreakdownRow[] =>
     form.bdTouched
@@ -254,16 +305,35 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
   const split = form.lines.length > 0;
   const lineProblems = accountLinesProblems(form.lines, form.amount, breakdownRows());
 
-  async function act(action: "approve" | "return" | "reject" | "correct" | "void", body: Record<string, unknown>) {
+  async function remove() {
     if (!r) return;
     setBusy(true);
     setErr(null);
     try {
-      await api(`/api/expenses/receipts/${r.id}/${action}`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { ...body, version: r.version } });
-      toast.show({ message: { approve: "承認しました（帳簿に入ります）", return: "差し戻しました", reject: "却下しました", correct: "訂正しました", void: "取り消しました（帳簿からも外しました）" }[action] });
+      await api(`/api/expenses/receipts/${r.id}/delete`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: {} });
+      toast.show({ message: "削除しました" });
+      onClose();
+      await onChanged();
+    } catch (e) {
+      setErr(e);
+      setDialog(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function act(action: "approve" | "return" | "reject" | "correct" | "void" | "restore", body: Record<string, unknown>) {
+    if (!r) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const res = await api<ReceiptFull>(`/api/expenses/receipts/${r.id}/${action}`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { ...body, version: r.version } });
+      toast.show({ message: { approve: "承認しました（帳簿に入ります）", return: "差し戻しました", reject: "却下しました", correct: "訂正しました", void: "取り消しました（帳簿からも外しました）", restore: restoredMessage(res) }[action] });
       setDialog(null);
       setReason("");
       await q.reload();
+      // 登録し直したあとは、決まった科目・金額で表示し直す
+      if (action === "restore") setForm(null);
       await onChanged();
     } catch (e) {
       setErr(e);
@@ -308,11 +378,11 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
         {r.store_name} ・ 登録 {r.submitted_by_name} {fmtDateTime(r.submitted_at ?? r.created_at)} ・ 読取: {r.ocr.status_label}
         {r.ocr.model ? `（${r.ocr.model}）` : ""}
       </div>
-      <ErrorBox error={err} />
+      {!closed && <ErrorBox error={err} />}
       {err instanceof ApiError && err.details && err.code !== "duplicate_suspected" ? <FieldErrors details={err.details} /> : null}
       {err instanceof ApiError && (err.code === "business_day_closed" || err.code === "business_day_missing") && (
         <p className="badge badge-warn" style={{ whiteSpace: "normal" }}>
-          「レジ以外の手許現金払い」として登録する設定にしました。もう一度「承認」を押すと経費として登録します。レジの出金として入れたい場合は、開店・日締め画面でその営業日を再開してください。
+          「レジ以外の手許現金払い」として登録する設定にしました。もう一度「{closed ? "もう一度登録する" : "承認"}」を押すと経費として登録します。レジの出金として入れたい場合は、開店・日締め画面でその営業日を再開してください。
         </p>
       )}
       <div className="grid lg:grid-cols-2 gap-3">
@@ -328,22 +398,28 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
               AI の仕分けのままでは帳簿に入れられませんでした: {r.auto_note}
             </p>
           )}
+          {r.can_restore && (
+            <div className="card-2" data-testid="receipt-closed">
+              <div className="font-bold">{r.status === "rejected" ? `却下した領収書です${r.reject_reason ? `（理由: ${r.reject_reason}）` : ""}` : "取り消した領収書です"}</div>
+              {canApprove && <p className="text-sm">登録するときは、金額・日付・支払方法を確かめて、下の「もう一度登録する」を押してください。</p>}
+            </div>
+          )}
           {r.ocr.missing_fields.length > 0 && <p className="badge">読めなかった項目: {r.ocr.missing_fields.join("・")}</p>}
           {r.quality_flags.includes("low_resolution") && <p className="badge badge-warn">画像が小さめです（紙の原本も保管してください）</p>}
-          {r.duplicate_candidates.length > 0 && (
+          {duplicates.length > 0 && (
             <div className="card-2" style={{ borderColor: "var(--color-danger)" }}>
               <div className="font-bold" style={{ color: "var(--color-danger)" }}>
                 同じ領収書の可能性があります
               </div>
               <ul className="text-sm">
-                {r.duplicate_candidates.map((c) => (
+                {duplicates.map((c) => (
                   <li key={c.receipt_id}>
                     #{c.receipt_id}（{c.date ? fmtDate(c.date) : "日付なし"} {c.vendor} {c.amount ? yen(c.amount) : ""}・{c.status}）: {c.reasons.map((x) => DUPLICATE_REASON_LABELS[x] ?? x).join("、")}
                   </li>
                 ))}
               </ul>
-              {pending && canApprove && (
-                <Field label="別の取引として承認する理由（必須）" hint="同じなら「却下」してください">
+              {(pending || closed) && canApprove && (
+                <Field label="別の取引として承認する理由（必須）" hint={closed ? "同じなら、もう登録済みです。登録しないでください" : "同じなら「却下」してください"}>
                   <input className="input" value={form.override} onChange={(e) => setForm({ ...form, override: e.target.value })} />
                 </Field>
               )}
@@ -351,21 +427,21 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
           )}
           <div className="grid grid-cols-2 gap-2">
             <Field label="日付">
-              <input type="date" className="input" value={form.date} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, date: e.target.value })} />
+              <input type="date" className="input" value={form.date} disabled={!editable} onChange={(e) => setForm({ ...form, date: e.target.value })} />
             </Field>
             <Field label="金額（税込）">
-              <input className="input num" inputMode="numeric" value={form.amount} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, amount: e.target.value.replace(/[^\d]/g, "") })} />
+              <input className="input num" inputMode="numeric" value={form.amount} disabled={!editable} onChange={(e) => setForm({ ...form, amount: e.target.value.replace(/[^\d]/g, "") })} />
             </Field>
           </div>
           <Field label="支払先">
-            <input className="input" value={form.vendor} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, vendor: e.target.value })} />
+            <input className="input" value={form.vendor} disabled={!editable} onChange={(e) => setForm({ ...form, vendor: e.target.value })} />
           </Field>
           <div className="grid grid-cols-2 gap-2">
             <Field label="8%（軽減）の対象額・税込">
-              <input className="input num" inputMode="numeric" value={form.bd8} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, bd8: e.target.value.replace(/[^\d]/g, ""), bdTouched: true })} />
+              <input className="input num" inputMode="numeric" value={form.bd8} disabled={!editable} onChange={(e) => setForm({ ...form, bd8: e.target.value.replace(/[^\d]/g, ""), bdTouched: true })} />
             </Field>
             <Field label="10% の対象額・税込">
-              <input className="input num" inputMode="numeric" value={form.bd10} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, bd10: e.target.value.replace(/[^\d]/g, ""), bdTouched: true })} />
+              <input className="input num" inputMode="numeric" value={form.bd10} disabled={!editable} onChange={(e) => setForm({ ...form, bd10: e.target.value.replace(/[^\d]/g, ""), bdTouched: true })} />
             </Field>
           </div>
           <div className="text-sm" style={{ color: "var(--color-muted)" }}>
@@ -392,7 +468,7 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
                 <select
                   className="input"
                   value={form.account}
-                  disabled={!pending && dialog !== "correct"}
+                  disabled={!editable}
                   onChange={(e) => {
                     const acc = expenseAccounts.find((a) => a.key === e.target.value);
                     setForm({ ...form, account: e.target.value, tax_category: acc?.default_tax ?? form.tax_category });
@@ -418,7 +494,7 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
               <div />
             ) : (
               <Field label="税区分">
-                <select className="input" value={form.tax_category} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, tax_category: e.target.value })}>
+                <select className="input" value={form.tax_category} disabled={!editable} onChange={(e) => setForm({ ...form, tax_category: e.target.value })}>
                   {Object.entries(TAX_CATEGORY_LABELS).map(([k, v]) => (
                     <option key={k} value={k}>
                       {v}
@@ -428,7 +504,7 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
               </Field>
             )}
             <Field label="支払方法">
-              <select className="input" value={form.payment_method} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, payment_method: e.target.value, closed_day_mode: "" })}>
+              <select className="input" value={form.payment_method} disabled={!editable} onChange={(e) => setForm({ ...form, payment_method: e.target.value, closed_day_mode: "" })}>
                 <option value="">選んでください</option>
                 {PAYMENT_METHODS.filter((m) => m.key !== "other").map((m) => (
                   <option key={m.key} value={m.key}>
@@ -438,7 +514,7 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
               </select>
             </Field>
           </div>
-          {form.payment_method === "store_cash" && pending && (r.cash_movement_candidates?.length ?? 0) > 0 && (
+          {form.payment_method === "store_cash" && (pending || closed) && (r.cash_movement_candidates?.length ?? 0) > 0 && (
             <Field label="このレジ出金の領収書ですか？（結び付けると新しい出金は作りません）">
               <select className="input" value={form.cash_movement_id} onChange={(e) => setForm({ ...form, cash_movement_id: e.target.value })}>
                 <option value="">新しくレジ出金を作る</option>
@@ -452,7 +528,7 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
           )}
           {form.closed_day_mode === "office_cash" && <p className="badge badge-warn">レジ以外の手許現金払いの経費として登録します</p>}
           <Field label="承認メモ（任意）">
-            <input className="input" value={form.note} disabled={!pending && dialog !== "correct"} onChange={(e) => setForm({ ...form, note: e.target.value })} />
+            <input className="input" value={form.note} disabled={!editable} onChange={(e) => setForm({ ...form, note: e.target.value })} />
           </Field>
           {r.status === "approved" && (
             <div className="card-2 text-sm">
@@ -472,6 +548,31 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
               <button className="btn btn-lg btn-danger" disabled={busy} onClick={() => setDialog("reject")}>
                 却下
               </button>
+            </div>
+          )}
+          {closed && (
+            <div className="space-y-2 pt-2">
+              {!split && !form.account && (
+                <p className="text-sm" style={{ color: "var(--color-muted)" }}>
+                  勘定科目を選ばずに登録すると、AI が写真を読み直して科目を決めます（入れた金額・日付はそのまま使います）。
+                </p>
+              )}
+              {/* 断られた理由は、押したボタンのすぐ上に出す（画面の上に出すと、縦に長くて見えない） */}
+              <div data-testid="restore-error">
+                <ErrorBox error={err} />
+              </div>
+              <div className="grid grid-cols-[2fr_1fr] gap-2">
+                <button
+                  className="btn btn-lg btn-ok"
+                  disabled={busy || (split && lineProblems.length > 0) || !form.payment_method || !form.amount || !form.date}
+                  onClick={() => act("restore", approveBody())}
+                >
+                  もう一度登録する
+                </button>
+                <button className="btn btn-lg btn-danger" disabled={busy} onClick={() => setDialog("delete")}>
+                  削除する
+                </button>
+              </div>
             </div>
           )}
           {canApprove && r.status === "returned" && (
@@ -521,6 +622,9 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
           </details>
         </div>
       </div>
+      {dialog === "delete" && (
+        <ConfirmDialog title="この領収書を削除しますか" message={DELETE_CONFIRM} confirmLabel="削除する" danger busy={busy} onCancel={() => setDialog(null)} onConfirm={remove} />
+      )}
       {(dialog === "return" || dialog === "reject" || dialog === "void") && (
         <Modal
           title={dialog === "return" ? "差し戻す理由" : dialog === "void" ? "取り消す理由" : "却下する理由"}

@@ -32,6 +32,7 @@ class ExpenseReceiptStaffSerializer(serializers.ModelSerializer):
     ocr = serializers.SerializerMethodField()
     can_edit = serializers.SerializerMethodField()
     can_void = serializers.SerializerMethodField()
+    can_restore = serializers.SerializerMethodField()
     has_duplicate_warning = serializers.SerializerMethodField()
     submitted_by_name = serializers.SerializerMethodField()
     register_cash = serializers.SerializerMethodField()
@@ -43,7 +44,7 @@ class ExpenseReceiptStaffSerializer(serializers.ModelSerializer):
         fields = ["id", "status", "status_label", "payment_method", "payment_method_label", "store", "store_name", "file_name", "content_type", "quality_flags",
                   "receipt_date", "vendor", "total_amount", "tax_breakdown", "invoice_number", "summary", "memo", "ocr", "return_reason", "reject_reason",
                   "submitted_at", "submitted_by_name", "reviewed_at", "version", "can_edit", "has_duplicate_warning", "created_at", "auto_approved", "can_void",
-                  "register_cash", "check_note", "register_wait"]
+                  "register_cash", "check_note", "register_wait", "can_restore"]
 
     def get_register_wait(self, r):
         """店舗現金で登録済みだが、レジが開いていないのでまだ引いていない（次に開店したときに引いて帳簿に入れる）。"""
@@ -74,6 +75,10 @@ class ExpenseReceiptStaffSerializer(serializers.ModelSerializer):
     def get_can_void(self, r):
         """登録した人が自分で取り消せるか（確認待ちまで。AI の仕分けでそのまま帳簿に入ったものは、承認した人がいないので取り消せる）。"""
         return r.status in ("draft", "pending", "returned", "ocr_running") or (r.status == "approved" and r.auto_approved)
+
+    def get_can_restore(self, r):
+        """却下・取消から、金額・日付を入れ直してもう一度登録できるか。"""
+        return r.status in ("rejected", "voided")
 
     def get_has_duplicate_warning(self, r):
         return bool(r.duplicate_candidates)

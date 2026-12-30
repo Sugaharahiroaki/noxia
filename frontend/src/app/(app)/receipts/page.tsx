@@ -58,6 +58,11 @@ export default function ReceiptsPage() {
         <ReceiptCsvExport onExported={() => q.reload()} />
       </div>
       <Tabs tabs={tabs} value={tab} onChange={setTab} />
+      {tab === "rejected,voided" && can("expenses.submit") && (
+        <p className="mb-3 text-sm" style={{ color: "var(--color-muted)" }}>
+          開いて金額・日付を入れると、撮り直さずにもう一度登録できます。{can("expenses.approve") ? "要らないものは開いて削除できます（PC の「経費・領収書管理」ではまとめて削除できます）。" : ""}
+        </p>
+      )}
       {q.loading && <Spinner />}
       <ErrorBox error={q.error} onRetry={() => q.reload(false)} />
       {q.data && q.data.items.length === 0 && <Empty>この状態のレシートはありません。</Empty>}

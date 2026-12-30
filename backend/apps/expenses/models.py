@@ -181,6 +181,10 @@ class ExpenseReceipt(TimestampedModel):
     reject_reason = models.CharField(max_length=200, blank=True)
     corrected_from = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="corrections")
     version = models.PositiveIntegerField(default=1)
+    # 却下・取消の一覧から消した印。帳簿に一度入れてから取り消したものだけ（写真と取消の記録を税務のために残す）。
+    # 一度も帳簿に入れていないものは行ごと消すので、この印は付かない（services.delete_receipt）
+    deleted_at = models.DateTimeField("一覧から消した日時", null=True, blank=True)
+    deleted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
 
     class Meta:
         ordering = ["-created_at", "-id"]
@@ -212,7 +216,7 @@ class ExpenseReceiptEvent(models.Model):
     """承認・差戻しなどの履歴（追記のみ）。"""
 
     receipt = models.ForeignKey(ExpenseReceipt, on_delete=models.CASCADE, related_name="events")
-    action = models.CharField(max_length=20)  # submit / ocr_done / ocr_failed / ocr_skipped / edit / approve / auto_approve / auto_skip / return / resubmit / reject / void / correct
+    action = models.CharField(max_length=20)  # submit / ocr_done / ocr_failed / ocr_skipped / edit / approve / auto_approve / auto_skip / return / resubmit / reject / void / correct / restore / delete
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
     at = models.DateTimeField(auto_now_add=True)
     before = models.JSONField(default=dict, blank=True)

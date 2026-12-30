@@ -39,6 +39,8 @@ NO_BREAKDOWN_RATE = {"purchase_8": "8", "non_taxable": "0", "out_of_scope": "0"}
 AI_EXCLUDED_ACCOUNT_KEYS = {"opening_inventory", "closing_inventory", "salary", "cast_fee", "depreciation", "bad_debt", "cash_shortage", "opening_cost_amort",
                             "card_fee", "interest"}
 APPROVABLE_STATUSES = (ReceiptStatus.PENDING,)
+# 帳簿に入れないと決めた状態。もう一度登録する（restore）・一覧から消す（delete_receipt）ができる
+CLOSED_STATUSES = (ReceiptStatus.REJECTED, ReceiptStatus.VOIDED)
 EXPENSE_PAID_FROM = {"owner_personal": "owner_personal", "bank": "bank", "card": "card"}
 # AI が科目を決められなかったレシートを入れる科目（お店で使う消耗品として。あとから PC の「経費・領収書管理」で直せる）
 FALLBACK_ACCOUNT = "supplies"
@@ -602,9 +604,11 @@ def auto_confirm_enabled(company) -> bool:
 def _auto_plan(r: ExpenseReceipt) -> tuple[dict | None, str]:
     """AI の仕分けのまま確定するときの承認データ。決められないときは (None, 理由)。"""
     conf = r.ocr_confidence or {}
-    if not conf.get("is_receipt", True):
+    # 却下・取消から、承認できる人が金額・日付を確かめて登録し直したものは、AI の「領収書ではない」「複数枚」では止めない
+    checked = _checked_by_approver(r)
+    if not checked and not conf.get("is_receipt", True):
         return None, "領収書・レシートではない可能性があります。"
-    if int(conf.get("receipt_count") or 1) > 1:
+    if not checked and int(conf.get("receipt_count") or 1) > 1:
         return None, "1 枚の写真に複数の領収書が写っています。"
     if r.payment_method == ReceiptPaymentMethod.OTHER:
         return None, "支払方法が「その他」のため、どこから払ったかを決めてください。"
@@ -615,12 +619,19 @@ def _auto_plan(r: ExpenseReceipt) -> tuple[dict | None, str]:
         return None, "この店舗の事業者が未設定です。"
     accounts = {k: a for k, a in books.ensure_accounts(tp).items() if a.is_active and a.category in ("expense", "cogs")}
     breakdown = list(r.tax_breakdown or [])
+    data: dict = {}
+    if checked:
+        breakdown = data["tax_breakdown"] = _fit_breakdown(breakdown, r.total_amount)
     if breakdown and sum(D(x.get("taxable_incl") or 0) for x in breakdown) != r.total_amount:
         return None, "税率ごとの内訳の合計が金額と合いません。"
-    data: dict = {}
-    # 品目ごとに科目を分ける（科目が 1 つなら空）。代表の科目は金額のいちばん大きい行
-    lines = account_lines.normalize(r.ocr_account_lines, total=r.total_amount, breakdown=breakdown, account_keys=set(accounts))
-    key = account_lines.primary_account(lines) or r.ocr_suggested_account_key
+    if r.account_id:
+        # 前に帳簿に入れていて、取消から登録し直したもの: 前に決めた科目のまま
+        lines = account_lines.normalize(r.approved_account_lines, total=r.total_amount, breakdown=breakdown, account_keys=set(accounts))
+        key = account_lines.primary_account(lines) or r.account.key
+    else:
+        # 品目ごとに科目を分ける（科目が 1 つなら空）。代表の科目は金額のいちばん大きい行
+        lines = account_lines.normalize(r.ocr_account_lines, total=r.total_amount, breakdown=breakdown, account_keys=set(accounts))
+        key = account_lines.primary_account(lines) or r.ocr_suggested_account_key
     if key not in accounts:
         # AI が科目を決められなかった・使えない科目を選んだ: お店で使う消耗品として入れる（あとから PC で直せる）
         key = FALLBACK_ACCOUNT if FALLBACK_ACCOUNT in accounts else "misc_expense"
@@ -666,7 +677,10 @@ def auto_confirm(r: ExpenseReceipt) -> ExpenseReceipt:
     AI が決めた勘定科目・税率のまま帳簿に入れる（会社設定 ai_auto_confirm）。
     登録済み・AI 読取済みの「確認待ち」だけが対象。重複の疑い・締め済みなどで入れられないものは確認待ちのまま理由（auto_note）を残し、人が承認する。
     """
-    if r.status != ReceiptStatus.PENDING or not r.submitted_at or r.ocr_status != OcrStatus.DONE or not auto_confirm_enabled(r.company):
+    if r.status != ReceiptStatus.PENDING or not r.submitted_at or not auto_confirm_enabled(r.company):
+        return r
+    # AI が読んでいないものは確認待ち。ただし、前に帳簿に入れたときの科目がわかっている（取消から承認できる人が登録し直した）ものは、その科目で入れる
+    if r.ocr_status != OcrStatus.DONE and not (r.account_id and _checked_by_approver(r)):
         return r
     data, reason = _auto_plan(r)
     if data is not None:
@@ -915,6 +929,120 @@ def reject(r: ExpenseReceipt, user, *, reason: str, version=None) -> ExpenseRece
     r.save()
     event(r, "reject", user, reason=reason)
     return r
+
+
+# --- 却下・取消のあと: もう一度登録する／一覧から消す --------------------------------------------
+def _fit_breakdown(breakdown: list[dict], total) -> list[dict]:
+    """人が金額を直したとき、税率が 1 つだけの内訳はその金額に合わせる（税率はそのまま）。税率が 2 つ以上なら分け方を決められないので変えない。"""
+    rows = list(breakdown or [])
+    if len(rows) != 1 or total is None or D(rows[0].get("taxable_incl") or 0) == total:
+        return rows
+    return [{**rows[0], "taxable_incl": str(D(total).quantize(Decimal(1))), "tax": None}]
+
+
+def _checked_by_approver(r: ExpenseReceipt) -> bool:
+    """却下・取消から、承認できる人が登録し直した領収書か（履歴 restore の approver）。"""
+    return r.events.filter(action="restore", after__approver=True).exists()
+
+
+# 登録し直すときに受け取る値: 登録値の名前（/receipts の画面）と、承認の名前（経費・領収書管理の画面）のどちらでもよい
+_RESTORE_VALUES = (("receipt_date", "date"), ("total_amount", "amount"), ("vendor", "vendor"), ("payment_method", "payment_method"), ("memo", "memo"),
+                   ("tax_breakdown", "tax_breakdown"))
+
+
+@transaction.atomic
+def restore(r: ExpenseReceipt, user, data: dict, *, approver: bool) -> ExpenseReceipt:
+    """
+    却下・取消にした領収書を、金額・日付・支払方法などを入れ直してもう一度登録する（撮り直さない）。
+    - 承認できる人が勘定科目も決めて送ったとき（data["account"]）: そのまま承認して帳簿に入れる。入れられないとき（重複の疑いなど）はエラーで、却下・取消のまま。
+    - 科目を送らないとき: 前に決めた科目 → AI の案の順で帳簿に入れる。AI がまだ読んでいない・科目を決めていなければ、もう一度読み取ってから入れる
+      （人が入れた金額・日付はそのまま）。決められないものは確認待ちに残る。
+    - 却下されたものを、承認できない人が登録し直したとき: 差戻しのあとの再登録と同じで、自動では入れず確認待ちにする。
+    """
+    r = ExpenseReceipt.objects.select_for_update().get(pk=r.pk)
+    if r.status not in CLOSED_STATUSES or r.deleted_at is not None:
+        raise ApiError("invalid_status", "却下・取消の領収書だけ、もう一度登録できます。", status=409)
+    _check_version(r, data.get("version"))
+    before = snapshot(r)
+    needs_review = r.status == ReceiptStatus.REJECTED and not approver
+    # 帳簿に入れてから取り消したものは、確定していた値を登録値に戻し、確定値を空にする（科目は残して、次に入れるときに使う）
+    r.receipt_date = r.approved_date or r.receipt_date
+    r.vendor = r.approved_vendor or r.vendor
+    r.total_amount = r.approved_amount if r.approved_amount is not None else r.total_amount
+    r.tax_breakdown = r.approved_tax_breakdown or r.tax_breakdown
+    r.payment_method = r.approved_payment_method or r.payment_method
+    r.approved_date, r.approved_vendor, r.approved_amount, r.approved_tax_breakdown = None, "", None, []
+    r.approved_tax_category, r.approved_store, r.approved_payment_method, r.approved_note = "", None, "", ""
+    r.auto_approved, r.auto_note, r.reject_reason, r.duplicate_override_reason = False, "", "", ""
+    if not needs_review:
+        r.reviewed_by, r.reviewed_at = None, None
+    r.status = ReceiptStatus.RETURNED if needs_review else ReceiptStatus.DRAFT
+    r.save()
+    event(r, "restore", user, before={"status": before["status"]}, after={"approver": approver})
+    values = {}
+    for name, alias in _RESTORE_VALUES:
+        if name in data or alias in data:
+            values[name] = data[name] if name in data else data[alias]
+    r = update_values(r, user, values)
+    for name, label, v in (("total_amount", "金額", r.total_amount), ("receipt_date", "日付", r.receipt_date)):
+        if v is None:
+            raise ApiError("validation_error", f"{label}を入力してください。", details={name: "必須"})
+    if "tax_breakdown" not in values:
+        r.tax_breakdown = _fit_breakdown(r.tax_breakdown, r.total_amount)
+        r.save(update_fields=["tax_breakdown", "updated_at"])
+    if approver and data.get("account") not in (None, ""):
+        r.status, r.submitted_at = ReceiptStatus.PENDING, timezone.now()
+        if not data.get("cash_movement_id") and not data.get("business_day_id"):
+            # 店舗現金なら、確認待ちのときと同じようにいま開いているレジから引いておく（承認でこの出金を使う）
+            sync_register_cash(r, user)
+        r.save()
+        # 金額・日付などは、上で確かめて入れた値だけを使う（同じ項目を別の名前で送られても食い違わない）
+        return approve(r, user, {**data, "version": r.version, "amount": str(r.total_amount), "date": r.receipt_date.isoformat(), "vendor": r.vendor,
+                                 "payment_method": r.payment_method})
+    if not needs_review and not r.account_id and not (r.ocr_status == OcrStatus.DONE and r.ocr_suggested_account_key) and ai_availability(r.company)["available"]:
+        start_ocr(r, user)  # 読み終わったところで、入れ直した金額・日付のまま帳簿に入れる（apply_ocr_result は空の項目だけ埋める）
+    return submit(r, user)
+
+
+def _was_booked(r: ExpenseReceipt) -> bool:
+    """一度でも帳簿に入れたことがあるか（あれば、取り消していても写真と記録を残す）。"""
+    return (r.events.filter(action__in=("approve", "auto_approve", "correct")).exists()
+            or Journal.objects.filter(source_type="receipt_cash", source_id=str(r.id), taxpayer_id=r.taxpayer_id).exists())
+
+
+def _evidence_used_elsewhere(ev: Evidence) -> bool:
+    """領収書のほかに、この写真を証憑にしている記録（経費・買掛金・決算の資料など）があるか。"""
+    return any(rel.related_model.objects.filter(**{rel.field.name: ev}).exists() for rel in Evidence._meta.get_fields(include_hidden=True)
+               if rel.auto_created and not rel.concrete and (rel.one_to_many or rel.one_to_one) and rel.related_model is not ExpenseReceipt)
+
+
+@transaction.atomic
+def delete_receipt(r: ExpenseReceipt, user) -> bool:
+    """
+    却下・取消の領収書を一覧から消す。戻り値は、写真ごと消したか。
+    - 帳簿に一度も入れていないもの: 領収書・履歴・写真を消す（元に戻せない）。操作履歴（AuditLog）は view が残す。
+    - 帳簿に入れてから取り消したもの: 一覧から消すだけ。写真と取消の記録は証憑に残す（保存義務と、freee に出した後の取消のお知らせのため）。
+    """
+    r = ExpenseReceipt.objects.select_for_update(of=("self",)).select_related("evidence").get(pk=r.pk)
+    if r.status not in CLOSED_STATUSES or r.deleted_at is not None:
+        raise ApiError("invalid_status", "却下・取消の領収書だけ削除できます。先に却下か取消をしてください。", status=409)
+    ev = r.evidence
+    if _was_booked(r) or _evidence_used_elsewhere(ev):
+        now = timezone.now()
+        r.deleted_at, r.deleted_by = now, user
+        r.version += 1
+        r.save(update_fields=["deleted_at", "deleted_by", "version", "updated_at"])
+        if not ev.is_deleted:
+            ev.is_deleted, ev.deleted_reason, ev.deleted_at, ev.deleted_by = True, "却下・取消の領収書の削除", now, user
+            ev.save(update_fields=["is_deleted", "deleted_reason", "deleted_at", "deleted_by", "updated_at"])
+        event(r, "delete", user)
+        return False
+    storage, name = ev.file.storage, ev.file.name
+    r.delete()
+    ev.delete()
+    if name:
+        transaction.on_commit(lambda: storage.delete(name))
+    return True
 
 
 @transaction.atomic
@@ -1206,7 +1334,8 @@ def is_exported(r: ExpenseReceipt) -> bool:
 # --- 一覧の絞り込み ------------------------------------------------------------------------------
 def visible_receipts(request, *, approver: bool):
     """承認者・経理は事業者の店舗の全件、スタッフは自店舗（店長は店舗の全件、スタッフは自分の登録）。"""
-    qs = ExpenseReceipt.objects.select_related("evidence", "store", "account", "approved_store", "submitted_by", "reviewed_by", "cash_movement")
+    qs = (ExpenseReceipt.objects.filter(deleted_at__isnull=True)
+          .select_related("evidence", "store", "account", "approved_store", "submitted_by", "reviewed_by", "cash_movement"))
     if approver:
         tp = taxpayer_for(request.store)
         from django.db.models import Q

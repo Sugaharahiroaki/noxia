@@ -1,6 +1,6 @@
 "use client";
 
-/** 領収書 1 件（スタッフ）: 原本と内容。差戻し・下書きなら直して再登録できる。 */
+/** 領収書 1 件（スタッフ）: 原本と内容。差戻し・下書き・却下・取消なら、直してもう一度登録できる。却下・取消は、承認できる人なら消せる。 */
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { FieldErrors, ReasonPicker, RequireCaps } from "@/components/common";
@@ -9,7 +9,7 @@ import { useToast } from "@/components/Toast";
 import { ConfirmDialog, ErrorBox, Field, PageHeader, Spinner } from "@/components/ui";
 import { api, ApiError, newIdempotencyKey } from "@/lib/api";
 import { fmtDateTime, yen } from "@/lib/format";
-import { PAYMENT_METHODS, STATUS_BADGE, statusLabel, type Receipt, type ReceiptEvent, type ReceiptFull, type ReceiptPaymentMethod } from "@/lib/types_expenses";
+import { DELETE_CONFIRM, PAYMENT_METHODS, STATUS_BADGE, restoredMessage, statusLabel, type Receipt, type ReceiptEvent, type ReceiptFull, type ReceiptPaymentMethod } from "@/lib/types_expenses";
 import { useSession } from "@/lib/session";
 import { useLoad } from "@/lib/useLoad";
 
@@ -24,10 +24,21 @@ export default function ReceiptDetailPage() {
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [confirmVoid, setConfirmVoid] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
     const r = q.data;
-    if (r && !form) {
+    if (r && !form && r.can_restore) {
+      // 却下・取消: 帳簿に入れてから取り消したものは、入れていた金額・日付から始める
+      const amount = r.approved_amount ?? r.total_amount;
+      setForm({
+        receipt_date: r.approved_date ?? r.receipt_date ?? "",
+        total_amount: amount ? String(Math.round(Number(amount))) : "",
+        vendor: r.approved_vendor || r.vendor,
+        payment_method: (r.approved_payment_method as ReceiptPaymentMethod) || r.payment_method,
+        memo: r.memo,
+      });
+    } else if (r && !form) {
       setForm({ receipt_date: r.receipt_date ?? "", total_amount: r.total_amount ? String(Math.round(Number(r.total_amount))) : "", vendor: r.vendor, payment_method: r.payment_method, memo: r.memo });
     }
   }, [q.data, form]);
@@ -37,6 +48,8 @@ export default function ReceiptDetailPage() {
   const r = q.data;
   if (!r || !form) return null;
   const canApprove = can("expenses.approve");
+  const canRestore = r.can_restore && can("expenses.submit");
+  const editable = r.can_edit || canRestore;
   // 品目ごとに科目を分けた行（承認できる人にだけ返る）。帳簿に入っていればその行、まだなら AI の案
   const splitLines = (r.status === "approved" ? r.account_lines : r.ocr.account_lines) ?? [];
 
@@ -56,6 +69,38 @@ export default function ReceiptDetailPage() {
       await q.reload();
     } catch (e) {
       setErr(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 却下・取消から、直した内容でもう一度登録する */
+  async function restore() {
+    if (!r || !form) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const r2 = await api<Receipt>(`/api/expenses/receipts/${r.id}/restore`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: { ...form, version: r.version } });
+      toast.show({ message: restoredMessage(r2) });
+      router.replace("/receipts");
+    } catch (e) {
+      setErr(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    if (!r) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await api(`/api/expenses/receipts/${r.id}/delete`, { method: "POST", idempotencyKey: newIdempotencyKey(), body: {} });
+      toast.show({ message: "削除しました" });
+      router.replace("/receipts");
+    } catch (e) {
+      setErr(e);
+      setConfirmDelete(false);
     } finally {
       setBusy(false);
     }
@@ -87,6 +132,17 @@ export default function ReceiptDetailPage() {
           <p className="text-sm">内容を直して「もう一度登録する」を押してください。</p>
         </div>
       )}
+      {r.can_restore && (
+        <div className="card mb-3" data-testid="receipt-closed">
+          <p className="font-bold text-lg">{r.status === "rejected" ? `却下した領収書です${r.reject_reason ? `（理由: ${r.reject_reason}）` : ""}` : "取り消した領収書です"}</p>
+          {canRestore && <p className="text-sm">登録するときは、金額・日付・支払方法を入れて「もう一度登録する」を押してください。撮り直しは要りません。</p>}
+          {canRestore && (r.duplicate_candidates?.length ?? 0) > 0 && (
+            <p className="text-sm font-semibold" style={{ color: "var(--color-warn)" }}>
+              同じ領収書がもう登録されている可能性があります（{r.duplicate_candidates!.map((c) => `#${c.receipt_id} ${c.vendor} ${c.amount ? yen(c.amount) : ""}`).join("、")}）。
+            </p>
+          )}
+        </div>
+      )}
       <div className="grid lg:grid-cols-2 gap-4">
         <FileViewer path={`/api/expenses/receipts/${r.id}/file?inline=1`} name={r.file_name} />
         <div className="space-y-3">
@@ -101,25 +157,25 @@ export default function ReceiptDetailPage() {
             </p>
           ))}
           <Field label="金額（税込）">
-            <input className="input input-lg" inputMode="numeric" value={form.total_amount} disabled={!r.can_edit} onChange={(e) => setForm({ ...form, total_amount: e.target.value.replace(/[^\d]/g, "") })} />
+            <input className="input input-lg" inputMode="numeric" value={form.total_amount} disabled={!editable} onChange={(e) => setForm({ ...form, total_amount: e.target.value.replace(/[^\d]/g, "") })} />
           </Field>
           <Field label="日付">
-            <input type="date" className="input" value={form.receipt_date} disabled={!r.can_edit} onChange={(e) => setForm({ ...form, receipt_date: e.target.value })} />
+            <input type="date" className="input" value={form.receipt_date} disabled={!editable} onChange={(e) => setForm({ ...form, receipt_date: e.target.value })} />
           </Field>
           <Field label="支払先">
-            <input className="input" value={form.vendor} disabled={!r.can_edit} onChange={(e) => setForm({ ...form, vendor: e.target.value })} />
+            <input className="input" value={form.vendor} disabled={!editable} onChange={(e) => setForm({ ...form, vendor: e.target.value })} />
           </Field>
           <Field label="支払方法">
             <div className="grid grid-cols-2 gap-2">
               {PAYMENT_METHODS.map((m) => (
-                <button key={m.key} type="button" className={`btn ${form.payment_method === m.key ? "btn-primary" : ""}`} disabled={!r.can_edit} onClick={() => setForm({ ...form, payment_method: m.key })}>
+                <button key={m.key} type="button" className={`btn ${form.payment_method === m.key ? "btn-primary" : ""}`} disabled={!editable} onClick={() => setForm({ ...form, payment_method: m.key })}>
                   {m.label}
                 </button>
               ))}
             </div>
           </Field>
           <Field label="メモ">
-            {r.can_edit ? (
+            {editable ? (
               <ReasonPicker options={["氷・レモン・割り物", "お菓子・乾き物", "備品・消耗品", "お酒の仕入", "タクシー・交通費"]} value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} />
             ) : (
               <div className="card-2">{r.memo || "—"}</div>
@@ -194,6 +250,18 @@ export default function ReceiptDetailPage() {
               </button>
             </div>
           )}
+          {canRestore && (
+            <div className="grid grid-cols-2 gap-3 pt-2">
+              <button className="btn btn-lg btn-primary col-span-2" disabled={busy || !form.total_amount || !form.receipt_date} onClick={restore}>
+                もう一度登録する
+              </button>
+              {canApprove && (
+                <button className="btn btn-danger col-span-2" disabled={busy} onClick={() => setConfirmDelete(true)}>
+                  この領収書を削除する
+                </button>
+              )}
+            </div>
+          )}
           <div className="card-2">
             <div className="label">履歴</div>
             <ul className="text-sm space-y-1">
@@ -207,6 +275,9 @@ export default function ReceiptDetailPage() {
           </div>
         </div>
       </div>
+      {confirmDelete && (
+        <ConfirmDialog title="この領収書を削除しますか" message={DELETE_CONFIRM} confirmLabel="削除する" danger busy={busy} onCancel={() => setConfirmDelete(false)} onConfirm={remove} />
+      )}
       {confirmVoid && (
         <ConfirmDialog
           title="この登録を取り消しますか"
@@ -251,5 +322,6 @@ const EVENT_LABELS: Record<string, string> = {
   reject: "却下",
   void: "取消",
   correct: "承認後の訂正",
-  restore: "取消から戻した",
+  restore: "却下・取消からもう一度登録",
+  delete: "一覧から削除",
 };

@@ -61,6 +61,8 @@ export type Receipt = {
   can_edit: boolean;
   /** 登録した人が自分で取り消せるか（AI の仕分けでそのまま帳簿に入ったものも取り消せる） */
   can_void: boolean;
+  /** 却下・取消から、金額・日付を入れ直してもう一度登録できるか */
+  can_restore: boolean;
   /** AI の仕分け（科目・税率）のまま帳簿に入った（人の承認なし） */
   auto_approved: boolean;
   /** 店舗現金でレジから引いた出金（登録した時点で引く。レジ締めの理論現金・手残りから引かれる）。無ければ null */
@@ -174,6 +176,16 @@ export type FreeeCsvStatus = {
   /** CSV に出した後に NOXIA で取り消した仕訳（freee 側でも消す必要がある） */
   voided: { id: number; issue_date: string; description: string }[];
 };
+
+/** 却下・取消から登録し直したあとのお知らせ（帳簿に入った／AI が読み直している／確認待ち） */
+export function restoredMessage(r: { status: ReceiptStatus }): string {
+  if (r.status === "approved") return "登録しました（帳簿に入れました）";
+  if (r.status === "ocr_running") return "登録しました。AI が読み直しています（終わると帳簿に入ります）";
+  return "登録しました（確認待ち）";
+}
+
+/** 却下・取消の領収書を消す前の確認の文 */
+export const DELETE_CONFIRM = "写真ごと消します。元に戻せません。一度帳簿に入れてから取り消したものは、一覧からは消えますが、写真と取消の記録は「月次損益・経費・証憑」の証憑に残ります（税務の保存のため）。";
 
 export const STATUS_LABELS: Record<ReceiptStatus, string> = {
   draft: "下書き",

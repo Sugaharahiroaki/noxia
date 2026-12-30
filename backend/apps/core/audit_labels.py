@@ -63,6 +63,7 @@ ACTION_LABELS: dict[str, str] = {
     "printing.config.update": "プリンターの設定", "print.ryoshusho": "領収書の発行",
     # 領収書・LINE
     "expenses.receipt.create": "領収書の登録", "expenses.receipt.edit": "領収書の修正", "expenses.receipt.file": "領収書の画像",
+    "expenses.receipt.restore": "却下・取消の領収書をもう一度登録", "expenses.receipt.delete": "却下・取消の領収書の削除",
     "line.integration.update": "LINE 連携の設定", "line.user.create": "LINE 友だちの登録", "line.user.update": "LINE 友だちの変更",
     "line.draft.create": "LINE 配信の下書き", "line.draft.review": "LINE 配信の確認", "line.draft.send": "LINE 配信", "line.draft.blocked": "LINE 配信の停止",
 }
