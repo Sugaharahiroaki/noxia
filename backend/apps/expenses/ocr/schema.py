@@ -13,7 +13,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
-PROMPT_VERSION = "receipt-v4"
+PROMPT_VERSION = "receipt-v5"
 
 
 def _str_or_null(description: str) -> dict:
@@ -25,12 +25,14 @@ def _str_or_null(description: str) -> dict:
 RECEIPT_SCHEMA: dict = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["is_receipt", "receipt_count", "date", "vendor", "total_amount", "tax_amount", "tax_breakdown", "invoice_registration_number",
-                 "payment_method", "summary", "suggested_accounts", "account_lines", "missing_fields", "warnings"],
+    "required": ["is_receipt", "receipt_count", "date", "service_month_from", "service_month_to", "vendor", "total_amount", "tax_amount", "tax_breakdown",
+                 "invoice_registration_number", "payment_method", "summary", "suggested_accounts", "account_lines", "missing_fields", "warnings"],
     "properties": {
         "is_receipt": {"type": "boolean", "description": "領収書・レシート・請求書か"},
         "receipt_count": {"type": "integer", "description": "画像に写っている領収書の枚数"},
         "date": _str_or_null("YYYY-MM-DD（和暦は西暦に）"),
+        "service_month_from": {"type": "string", "description": "何月分か（使用月・請求月）。YYYY-MM。記載が無ければ空文字"},
+        "service_month_to": {"type": "string", "description": "何か月分かをまとめたものの最後の月。YYYY-MM。1 か月分なら service_month_from と同じ。記載が無ければ空文字"},
         "vendor": _str_or_null("発行者・店名"),
         "total_amount": _str_or_null("税込合計（円・整数・カンマなし）"),
         "tax_amount": _str_or_null("消費税の合計（記載があるときだけ）"),
@@ -72,6 +74,10 @@ SYSTEM_PROMPT = """あなたは日本の飲食店（スナック・ラウンジ�
 - 推測で値を埋めない。読めない・記載が無い値は null にして missing_fields に項目名を書く。
 - 金額はカンマ・通貨記号なしの整数文字列（円）。合計は「合計」「お買上げ計」「税込合計」「ご請求金額」を優先し、「お預り」「お釣り」「小計」は使わない。
 - 日付は YYYY-MM-DD。令和6年＝2024年、令和7年＝2025年、令和8年＝2026年、令和9年＝2027年。年が無いときは null。
+- service_month_from / service_month_to は、電気・ガス・水道・電話・インターネット・家賃・リースなど「何月分」の料金かが書かれているときだけ入れる（買い物のレシートは空文字）。
+  「11月分」「11月ご利用分」はその月。月の記載が無く使用期間・利用期間だけのときは、日数がいちばん多く入る月（例: 10/20〜11/18 は 11 月）。2 か月分以上なら最初の月と最後の月（例: 10〜11月分、10/5〜12/4 は 10 月〜11 月）。
+  使用月が書かれておらず「11月請求分」だけなら、その請求月。支払日・支払期限・検針日の月から推測しない。
+  何月分かが分かるときは、summary にも「電気料金 11月分」のように書く。
 - 税率ごとの内訳（10%対象・8%対象）が記載されていれば tax_breakdown に全部入れる（taxable_incl は税込金額。税抜で書かれていれば税額を足す）。
 - 内訳の表が無くても、「軽減税率対象」「（内消費税 8%）」「10%対象 計」などの記載で全体の税率が 1 つに決まるときは、その税率の 1 行（taxable_incl＝税込合計）を入れる。
 - 税率がどこにも書かれていないときは空配列にする（品名から税率を推測しない）。
@@ -81,9 +87,18 @@ SYSTEM_PROMPT = """あなたは日本の飲食店（スナック・ラウンジ�
 - 1枚の画像に複数の領収書が写っていれば receipt_count にその数を入れる。
 - suggested_accounts には、渡された勘定科目一覧の key から最大3つ、合う順に理由を付けて入れる。1 件目がこの領収書の勘定科目としてそのまま帳簿に使われる。
   支払先と品名から判断し、どれとも決められないときは空配列にする（無理に選ばない）。一覧に無い key は使わない。
-  品目はお店（スナック・ラウンジ）で使うものとして選ぶ。目安: お酒・割り物・氷・お茶や水などの飲み物・お菓子・食材などお客様に出すものは仕入の科目、
-  洗剤・ティッシュ・ストロー・紙コップ・レジ袋・文具・電球などは消耗品の科目、タクシー・電車・駐車場は交通費の科目。
-- 1 枚に科目の違う品目が混ざっているとき（例: 飲み物は仕入、ストロー・洗剤は消耗品）は、account_lines に科目ごと・税率ごとの税込金額を入れる。
+  品目はお店（スナック・ラウンジ）で使うものとして選ぶ。一覧に名前がぴったりの科目（事業者が足した「リース料」など）があれば、それを優先する。目安:
+  ・仕入: お酒・割り物・氷・お茶や水などの飲み物・お菓子・おつまみ・料理の材料など、お客様に出すもの
+  ・福利厚生費: 弁当・おにぎり・サンドイッチ・パン・カップ麺・ホットスナックなど、そのまま食べる 1 人分ずつの食事（従業員への差し入れとみなす）、栄養ドリンク、常備薬、従業員の衣装のクリーニング
+  ・接待交際費: 居酒屋・寿司・焼肉・ほかのラウンジやバーなど飲食店での会計、手土産・ギフト・商品券、お祝いの花、祝儀・香典、ゴルフ
+  ・消耗品費: 洗剤・ティッシュ・おしぼり・ストロー・紙コップ・レジ袋・グラス・文具・電球・電池・小さな備品
+  ・旅費交通費: タクシー・電車・バス・高速道路・駐車場・ガソリン
+  ・水道光熱費: 電気・ガス・水道 ／ 通信費: 電話・インターネット・切手・はがき ／ 荷造運賃: 宅配便・送料
+  ・広告宣伝費: 求人・看板・SNS やサイトの広告・名刺・チラシ ／ 修繕費: 設備や内装の修理 ／ 損害保険料: 火災保険・賠償保険
+  ・支払手数料: 振込手数料・税理士や行政書士の報酬・音楽の著作権使用料 ／ 租税公課: 収入印紙・証明書の発行・許可や届出の手数料・組合費
+  ・地代家賃: 家賃・共益費・看板や倉庫の賃料 ／ 外注: 清掃やデザインなどの作業を外に頼んだもの
+  ・雑費: 上のどれにも当てはまらない少額のもの（当てはまる科目があるときは使わない）
+- 1 枚に科目の違う品目が混ざっているとき（例: 飲み物は仕入、ストロー・洗剤は消耗品、おにぎりは福利厚生費）は、account_lines に科目ごと・税率ごとの税込金額を入れる。
   金額は品目の値段を足したもの（税抜で書かれていれば税を足す）。合計や税率ごとの内訳と多少ずれてもよい（サーバーで合わせる）。
   全部同じ科目なら account_lines は空配列にする。混ざっていることを warnings に書かない（科目ごとに分けるので確認は要らない）。
   suggested_accounts の 1 件目は、金額のいちばん大きい科目にする。

@@ -789,7 +789,9 @@ def approve(r: ExpenseReceipt, user, data: dict, *, request_store=None, auto: bo
         raise ApiError("duplicate_suspected", "同じ領収書の可能性があります。別の取引なら理由を入れて承認してください。", status=409,
                        details={"candidates": r.duplicate_candidates})
     invoice = normalize_invoice_number(data.get("invoice_number")) if data.get("invoice_number") is not None else r.invoice_number
-    description = (data.get("summary") if data.get("summary") is not None else (r.summary or r.memo) or "")[:200]
+    if data.get("summary") is not None:
+        r.summary = str(data["summary"]).strip()[:100]  # 承認する人が直した内容（「○月分」もここで決まる）
+    description = (r.summary or r.memo or "")[:200]
 
     if pm != ReceiptPaymentMethod.STORE_CASH and r.cash_movement_id:
         # 登録時にレジから引いたが、承認で店舗現金以外に決めた → レジの出金は取り消す

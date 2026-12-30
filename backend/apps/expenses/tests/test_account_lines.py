@@ -168,6 +168,67 @@ class SplitBooksTests(TestCase):
         self.assertEqual((rec.status, rec.expense.paid_from), ("approved", "office_cash"))
         self.assertEqual(self.debits("expense", rec.expense_id), [("purchases", "purchase_8", Decimal("1080")), ("supplies", "purchase_10", Decimal("648"))])
 
+    def test_staff_treats_and_entertainment_reach_their_own_rows(self):
+        """差し入れのおにぎりは福利厚生費、飲食店の会計は接待交際費に入り、月次損益でもその行に出る。"""
+        self.shoot(account_lines=[{"key": "purchases", "rate": "8", "amount": "600", "items": "氷・お茶"}, {"key": "welfare", "rate": "8", "amount": "480", "items": "おにぎり"},
+                                  {"key": "supplies", "rate": "10", "amount": "648", "items": "ストロー"}])
+        self.shoot(vendor="寿司", total_amount="22000", tax_breakdown=[{"rate": "10", "taxable_incl": "22000", "tax": "2000"}], account_lines=[],
+                   suggested_accounts=[{"key": "entertainment", "reason": "飲食店での会計"}])
+        day = self.today - timedelta(days=1)
+        d = self.owner.get("/api/accounting/pl-statement", {"month": f"{day:%Y-%m}"}).json()
+        rows = {x["key"]: Decimal(x["amount"]) for x in d["rows"]}
+        self.assertEqual({k: rows[k] for k in ("cogs", "welfare", "supplies", "entertainment")}, {"cogs": 600, "welfare": 480, "supplies": 648, "entertainment": 22000})
+
+    def bill(self, **ai):
+        """領収書の日付は昨日。先月分の電気代。"""
+        self.paid = self.today - timedelta(days=1)
+        self.used = (self.paid.replace(day=1) - timedelta(days=1)).replace(day=1)
+        base = {"vendor": "関西電力", "total_amount": "28509", "tax_breakdown": [{"rate": "10", "taxable_incl": "28509", "tax": "2591"}], "account_lines": [],
+                "suggested_accounts": [{"key": "utilities", "reason": "電気"}]}
+        return self.shoot(**{**base, **ai})
+
+    def utilities(self, first):
+        rows = self.owner.get("/api/accounting/pl-statement", {"month": f"{first:%Y-%m}"}).json()["rows"]
+        return sum(Decimal(x["amount"]) for x in rows if x["key"] == "utilities")
+
+    def test_bill_month_is_read_and_used_by_the_monthly_profit(self):
+        """使用月は AI の読取（service_month）でも、内容の「○月分」でも決まる。帳簿の日付は領収書の日付のまま。"""
+        month = f"{(self.today - timedelta(days=1)).replace(day=1) - timedelta(days=1):%Y-%m}"
+        rec = self.bill(summary="電気料金", service_month_from=month, service_month_to=month)
+        self.assertEqual((rec.status, rec.expense.date), ("approved", self.paid))
+        self.assertEqual((self.utilities(self.used), self.utilities(self.paid)), (28509, 0))
+        full = self.owner.get(f"/api/expenses/receipts/{rec.id}").json()
+        self.assertEqual(full["service_months"], {"from": month, "to": month, "label": f"{self.used.month}月分"})
+        self.assertNotIn("service_months", self.staff.get(f"/api/expenses/receipts/{rec.id}").json())
+        # 内容を直すと、その月に移る（読み違いの直し方）
+        r = self.owner.post(f"/api/expenses/receipts/{rec.id}/correct", {"summary": f"電気料金 {self.paid.month}月分", "account": "utilities", "payment_method": "bank", "reason": "月の読み違い",
+                                                                         "version": full["version"]}, format="json", **key())
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual((r.json()["summary"], r.json()["service_months"]["label"]), (f"電気料金 {self.paid.month}月分", f"{self.paid.month}月分"))
+        self.assertEqual((self.utilities(self.used), self.utilities(self.paid)), (0, 28509))
+
+    def test_bill_month_from_the_words_of_an_old_reading(self):
+        """使用月の項目が無かったころに読み取った領収書も、内容の「8年11月分」で決まる。レジから払った分も同じ。"""
+        prev = (self.today - timedelta(days=1)).replace(day=1) - timedelta(days=1)
+        self.bill(summary=f"電気料金 {prev.year - 2018}年{prev.month}月分")
+        self.assertEqual((self.utilities(self.used), self.utilities(self.paid)), (28509, 0))
+        rec = self.bill(summary=f"ガス料金 {prev.month}月分", method="store_cash", date=self.today.isoformat(), total_amount="1000", tax_breakdown=[])
+        self.assertIsNotNone(rec.cash_movement_id)
+        self.assertEqual(rec.cash_movement.business_day.date, self.today)
+        # レジから出した日（今日）の記録は、前日までの損益にはまだ入らない
+        self.assertEqual(self.utilities(self.used), 28509)
+
+    def test_prompt_guides_only_accounts_that_exist(self):
+        """AI への目安に書いた科目は、標準の勘定科目にあって、AI が選べる。"""
+        from apps.accounting import books
+        from apps.expenses.ocr.schema import SYSTEM_PROMPT
+        from apps.expenses.services import AI_EXCLUDED_ACCOUNT_KEYS
+
+        selectable = {a[2] for a in books.STANDARD_ACCOUNTS if a[4] in ("expense", "cogs") and a[0] not in AI_EXCLUDED_ACCOUNT_KEYS}
+        for name in ("福利厚生費", "接待交際費", "消耗品費", "旅費交通費", "水道光熱費", "通信費", "荷造運賃", "広告宣伝費", "修繕費", "損害保険料", "支払手数料", "租税公課", "地代家賃", "雑費"):
+            self.assertIn(f"{name}: ", SYSTEM_PROMPT)
+            self.assertIn(name, selectable)
+
     def test_single_account_receipt_is_not_split(self):
         rec = self.shoot(account_lines=[], suggested_accounts=[{"key": "supplies", "reason": ""}])
         self.assertEqual((rec.status, rec.approved_account_lines, rec.account.key), ("approved", [], "supplies"))

@@ -183,13 +183,22 @@ def year_of(taxpayer: TaxPayer, d: date) -> int:
 def get_fiscal_year(taxpayer: TaxPayer, year: int, *, create: bool = False) -> FiscalYear | None:
     fy = FiscalYear.objects.filter(taxpayer=taxpayer, year=year).first()
     if fy is None and create:
-        start, end = year_bounds(taxpayer, year)
-        filing = "white"
-        prof = getattr(taxpayer, "individual_profile", None)
-        if prof is not None and getattr(prof, "blue_approval_status", "") == "approved" and (prof.blue_approved_from_year or 9999) <= year:
-            filing = "blue_10"
-        fy, _ = FiscalYear.objects.get_or_create(taxpayer=taxpayer, year=year, defaults={"start_date": start, "end_date": end, "filing_type": filing})
+        fy, _ = FiscalYear.objects.get_or_create(taxpayer=taxpayer, year=year, defaults=_fiscal_year_defaults(taxpayer, year))
     return fy
+
+
+def _fiscal_year_defaults(taxpayer: TaxPayer, year: int) -> dict:
+    start, end = year_bounds(taxpayer, year)
+    filing = "white"
+    prof = getattr(taxpayer, "individual_profile", None)
+    if prof is not None and getattr(prof, "blue_approval_status", "") == "approved" and (prof.blue_approved_from_year or 9999) <= year:
+        filing = "blue_10"
+    return {"start_date": start, "end_date": end, "filing_type": filing}
+
+
+def peek_fiscal_year(taxpayer: TaxPayer, year: int) -> FiscalYear:
+    """年度を読むだけ（まだ無ければ、保存しないまま同じ内容のものを返す）。"""
+    return get_fiscal_year(taxpayer, year) or FiscalYear(taxpayer=taxpayer, year=year, **_fiscal_year_defaults(taxpayer, year))
 
 
 def fiscal_year_for_date(taxpayer: TaxPayer, d: date, *, create: bool = False) -> FiscalYear | None:

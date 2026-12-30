@@ -33,6 +33,9 @@ export default function AssetsPage() {
     <RequireCaps caps={["accounting.view"]}>
       <PageHeader title="固定資産・棚卸" subtitle="10万円以上の備品・設備、開業費、年末の在庫を登録して、減価償却と期末棚卸を計算します。" actions={<YearPicker value={year} onChange={setYear} />} />
       <FreeeHandlesNotice what="固定資産・減価償却・棚卸" />
+      <p className="text-sm my-2" style={{ color: "var(--color-muted)" }}>
+        ここに登録した資産の減価償却は、月次損益（損益計算書）に 1 か月分ずつ入ります。同じ買い物をレシートでも経費に入れていると二重になるので、どちらか片方にしてください。
+      </p>
       <Tabs tabs={[{ key: "assets", label: "固定資産" }, { key: "depreciation", label: "減価償却（年度別）" }, { key: "inventory", label: "棚卸" }]} value={tab} onChange={setTab} />
       {tab === "assets" && <AssetsTab year={year} />}
       {tab === "depreciation" && <DepreciationTab year={year} />}

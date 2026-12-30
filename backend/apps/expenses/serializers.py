@@ -100,14 +100,23 @@ class ExpenseReceiptSerializer(ExpenseReceiptStaffSerializer):
     origin = serializers.CharField(source="evidence.origin", read_only=True)
     journal = serializers.SerializerMethodField()
     account_lines = serializers.SerializerMethodField()
+    service_months = serializers.SerializerMethodField()
 
     class Meta(ExpenseReceiptStaffSerializer.Meta):
         fields = ExpenseReceiptStaffSerializer.Meta.fields + [
+            "service_months",  # 何月分か（月次損益に入れる月）
             "taxpayer_id", "evidence_id", "sha256", "origin", "approved_date", "approved_vendor", "approved_amount", "approved_tax_breakdown", "account",
             "account_key", "account_name", "approved_tax_category", "approved_store", "approved_store_name", "approved_payment_method", "approved_note",
             "duplicate_candidates", "duplicate_override_reason", "cash_movement", "expense", "payable", "reviewed_by_name", "corrected_from",
             "auto_note", "own_journal", "journal", "account_lines",
         ]
+
+    def get_service_months(self, r):
+        """何月分か（使用月・請求月）。月次損益はこの月に入れる。決まらなければ None（領収書の日付の月）。"""
+        from . import service_month
+
+        months = service_month.of_receipt(r)
+        return {"from": f"{months[0]:%Y-%m}", "to": f"{months[1]:%Y-%m}", "label": service_month.label(months)} if months else None
 
     def _account_name(self, r, key: str) -> str:
         if not key or not r.taxpayer_id:

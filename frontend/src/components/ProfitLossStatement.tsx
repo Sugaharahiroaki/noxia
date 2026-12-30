@@ -1,7 +1,8 @@
 "use client";
 
 /**
- * 月次の損益計算書（前日までの概算）。上から 売上 → 仕入れ → 粗利 → 人件費・家賃・外注費… → 利益。
+ * 月次の損益計算書（前日までの概算）。上から 売上 → 仕入れ → 粗利 → 人件費・家賃・外注費・…・減価償却費・雑費 → 利益。
+ * 経費の科目は 0 円でも全部並べ、何が入る科目かを横に出す。
  * 金額・割合・日割りはサーバー（accounting/statement.py）が計算したものをそのまま出す。仕訳を作っていなくても出る。
  */
 import Link from "next/link";
@@ -15,6 +16,7 @@ import { useLoad } from "@/lib/useLoad";
 const HREF_LABEL: Record<string, string> = {
   "/settings/store?s=rent": "家賃の設定を開く",
   "/accounting/expenses": "領収書を開く",
+  "/accounting/assets": "固定資産を開く",
   "/closing": "開店・日締め・現金を開く",
   "/employees": "従業員管理を開く",
   "/attendance": "出勤・退勤を開く",
@@ -97,7 +99,7 @@ export function ProfitLossStatement({ month, onMonth }: { month: string; onMonth
             </tbody>
           </table>
           <p className="text-sm mt-3" style={{ color: "var(--color-muted)" }}>
-            人件費は、渡した額ではなく働いた分（時給・送り・バック）です。登録していない経費は入りません。確定申告に使う数字は、下の「帳簿（仕訳）の集計」です。
+            人件費は、渡した額ではなく働いた分（時給・送り・バック）です。「11月分」などと書かれた電気代・家賃などは、払った月ではなく、その月に入ります。登録していない経費は入りません。確定申告に使う数字は、下の「帳簿（仕訳）の集計」です。
           </p>
         </section>
       )}
@@ -117,13 +119,19 @@ function NoteLink({ href }: { href: string }) {
 
 function Row({ row, open, onToggle }: { row: PlStatementRow; open: boolean; onToggle: () => void }) {
   const total = row.kind !== "item";
+  const zero = !total && Number(row.amount) === 0; // 0 円の科目は薄くして、使った科目を目立たせる
   const result = row.kind === "result";
   const negative = row.amount.startsWith("-");
   const hasDetail = row.entries.length > 0;
   const background = result ? "var(--color-panel3)" : total ? "var(--color-panel2)" : undefined;
   const size = result ? "text-2xl" : row.kind === "total" || row.key === "sales" ? "text-lg" : "";
-  const color = result ? (negative ? "var(--color-danger)" : "var(--color-ok)") : negative ? "var(--color-danger)" : undefined;
+  const color = result ? (negative ? "var(--color-danger)" : "var(--color-ok)") : negative ? "var(--color-danger)" : zero ? "var(--color-muted)" : undefined;
   const label = result && negative ? "損失（概算）" : row.label;
+  const hint = row.hint && (
+    <span className="text-sm font-normal ml-3" style={{ color: "var(--color-muted)" }}>
+      {row.hint}
+    </span>
+  );
   return (
     <Fragment>
       <tr style={{ background }} data-testid={`pl-${row.key}`}>
@@ -134,9 +142,13 @@ function Row({ row, open, onToggle }: { row: PlStatementRow; open: boolean; onTo
               <span className="text-sm ml-2 whitespace-nowrap" style={{ color: "var(--color-accent)" }}>
                 {open ? "閉じる ▴" : `明細 ${row.entries.length}件 ▾`}
               </span>
+              {hint}
             </button>
           ) : (
-            <span className={size}>{label}</span>
+            <>
+              <span className={size}>{label}</span>
+              {hint}
+            </>
           )}
           {row.subs.length > 0 && (
             <span className="block text-sm font-normal num" style={{ color: "var(--color-muted)" }}>

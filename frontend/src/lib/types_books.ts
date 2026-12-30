@@ -162,6 +162,7 @@ export type PlStatementRow = {
   amount: Money;
   /** 売上に対する割合（%）。売上が 0 なら null */
   ratio: string | null;
+  hint: string;
   note: string;
   href: string;
   subs: { label: string; amount: Money }[];

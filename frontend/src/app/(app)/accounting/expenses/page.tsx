@@ -249,7 +249,7 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
   const q = useLoad<ReceiptFull>(`/api/expenses/receipts/${id}`, [id]);
   const events = useLoad<ReceiptEvent[]>(`/api/expenses/receipts/${id}/events`, [id]);
   const r = q.data;
-  const [form, setForm] = useState<{ date: string; vendor: string; amount: string; account: string; tax_category: string; store: string; payment_method: string; note: string; override: string; cash_movement_id: string; closed_day_mode: string; bd8: string; bd10: string; bdTouched: boolean; bdOrig: TaxBreakdownRow[]; lines: AccountLine[] } | null>(null);
+  const [form, setForm] = useState<{ date: string; vendor: string; summary: string; amount: string; account: string; tax_category: string; store: string; payment_method: string; note: string; override: string; cash_movement_id: string; closed_day_mode: string; bd8: string; bd10: string; bdTouched: boolean; bdOrig: TaxBreakdownRow[]; lines: AccountLine[] } | null>(null);
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [dialog, setDialog] = useState<"return" | "reject" | "correct" | "void" | "delete" | null>(null);
@@ -265,6 +265,7 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
       setForm({
         date: r.approved_date ?? r.receipt_date ?? r.ocr.date ?? "",
         vendor: r.approved_vendor || r.vendor || r.ocr.vendor || "",
+        summary: r.summary || r.memo || "",
         amount: String(Math.round(Number(r.approved_amount ?? r.total_amount ?? r.ocr.total ?? 0)) || ""),
         account: suggested,
         tax_category: r.approved_tax_category || expenseAccounts.find((a) => a.key === suggested)?.default_tax || "purchase_10",
@@ -349,6 +350,7 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
   const approveBody = () => ({
     date: form.date,
     vendor: form.vendor,
+    summary: form.summary,
     amount: form.amount,
     account: split ? primaryOf(form.lines) : form.account,
     // 品目ごとの科目（空なら 1 科目。訂正で 1 つにまとめたときも空で送る）
@@ -448,6 +450,16 @@ function ReceiptDetail({ id, accounts, onChanged, onClose }: { id: number; accou
             {r.ocr.tax_breakdown.length > 0 ? `AI が読み取った内訳: ${taxBreakdownText(r.ocr.tax_breakdown, yen)}` : "レシートに税率の記載が読み取れなかったので、内訳が空のときは下の税区分で計上します。"}
             {r.invoice_number ? ` ・ 登録番号 ${r.invoice_number}` : ""}
           </div>
+          <Field
+            label="内容"
+            hint={
+              form.summary !== (r.summary || r.memo || "")
+                ? "月次損益では、ここに書いた「○月分」の月に入ります（書いていなければ日付の月）"
+                : `${r.service_months ? `月次損益では ${r.service_months.label}に入ります。` : "月次損益では日付の月に入ります。"}「電気料金 11月分」のように書くと、その月に入ります`
+            }
+          >
+            <input className="input" maxLength={100} value={form.summary} disabled={!editable} onChange={(e) => setForm({ ...form, summary: e.target.value })} />
+          </Field>
           {split ? (
             <AccountLinesEditor
               lines={form.lines}

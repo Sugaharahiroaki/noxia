@@ -81,6 +81,8 @@ export type CashMovementCandidate = { cash_movement_id: number; amount: Money; r
 
 /** 承認者向け（全項目） */
 export type ReceiptFull = Receipt & {
+  /** 何月分か（使用月・請求月）。月次損益はこの月に入れる。null なら領収書の日付の月 */
+  service_months: { from: string; to: string; label: string } | null;
   taxpayer_id: number | null;
   evidence_id: number;
   sha256: string;
