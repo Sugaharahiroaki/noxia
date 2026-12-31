@@ -186,54 +186,28 @@ class ClosedDayDeleteTests(FlowBase):
     def delete(self, client, co, mode=None):
         return client.post(f"/api/checkouts/{co['id']}/delete", {"pin": "4826", **({"mode": mode} if mode else {})}, format="json", **key())
 
-    def test_owner_redo_recalculates_the_closed_day(self):
-        v, co, day = self._closed()
-        self.assertEqual(day.cash_sales, Decimal("3500"))
-        r = self.delete(self.owner, co)
-        self.assertEqual(r.status_code, 200, r.content)
-        self.assertFalse(Checkout.objects.filter(id=co["id"]).exists())
-        self.assertEqual(Visit.objects.get(id=v["id"]).status, "open")
-        before = (day.theoretical_cash, day.counted_cash)
-        day.refresh_from_db()
-        # 締めたまま。売上と理論現金から消え、数えた現金は変えないので、現金の分だけ「多い」になる
-        self.assertEqual(day.status, "closed")
-        self.assertEqual((day.cash_sales, day.card_sales), (Decimal("0"), Decimal("0")))
-        self.assertEqual((day.theoretical_cash, day.counted_cash), (before[0] - Decimal("3500"), before[1]))
-        self.assertEqual((day.difference, day.difference_kind), (Decimal("3500"), ""))
-        # 締めの修正履歴に前後が残る（会計の取消の履歴は、オーナーの PC なので残さない）
-        rev = day.revisions.get()
-        self.assertIn("締めたあとに会計を取り消した", rev.reason)
-        self.assertEqual((Decimal(rev.before["difference"]), Decimal(rev.after["difference"])), (Decimal("0"), Decimal("3500")))
+    def test_owner_cancel_leaves_closing_numbers_and_no_history(self):
+        """オーナーが取り消しても、締めの数字（差額など）は変えず、締めの修正履歴にも操作履歴にも残さない。"""
+        from apps.cash.models import ClosingRevision
+
+        fields = ("status", "cash_sales", "card_sales", "theoretical_cash", "counted_cash", "difference", "difference_kind", "closed_at")
+        for mode, visit_status in ((None, "open"), ("refund", "cancelled")):
+            v, co, day = self._closed()
+            before = [getattr(day, f) for f in fields]
+            r = self.delete(self.owner, co, mode)
+            self.assertEqual(r.status_code, 200, r.content)
+            self.assertFalse(Checkout.objects.filter(id=co["id"]).exists())
+            self.assertEqual(Visit.objects.get(id=v["id"]).status, visit_status)
+            day.refresh_from_db()
+            self.assertEqual([getattr(day, f) for f in fields], before)
+            self.assertEqual(self.delete(self.owner, co, mode).status_code, 404)
+            if mode is None:  # 次の会計のために、戻った伝票を取り消して営業日を開け直す
+                Visit.objects.filter(id=v["id"]).update(status="cancelled")
+                BusinessDay.objects.filter(id=day.id).delete()
+                from apps.cash.services import get_or_open_business_day
+                get_or_open_business_day(self.store, self.fx.users["owner"], opening_float=Decimal("0"))
+        self.assertFalse(ClosingRevision.objects.exists())
         self.assertFalse(AuditLog.objects.filter(action__startswith="checkout.delete").exists())
-        # 再送しても 2 回目は動かない
-        self.assertEqual(self.delete(self.owner, co).status_code, 404)
-        self.assertEqual(day.revisions.count(), 1)
-
-    def test_owner_full_refund_on_closed_day(self):
-        v, co, day = self._closed()
-        r = self.delete(self.owner, co, "refund")
-        self.assertEqual(r.status_code, 200, r.content)
-        self.assertEqual(Visit.objects.get(id=v["id"]).status, "cancelled")
-        day.refresh_from_db()
-        self.assertEqual((day.status, day.cash_sales, day.difference), ("closed", Decimal("0"), Decimal("3500")))
-        # バックは残す（全額返す の決まりのまま）
-        self.assertEqual(sum(e.amount for e in BackEntry.objects.filter(employee=self.cast1, status="confirmed")) > 0, True)
-
-    def test_card_only_checkout_does_not_change_cash(self):
-        _, co, day = self._closed([{"method": "card", "amount": "5500"}])
-        self.assertEqual(self.delete(self.owner, co).status_code, 200)
-        before = day.theoretical_cash
-        day.refresh_from_db()
-        self.assertEqual((day.card_sales, day.theoretical_cash, day.difference), (Decimal("0"), before, Decimal("0")))
-
-    def test_shortage_kind_is_cleared_when_difference_goes(self):
-        """現金不足（原因不明）で締めた日: 取り消した現金の分で差がなくなれば、扱いも空になる。"""
-        _, co, day = self._closed()
-        BusinessDay.objects.filter(id=day.id).update(counted_cash=day.counted_cash - Decimal("3500"), difference=Decimal("-3500"),
-                                                     difference_reason="原因不明", difference_kind="unknown")
-        self.assertEqual(self.delete(self.owner, co).status_code, 200)
-        day.refresh_from_db()
-        self.assertEqual((day.difference, day.difference_kind), (Decimal("0"), ""))
 
     def test_manager_staff_and_tablet_cannot(self):
         from .test_void_policy import make_tablet

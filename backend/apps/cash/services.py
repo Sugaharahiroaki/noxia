@@ -305,35 +305,6 @@ def purge_old_idempotency_records(days: int = IDEMPOTENCY_RETENTION_DAYS) -> int
     return deleted
 
 
-SNAPSHOT_FIELDS = ("cash_sales", "card_sales", "receivable_sales", "receivable_collected_cash", "receivable_collected_card", "cash_refunds",
-                   "card_refunds", "cash_in_other", "cash_out_expense", "cash_out_daily_pay", "cash_out_other", "cash_out_mid_collection")
-
-
-def recalc_closed_day(day: BusinessDay, user, reason: str) -> BusinessDay:
-    """
-    締めた営業日の集計を、今の記録から計算し直す（締めたあとに、会社オーナーがその日の会計を取り消したとき）。
-    数えた現金・翌日の釣銭は変えない。売上と理論現金が変わるので、差額も変わる（現金の会計を取り消すと、その分だけ「多い」になる）。
-    営業日を再開して取り消し、同じ現金で締め直したときと同じ数字になる。修正履歴に前後を残す。締めていない日は何もしない。
-    """
-    day = BusinessDay.objects.select_for_update().get(pk=day.pk)
-    if day.status != BusinessDayStatus.CLOSED:
-        return day
-    watched = SNAPSHOT_FIELDS + ("theoretical_cash", "difference")
-    before = {k: str(getattr(day, k)) for k in watched}
-    s = day_summary(day)
-    for k in SNAPSHOT_FIELDS:
-        setattr(day, k, D(s[k]))
-    day.theoretical_cash = D(s["theoretical_cash"])
-    if day.counted_cash is not None:
-        day.difference = D(day.counted_cash) - day.theoretical_cash
-    day.difference_kind = resolve_difference_kind(day.difference, day.difference_kind, day.difference_reason)
-    day.save()
-    after = {k: str(getattr(day, k)) for k in watched}
-    if after != before:
-        ClosingRevision.objects.create(business_day=day, changed_by=user, reason=reason[:300], before=before, after=after)
-    return day
-
-
 CLOSING_EDITABLE = {"counted_cash", "denominations", "difference_reason", "difference_kind", "next_day_float", "note", "opening_float"}
 
 
