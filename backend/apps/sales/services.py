@@ -1357,11 +1357,45 @@ def late_fee_payload(store: Store, checkout: Checkout) -> dict:
 
 # --- 取消・返金 -----------------------------------------------------------------
 @transaction.atomic
-def cancel_checkout_full(store: Store, user, checkout_id, *, keep_history: bool = False) -> dict:
+def _closed_day_for_cancel(store: Store, checkout: Checkout, allow_closed: bool):
+    """
+    会計の取消の前に営業日を確かめる。締めた営業日の会計は、会社オーナーのアカウント（allow_closed）だけ取り消せる。
+    締めた年度の会計は、オーナーでも取り消せない（帳簿・申告の数字が変わるため。先に年度を再開する）。
+    戻り値: 取消のあとに集計を計算し直す、締め済みの営業日（営業中の日・営業日の記録が無い日は None）
+    """
+    from apps.accounting import books
+    from apps.accounting.compensation import taxpayer_for
+    from apps.cash.models import BusinessDay
+
+    day = BusinessDay.objects.filter(store=store, date=checkout.business_date).first()
+    if day is not None and day.status == "open":
+        return None
+    if not allow_closed:
+        raise ApiError("day_closed", "締めた営業日の会計は、会社オーナーのアカウントで取り消してください"
+                       "（または「開店・日締め・現金」でその営業日を再開してから取り消してください）。", status=409)
+    tp = taxpayer_for(store)
+    if tp is not None and books.locked_year(tp, checkout.business_date) is not None:
+        raise ApiError("year_locked", "締めた年度の会計は取り消せません。年度を再開してから取り消してください。", status=409)
+    return day
+
+
+def _recalc_after_cancel(closed_day, user, summary: dict) -> None:
+    """締めた営業日の会計を取り消したあと、その日の集計（売上・理論現金・差額）を計算し直す。"""
+    if closed_day is None:
+        return
+    from apps.cash.services import recalc_closed_day
+
+    recalc_closed_day(closed_day, user, f"締めたあとに会計を取り消したため、計算し直しました（会計 {int(D(summary['total'])):,}円）")
+    summary["day_recalculated"] = True
+
+
+@transaction.atomic
+def cancel_checkout_full(store: Store, user, checkout_id, *, keep_history: bool = False, allow_closed: bool = False) -> dict:
     """
     会計の取消（お客様に全額返す）。理由は聞かない。会計・支払い・ツケの記録を消し、伝票の明細も取り消して伝票を閉じる。
     売上・レジの理論現金からこの会計は消える。女の子のバック（指名・同伴を含む）は確定のまま残し、給与に入る（お店の負担）。
-    締めた営業日の会計・一部返金を記録した会計・ツケを回収済みの会計は取り消せない。
+    一部返金を記録した会計・ツケを回収済みの会計は取り消せない。締めた営業日の会計は allow_closed（会社オーナーのアカウント）だけ取り消せ、
+    その日の締めの集計を計算し直す（_closed_day_for_cancel）。
     keep_history: 取消になった伝票を取消済みの一覧・削除履歴に出す（void_policy.keeps_history: オーナーの PC と、残さない会社のタブレット以外）。
     """
     from apps.cash.models import BusinessDay
@@ -1371,9 +1405,7 @@ def cancel_checkout_full(store: Store, user, checkout_id, *, keep_history: bool 
         raise ApiError("not_found", "会計が見つかりません（すでに取り消されたかもしれません）。", status=404)
     if checkout.status != CheckoutStatus.CONFIRMED:
         raise ApiError("already_voided", "この会計はすでに取消済みです。", status=409)
-    day = BusinessDay.objects.filter(store=store, date=checkout.business_date).first()
-    if day is None or day.status != "open":
-        raise ApiError("day_closed", "締めた営業日の会計は取り消せません。「開店・日締め・現金」でその営業日を再開してから取り消してください。", status=409)
+    closed_day = _closed_day_for_cancel(store, checkout, allow_closed)
     if checkout.refunds.exists():
         raise ApiError("has_refunds", "一部返金を記録した会計は取り消せません。", status=409)
     receivables = Receivable.objects.filter(checkout=checkout)
@@ -1407,15 +1439,17 @@ def cancel_checkout_full(store: Store, user, checkout_id, *, keep_history: bool 
             visit.cancel_reason = f"会計 {format_public_id(summary['public_id'])} の取消（お客様に全額返す）"[:200]
         visit.save(update_fields=["status", "closed_at", "hide_from_history", "cancel_reason", "updated_at"])
         visit.course_entries.filter(is_active=True).update(is_active=False, ended_at=now)
+    _recalc_after_cancel(closed_day, user, summary)
     return summary
 
 
 @transaction.atomic
-def delete_checkout(store: Store, user, checkout_id) -> dict:
+def delete_checkout(store: Store, user, checkout_id, *, allow_closed: bool = False) -> dict:
     """
     会計の取消（記録ごと削除）。理由は聞かない。会計・支払い・ツケの記録を消し、明細を伝票に戻す（伝票は会計前に戻る）。
     バックは会計前の状態に戻す。売上・レジの理論現金・帳簿からもこの会計は消える。
-    締めた営業日の会計・一部返金を記録した会計・ツケを回収済みの会計は消せない（お金の記録と締めの数字が合わなくなるため）。
+    一部返金を記録した会計・ツケを回収済みの会計は消せない。締めた営業日の会計は allow_closed（会社オーナーのアカウント）だけ消せ、
+    その日の締めの集計を計算し直す。戻った伝票を会計し直すと、会計し直した日（今の営業日）の売上になる。
     戻り値は消した会計の要約（操作履歴に残す）。
     """
     from apps.cash.models import BusinessDay
@@ -1425,9 +1459,7 @@ def delete_checkout(store: Store, user, checkout_id) -> dict:
         raise ApiError("not_found", "会計が見つかりません（すでに取り消されたかもしれません）。", status=404)
     if checkout.status != CheckoutStatus.CONFIRMED:
         raise ApiError("already_voided", "この会計はすでに取消済みです。", status=409)
-    day = BusinessDay.objects.filter(store=store, date=checkout.business_date).first()
-    if day is None or day.status != "open":
-        raise ApiError("day_closed", "締めた営業日の会計は消せません。「開店・日締め・現金」でその営業日を再開してから取り消してください。", status=409)
+    closed_day = _closed_day_for_cancel(store, checkout, allow_closed)
     if checkout.refunds.exists():
         raise ApiError("has_refunds", "一部返金を記録した会計は取り消せません。", status=409)
     receivables = Receivable.objects.filter(checkout=checkout)
@@ -1449,6 +1481,7 @@ def delete_checkout(store: Store, user, checkout_id) -> dict:
         visit.closed_at = None
         visit.save(update_fields=["status", "closed_at", "updated_at"])
     checkout.delete()  # 支払いは一緒に消える（決済端末の記録は残り、会計との結び付きだけ外れる）
+    _recalc_after_cancel(closed_day, user, summary)
     return summary
 
 

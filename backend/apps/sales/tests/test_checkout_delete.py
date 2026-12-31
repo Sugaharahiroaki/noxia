@@ -159,3 +159,112 @@ class CheckoutDeleteTests(FlowBase):
         self.assertFalse(BackEntry.objects.filter(reversal_of__isnull=False).exists())
         bd = business_date_now(self.store)
         self.assertEqual(Decimal(payroll.compute_statement(self.store, self.cast1, bd, bd)["back_amount"]), Decimal("1500"))
+
+
+class ClosedDayDeleteTests(FlowBase):
+    """締めた営業日（レジ締めのあと）の会計の取消。会社オーナーのアカウントだけできる。"""
+
+    def setUp(self):
+        super().setUp()
+        void_pin.set_pin(self.store, "4826")
+        self.owner = client_for(self.fx.users["owner"], self.store)
+
+    def _closed(self, payments=None):
+        """現金 3,500円＋カード 2,000円 の会計をして、差額なしで締める。"""
+        from apps.cash.services import close_business_day, day_summary
+
+        v = self.open_visit()
+        self.add_line(v["id"], {"kind": "product", "product_id": self.p["cast_drink"].id, "quantity": 2, "back_targets": [{"employee_id": self.cast1.id}]})
+        co = self.checkout(v["id"], payments or [{"method": "cash", "amount": "3500", "tendered": "4000"}, {"method": "card", "amount": "2000"}])
+        day = BusinessDay.objects.get(store=self.store, status="open")
+        counted = Decimal(day_summary(day)["theoretical_cash"])
+        close_business_day(day, self.fx.users["owner"], counted_cash=counted, next_day_float=Decimal("0"))
+        day.refresh_from_db()
+        self.assertEqual((day.status, day.difference), ("closed", Decimal("0")))
+        return v, co, day
+
+    def delete(self, client, co, mode=None):
+        return client.post(f"/api/checkouts/{co['id']}/delete", {"pin": "4826", **({"mode": mode} if mode else {})}, format="json", **key())
+
+    def test_owner_redo_recalculates_the_closed_day(self):
+        v, co, day = self._closed()
+        self.assertEqual(day.cash_sales, Decimal("3500"))
+        r = self.delete(self.owner, co)
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertFalse(Checkout.objects.filter(id=co["id"]).exists())
+        self.assertEqual(Visit.objects.get(id=v["id"]).status, "open")
+        before = (day.theoretical_cash, day.counted_cash)
+        day.refresh_from_db()
+        # 締めたまま。売上と理論現金から消え、数えた現金は変えないので、現金の分だけ「多い」になる
+        self.assertEqual(day.status, "closed")
+        self.assertEqual((day.cash_sales, day.card_sales), (Decimal("0"), Decimal("0")))
+        self.assertEqual((day.theoretical_cash, day.counted_cash), (before[0] - Decimal("3500"), before[1]))
+        self.assertEqual((day.difference, day.difference_kind), (Decimal("3500"), ""))
+        # 締めの修正履歴に前後が残る（会計の取消の履歴は、オーナーの PC なので残さない）
+        rev = day.revisions.get()
+        self.assertIn("締めたあとに会計を取り消した", rev.reason)
+        self.assertEqual((Decimal(rev.before["difference"]), Decimal(rev.after["difference"])), (Decimal("0"), Decimal("3500")))
+        self.assertFalse(AuditLog.objects.filter(action__startswith="checkout.delete").exists())
+        # 再送しても 2 回目は動かない
+        self.assertEqual(self.delete(self.owner, co).status_code, 404)
+        self.assertEqual(day.revisions.count(), 1)
+
+    def test_owner_full_refund_on_closed_day(self):
+        v, co, day = self._closed()
+        r = self.delete(self.owner, co, "refund")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(Visit.objects.get(id=v["id"]).status, "cancelled")
+        day.refresh_from_db()
+        self.assertEqual((day.status, day.cash_sales, day.difference), ("closed", Decimal("0"), Decimal("3500")))
+        # バックは残す（全額返す の決まりのまま）
+        self.assertEqual(sum(e.amount for e in BackEntry.objects.filter(employee=self.cast1, status="confirmed")) > 0, True)
+
+    def test_card_only_checkout_does_not_change_cash(self):
+        _, co, day = self._closed([{"method": "card", "amount": "5500"}])
+        self.assertEqual(self.delete(self.owner, co).status_code, 200)
+        before = day.theoretical_cash
+        day.refresh_from_db()
+        self.assertEqual((day.card_sales, day.theoretical_cash, day.difference), (Decimal("0"), before, Decimal("0")))
+
+    def test_shortage_kind_is_cleared_when_difference_goes(self):
+        """現金不足（原因不明）で締めた日: 取り消した現金の分で差がなくなれば、扱いも空になる。"""
+        _, co, day = self._closed()
+        BusinessDay.objects.filter(id=day.id).update(counted_cash=day.counted_cash - Decimal("3500"), difference=Decimal("-3500"),
+                                                     difference_reason="原因不明", difference_kind="unknown")
+        self.assertEqual(self.delete(self.owner, co).status_code, 200)
+        day.refresh_from_db()
+        self.assertEqual((day.difference, day.difference_kind), (Decimal("0"), ""))
+
+    def test_manager_staff_and_tablet_cannot(self):
+        from .test_void_policy import make_tablet
+
+        _, co, day = self._closed()
+        for client in (self.c, make_tablet(self.fx)):
+            for mode in (None, "refund"):
+                r = self.delete(client, co, mode)
+                self.assertEqual(r.status_code, 409, r.content)
+                self.assertEqual(r.json()["error"]["code"], "day_closed")
+        self.assertTrue(Checkout.objects.filter(id=co["id"]).exists())
+        self.assertFalse(day.revisions.exists())
+
+    def test_locked_year_is_refused_even_for_owner(self):
+        from unittest import mock
+
+        _, co, day = self._closed()
+        with mock.patch("apps.accounting.compensation.taxpayer_for", return_value=object()), \
+                mock.patch("apps.accounting.books.locked_year", return_value=object()):
+            r = self.delete(self.owner, co)
+        self.assertEqual(r.status_code, 409, r.content)
+        self.assertEqual(r.json()["error"]["code"], "year_locked")
+        self.assertTrue(Checkout.objects.filter(id=co["id"]).exists())
+
+    def test_refunded_and_other_store_are_still_refused(self):
+        from apps.core.testing import make_store
+
+        _, co, day = self._closed()
+        other = make_store("s2", company=self.fx.company)
+        void_pin.set_pin(other.store, "4826")
+        oc = client_for(self.fx.users["owner"], other.store)
+        self.assertEqual(self.delete(oc, co).status_code, 404)
+        self.assertTrue(Checkout.objects.filter(id=co["id"]).exists())
+        self.assertFalse(day.revisions.exists())

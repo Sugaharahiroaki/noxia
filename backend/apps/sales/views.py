@@ -715,12 +715,15 @@ class CheckoutDeleteView(APIView):
     def post(self, request, checkout_id):
         void_pin.verify(request.store, str(request.data.get("pin") or ""))
         # 会社オーナーの PC からの取消は残さない。タブレットは会社の一覧どおり（pixis は残さない）、店長・スタッフなどの PC は残す（sales.void_policy）
-        keep = void_policy.keeps_history(getattr(request, "store_access", None))
+        access = getattr(request, "store_access", None)
+        keep = void_policy.keeps_history(access)
         # mode=refund: お客様に全額返す（伝票も取消・女の子のバックは給与に残す）／redo: 打ち間違い（伝票を会計前に戻す）
+        # 締めた営業日の会計は、会社オーナーのアカウントだけ取り消せる（2026-12-31 の依頼。タブレット用・店長・スタッフは今までどおり不可）
+        closed_ok = void_policy.can_cancel_closed_day(access)
         if request.data.get("mode") == "refund":
-            summary = services.cancel_checkout_full(request.store, request.user, checkout_id, keep_history=keep)
+            summary = services.cancel_checkout_full(request.store, request.user, checkout_id, keep_history=keep, allow_closed=closed_ok)
         else:
-            summary = services.delete_checkout(request.store, request.user, checkout_id)
+            summary = services.delete_checkout(request.store, request.user, checkout_id, allow_closed=closed_ok)
         if keep:
             # 会計は消えているので、対象は ID で書く（削除履歴は要約の伝票 ID から伝票をたどる）
             audit(request, void_policy.TABLET_DELETE_ACTION, target_type="Checkout", target_id=str(summary["checkout_id"]), changes=summary)

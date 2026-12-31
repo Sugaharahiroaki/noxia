@@ -39,3 +39,11 @@ def keeps_history(access) -> bool:
     if getattr(access, "is_tablet", False):
         return tablet_void_logged(getattr(access, "company", None))
     return getattr(access, "role", "") != "owner"
+
+
+def can_cancel_closed_day(access) -> bool:
+    """
+    締めた営業日（レジ締めのあと）の会計を取り消せるか。会社オーナーのアカウント（タブレット用でないもの）だけ（2026-12-31 の依頼）。
+    タブレットで鍵付きの画面を開けていても、店長・スタッフ・運営者でも、締めた日の会計は取り消せない。
+    """
+    return access is not None and not getattr(access, "is_tablet", False) and getattr(access, "role", "") == "owner"
